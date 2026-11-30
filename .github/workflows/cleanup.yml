@@ -68,7 +68,7 @@ jobs:
           fi
 
       - if: steps.exists.outputs.found == 'true'
-        uses: dataaxiom/ghcr-cleanup-action@v1.2.2
+        uses: dataaxiom/ghcr-cleanup-action@v1.3.0
         with:
           package: ${{ matrix.package }}
           keep-n-tagged: ${{ matrix.keep }}
