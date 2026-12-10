@@ -175,8 +175,18 @@ func (c *Console) modelPage(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	head := fmt.Sprintf("%s · %d file(s)", gib(m.Size), m.Shards)
-	if m.Engine == models.EngineEdge0 {
+	engineNote, engineCtx := "", m.Edge0Context(0)
+	switch m.Engine {
+	case models.EngineEdge0:
 		head = fmt.Sprintf("%s · Edge0 model folder · native context %d tokens", gib(m.Size), m.Context)
+		engineNote = "The Edge0 engine runs this model, not llama.cpp. A model that spans the GPUs runs as a layer split, and no other chat model runs beside it. A model pinned to one GPU leaves the other GPUs to other models."
+	case models.EngineStrata:
+		head = fmt.Sprintf("%s · Strata pack (%s)", gib(m.Size), m.Family)
+		engineCtx = models.StrataContext(0)
+		engineNote = "The Strata engine runs this model, not llama.cpp. A model that spans the GPUs splits its experts across them, and no other chat model runs beside it. A model pinned to one GPU leaves the other GPUs to other models."
+		if m.Family != models.StrataInkling {
+			engineNote = "The Strata engine runs this model, not llama.cpp. This engine runs on one GPU, so a spanning layout runs it on GPU 0."
+		}
 	}
 	moe := false
 	if m.Meta != nil {
@@ -193,7 +203,7 @@ func (c *Console) modelPage(w http.ResponseWriter, r *http.Request) {
 		"Model": m, "Head": head, "Fit": fitText(m.Fit), "Form": modelform.FromSettings(m.Settings),
 		"Layouts": layouts, "Drafts": drafts, "SimpleDrafts": simple, "CacheTypes": models.CacheTypes, "Presets": models.Presets,
 		"SpecTypes": spec, "MoE": moe, "Reasoning": reasoningControl(m), "Advisors": advisors,
-		"Edge0Context": m.Edge0Context(0),
+		"EngineContext": engineCtx, "EngineNote": engineNote,
 	} {
 		data[k] = v
 	}
@@ -338,10 +348,12 @@ func (c *Console) repoPage(w http.ResponseWriter, r *http.Request) {
 		Shards          int
 		// RAM is set for an Edge0 model folder: the system RAM it keeps.
 		RAM string
+		// Engine is the engine of a variant that llama.cpp does not run.
+		Engine string
 	}
 	var rows []row
 	for _, v := range repo.Variants {
-		rw := row{Name: v.Name, Size: gib(v.Size), Fit: v.Fit, Shards: v.Shards}
+		rw := row{Name: v.Name, Size: gib(v.Size), Fit: v.Fit, Shards: v.Shards, Engine: v.Engine}
 		if v.Engine == models.EngineEdge0 {
 			rw.RAM = gib(v.RAM)
 		}

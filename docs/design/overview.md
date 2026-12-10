@@ -9,7 +9,7 @@ Sibyl is an all-in-one inference server. It is a hardened, immutable Linux host 
 - Each GPU vendor has its own host image variant: `-amd`, `-nvidia` and `-intel`.
 - The AMD variant is tested on a host with two Radeon RX 7900 XTX cards (the "test host" in this document).
 - The NVIDIA and Intel variants build and pass the same checks, but no one has run them on hardware yet.
-- Models are GGUF files, quantized to fit consumer GPUs. The one exception is an Edge0 model folder on the AMD variant. Sibyl does not use vLLM.
+- Models are GGUF files, quantized to fit consumer GPUs. The exceptions are Edge0 model folders and Strata packs on the AMD variant. Sibyl does not use vLLM.
 
 ## Decisions
 
@@ -20,8 +20,9 @@ Sibyl is an all-in-one inference server. It is a hardened, immutable Linux host 
 | Container UI | Arcane (BSD-3-Clause) | Compose editor, Git Sync, native Podman and Quadlet pages. Dockhand is source-available (BSL 1.1), so it is out. |
 | Inference engine | llama.cpp `llama-server` behind llama-swap | One engine for every GPU vendor, with fast single-stream GGUF inference. llama-swap swaps models and places them on GPUs. |
 | Second engine | edge0-strata for Edge0 model folders, HIP image only, as a llama-swap model | llama.cpp cannot run the Edge0 latent MoE models. llama-swap starts the engine like any other model, so the swap rules, the router and the load routes do not change. |
+| Third engine | Strata engines for `.strata` packs, HIP image only, as llama-swap models | The packs of Inkling 2 Mini and Qwen4-35B-A3B run faster in Strata than the GGUF files in llama.cpp. Strata ships prebuilt engines for the RX 7900 cards. |
 | GPU backends | HIP (ROCm) and Vulkan for AMD, CUDA and Vulkan for NVIDIA, Vulkan for Intel | The fastest backend differs by GPU, quant and context size. The benchmark compares the variant's backends. |
-| Model format | GGUF, and Edge0 model folders | Quantized models fit consumer GPUs. No vLLM. |
+| Model format | GGUF, Edge0 model folders, and Strata packs | Quantized models fit consumer GPUs. No vLLM. |
 | Multi-GPU | Per-model layout through the llama-swap matrix router | One model can span both cards, or two models can run on one card each. |
 | GPU vendors | Separate image variants: `-amd`, `-nvidia`, `-intel` | Only the NVIDIA variant carries out-of-tree kernel modules, signed with the project MOK key. NVIDIA and Intel are untested on hardware. |
 | Base for service images | Wolfi where possible | Smaller images with fewer CVEs. The inference images use the vendors' bases, because Wolfi does not package ROCm or CUDA. |
@@ -155,6 +156,7 @@ The HIP image sets `GPU_MAX_HW_QUEUES=1`. With the default of 4 hardware queues 
 | `GPU_TARGETS` | `gfx1030;gfx1100;gfx1101;gfx1102;gfx1150;gfx1151;gfx1200;gfx1201` | RDNA2 (RX 6800 and 6900, PRO W6800), RDNA3 (RX 7000, PRO W7000), RDNA3.5 (Ryzen AI 300, Strix Halo), RDNA4 (RX 9000, AI PRO R9700) |
 | `GGML_HIP_RCCL` | `OFF` | RCCL helps only `--split-mode tensor`. Upstream disables it by default. |
 | `EDGE0_REF` | pinned commit of `diffsec/Edge0` | The Edge0 engine, HIP image only |
+| `STRATA_INKLING`, `STRATA_Q4_LITE`, `STRATA_REF` | pinned release tarballs and commit of `Niko1221/Strata`, each with a SHA-256 | The Strata engines and their server, HIP image only |
 
 ### Edge0 models
 
@@ -188,6 +190,43 @@ On 2026-11-21, Edge0 120B on the test host stopped with `an illegal memory acces
 The download picker offers an Edge0 repository as one variant, the whole folder (`hf.Client.Edge0Variant`). A repository counts as Edge0 when `model.json` and `experts.bin` are at its root. The variant leaves out the `assets` folder and hidden files, and its fit is `split` when the host's total RAM holds the model, or `no`. The download keeps the subfolders. Hugging Face gives a SHA-256 for LFS files only, so the download checks each small file against its Git blob ID, which is the SHA-1 of `blob <size>`, a zero byte, and the content. The commit pins both kinds of file.
 
 Only the Q3_K folders run. The NVFP4 folders need kernels that the fork has for CUDA only, and Sibyl does not stop a download of one.
+
+### Strata models
+
+A Strata model is one `.strata` pack from the Strata project (`github.com/Niko1221/Strata`, MIT). The `strata-engine` organization on Hugging Face publishes the packs. llama.cpp cannot run them. Sibyl runs two families:
+
+| Family | Repository | Engine | Packs |
+|---|---|---|---|
+| `inkling` | `strata-engine/Inkling-2-Mini-Strata` | `strata-inkling` | `Inkling-2-Mini-SQ-10`, `-SQ-15`, `-SQ-20` |
+| `qwen4` | `strata-engine/Qwen4-35B-A3B-Strata` | `strata-q4-lite` | `Qwen4-35B-A3B-Compact`, `-Balanced`, `-Ultra` |
+
+Hy4-Flash is not supported. Its engine needs 64 GiB of RAM and a 67.6 GB Engram file, and the test host has 62 GiB. The DFlash2 drafter for Inkling (`strata-engine/Inkling-2-Mini-DFlash2`) is not wired in yet.
+
+The scanner lists each pack as one model, with `engine` set to `strata` and `family` set to the family (`models.Scan`, `models.StrataFamily`). The file name decides the family. The other `.strata` files of a repository, such as Vision, MTP and Engram, are parts of a model and are not listed. A GGUF file in a folder that holds a pack is also a part, such as the Qwen4 PLE table, so the scanner does not list it as a llama.cpp model.
+
+The project publishes prebuilt engines for the RX 7900 cards only. The `strata-dl` stage of `Containerfile.hip` downloads one tarball for each engine and the server source, and it checks the SHA-256 of each one. A Strata release ships only the engines that changed, so `STRATA_INKLING` and `STRATA_Q4_LITE` name their own release tags. `STRATA_REF` pins the server's commit. Each tarball holds its own HIP runtime. The server has its own venv in `/opt/strata/venv`, from the project's `terminal/requirements.txt`.
+
+The model's llama-swap command is `containers/llama-swap/strata-launch.py`. It writes the server configuration to `/tmp/strata/<model>` and replaces itself with `serve/server.py --engine strata`:
+
+- `inkling` runs `strata-inkling --native <pack> --max-context <ctx>`. The server builds the tokenizer from `tokenizer.json` and `chat_template.jinja` beside the pack.
+- `qwen4` runs `strata-q4-lite --model <pack> --ple-gguf <PLE> --max-ctx <ctx>`, and adds `--mtp <MTP> --spec 2` when the MTP head is in the folder. The launcher converts `tokenizer/` with the project's `strata_tokenizer.extract_hf`, because the server reads `vocab.json`, `merges.txt` and `token_type.json`, which the repository does not ship.
+- The context comes from the model's `ctx_size`. With no setting it is 32768 (`models.StrataDefaultContext`).
+- It removes `GPU_MAX_HW_QUEUES` from the environment, for the same reason as for Edge0.
+- On two GPUs, `inkling` gets a list of GPUs, which gives the engine's expert parallel mode. `strata-q4-lite` runs on one GPU, so the generator places a spanning Qwen4 model on GPU 0 and reports it.
+
+`strata-q4-lite` keeps the PLE table in system RAM. Sibyl counts its size as the model's RAM, and the load route and the launcher refuse a load when `MemAvailable` is lower. The TUI and the console show only the layout, the context size and the hidden flag. The benchmark and the optimizer refuse a Strata model.
+
+The download picker offers one variant for each pack at the root of a Strata repository (`hf.strataVariants`). A variant holds the pack, the JSON and Jinja files at the root and in `tokenizer/`, and for `qwen4` the Q4 PLE table and the MTP head. A Qwen4 pack without them is not offered. The search asks Hugging Face for the `gguf` and the `strata` tags.
+
+On the test host, through the launcher in the llama-swap container, at 32768 tokens of context:
+
+| Model | GPUs | Prompt | Decode |
+|---|---|---|---|
+| Inkling-2-Mini-SQ-20 | 1 | 4825 tokens at 2174 tok/s | 67.7 to 79.6 tok/s |
+| Inkling-2-Mini-SQ-20 | 2 | 24 tokens | 66.4 tok/s |
+| Qwen4-35B-A3B-Balanced with MTP | 1 | 4233 tokens at 2114 tok/s | 90.1 to 106.0 tok/s |
+
+For comparison, the GGUF `Inkling-2-Mini-IQ4_NL` in llama.cpp on one card read the same 4825-token prompt at 702 tok/s and decoded at 26.2 tok/s.
 
 The base images are plain `FROM` lines, so Dependabot can update them. The HIP build uses `docker.io/rocm/dev-ubuntu-24.04:7.2.4-complete`. Upstream llama.cpp tests ROCm 7.2.x, and ROCm 7.14 is a benchmark candidate. Dependabot leaves the ROCm and Ubuntu major and minor releases alone, because a new release changes the llama.cpp build. A maintainer moves them by hand after a benchmark.
 
@@ -295,7 +334,7 @@ Jobs are saved in `/config/downloads.json` and resume after a restart.
 
 Gated and private repositories need a Hugging Face access token. The System API checks the token with Hugging Face's `/api/whoami-v2`. It stores the token in `/config/hf-token` with mode 0600, and the account name in `/config/huggingface.json`. Searches, repository listings and downloads use it at once, with no restart. A gated model also needs its terms accepted on huggingface.co with the same account. When Hugging Face refuses a request, the error says so. The download then fails at once instead of retrying, so a retry resumes it after the fix. [Models](../guides/models.md) tells the owner how to sign in.
 
-The fit estimate compares the file size with the VRAM of the selected GPUs, less 2 GiB per GPU for the KV cache. `split` means the model needs system RAM as well. Some models still run fully on GPU, because llama.cpp keeps a large token embedding table in system RAM. The model card says so.
+The fit estimate first compares the file size with the VRAM of the selected GPUs, less 2 GiB per GPU for the KV cache. When the file does not fit, the System API reads the tensor index of each GGUF file with one range request (`hf.Client.Weights`). llama.cpp keeps the input layer in system RAM, so only the other tensors count against VRAM (`models.SplitTensors`). A model with a large embedding table can then rate `gpu`. An example is the per-layer table of Qwen4, which `unsloth/Qwen4-35B-A3B-GGUF` keeps in a second file. Its `Q8_0` has 37.7 GB of GPU weights and a 22.3 GB table. A table larger than half of the system RAM rates `no`. If the index cannot be read, the file size decides. `split` means the model needs system RAM as well.
 
 ### Model settings
 
@@ -324,7 +363,7 @@ Each model has typed settings in `models.yaml`. The System API checks every valu
 | `tensor_split` | `--tensor-split` | The share of the layers on each GPU of a spanning model |
 | `reasoning` | `--chat-template-kwargs` | A value of the variable that the model's chat template reads |
 
-The flag names and the `--spec-type` values come from llama.cpp b11889, and llama.cpp b12600 still takes each of them. A llama.cpp upgrade must recheck them, because llama.cpp renames speculative flags between releases.
+The flag names and the `--spec-type` values come from llama.cpp b11889, and llama.cpp b13082 still takes each of them. A llama.cpp upgrade must recheck them, because llama.cpp renames speculative flags between releases.
 
 - Sampling settings are server defaults. A client can still override them per request through the OpenAI API.
 - The types `draft-simple`, `draft-eagle3`, `draft-dflash` and `draft-dspark` need `draft_model`. `draft-mtp` uses the model's own multi-token prediction layer, and the `ngram-*` types need no second model.

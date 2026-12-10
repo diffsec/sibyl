@@ -389,9 +389,17 @@ func (v *downloadView) confirmForm(variant client.Variant) tea.Cmd {
 	v.confirm = true
 	desc := fmt.Sprintf("%s in %d file(s). Fit: %s. Usable VRAM %s, RAM %s.\nCommit %s.",
 		gib(variant.Size), variant.Shards, fitText(variant.Fit), gib(v.repo.VRAM), gib(v.repo.RAM), v.repo.Revision[:12])
-	if variant.Engine == models.EngineEdge0 {
+	switch variant.Engine {
+	case models.EngineEdge0:
 		desc = fmt.Sprintf("Edge0 model folder: %s in %d file(s). It keeps %s of system RAM while it runs, and this host has %s.\nCommit %s.",
 			gib(variant.Size), variant.Shards, gib(variant.RAM), gib(v.repo.RAM), v.repo.Revision[:12])
+	case models.EngineStrata:
+		desc = fmt.Sprintf("Strata pack: %s in %d file(s). Fit: %s. Usable VRAM %s, RAM %s.\nCommit %s.",
+			gib(variant.Size), variant.Shards, fitText(variant.Fit), gib(v.repo.VRAM), gib(v.repo.RAM), v.repo.Revision[:12])
+		if variant.RAM > 0 {
+			desc = fmt.Sprintf("Strata pack: %s in %d file(s). Its PLE table keeps %s of system RAM while it runs, and this host has %s.\nCommit %s.",
+				gib(variant.Size), variant.Shards, gib(variant.RAM), gib(v.repo.RAM), v.repo.Revision[:12])
+		}
 	}
 	fields := []huh.Field{}
 	v.pool = ""
@@ -415,7 +423,7 @@ func fitText(f string) string {
 	case "gpu":
 		return "fits in VRAM"
 	case "split":
-		return "needs system RAM too (some models still run fully on GPU; see the model card)"
+		return "needs system RAM too"
 	case "unknown":
 		return "unknown: this GPU does not report its VRAM"
 	default:

@@ -381,10 +381,10 @@ func (s *Server) setModel(id string, set models.Settings) (int, error) {
 	if err != nil {
 		return http.StatusNotFound, err
 	}
-	// The Edge0 engine has no embedding mode, and the generator would
-	// leave the model out.
-	if m.Engine == models.EngineEdge0 && set.Embedding {
-		return http.StatusUnprocessableEntity, errors.New("embedding: an Edge0 model cannot be an embedding model")
+	// The Edge0 and Strata engines have no embedding mode, and the
+	// generator would leave the model out.
+	if m.Engine != "" && set.Embedding {
+		return http.StatusUnprocessableEntity, fmt.Errorf("embedding: a model of the %s engine cannot be an embedding model", m.Engine)
 	}
 	// The MoE settings must suit the model file, or the model does not
 	// load, or it loads and gives wrong output.
@@ -701,6 +701,9 @@ func removeModelFiles(dir string, m models.Model) error {
 	if m.Engine == models.EngineEdge0 {
 		return removeModelFolder(dir, first)
 	}
+	if m.Engine == models.EngineStrata {
+		return removeStrataPack(dir, first)
+	}
 	paths := []string{first}
 	if m.Shards > 1 {
 		// <base>-00001-of-0000N.gguf -> <base>-*-of-0000N.gguf
@@ -750,6 +753,24 @@ func removeModelFolder(dir, folder string) error {
 		return fmt.Errorf("refusing to delete %s: outside %s", abs, root)
 	}
 	return os.RemoveAll(abs)
+}
+
+// removeStrataPack deletes a .strata pack. A download puts each pack in a
+// folder of its own, with its parts and tokenizer files, so the whole folder
+// goes. A folder that holds other packs keeps them, and only the pack goes.
+func removeStrataPack(dir, pack string) error {
+	folder := filepath.Dir(pack)
+	entries, err := os.ReadDir(folder)
+	if err != nil {
+		return err
+	}
+	base := filepath.Base(pack)
+	for _, e := range entries {
+		if e.Name() != base && models.StrataFamily(e.Name()) != "" {
+			return removeModelFolder(dir, pack)
+		}
+	}
+	return removeModelFolder(dir, folder)
 }
 
 const maxBody = 1 << 20

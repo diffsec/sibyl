@@ -4,9 +4,11 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/diffsec/sibyl/internal/gguf"
 	"github.com/diffsec/sibyl/internal/models"
 )
 
@@ -51,6 +53,26 @@ func TestVariantsPreferMainlineFiles(t *testing.T) {
 	// A quant with no mainline file keeps its own file.
 	if v, err := FindVariant(got, "Model-UD-Q8_K_XL"); err != nil || v.Size != 20 {
 		t.Errorf("plain variant = %+v, %v", v, err)
+	}
+}
+
+// The search asks for both kinds of repository and lists each one once,
+// most downloaded first.
+func TestSearchGGUFAndStrata(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("filter") {
+		case "gguf":
+			_, _ = w.Write([]byte(`[{"id":"o/a-GGUF","downloads":50},{"id":"o/both","downloads":20}]`))
+		case "strata":
+			_, _ = w.Write([]byte(`[{"id":"strata-engine/Inkling-2-Mini-Strata","downloads":90},{"id":"o/both","downloads":20}]`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	got, err := New(srv.URL, "").Search(context.Background(), "x", 2)
+	if err != nil || len(got) != 2 || got[0].ID != "strata-engine/Inkling-2-Mini-Strata" || got[1].ID != "o/a-GGUF" {
+		t.Errorf("search = %+v, err = %v", got, err)
 	}
 }
 
@@ -127,6 +149,67 @@ func TestRepoVariantsEdge0(t *testing.T) {
 	}
 }
 
+// A Strata repository offers one variant for each pack, with the parts and
+// the tokenizer files that the pack needs. The picture reader, the other
+// packs and the PLE table alone are not offered.
+func TestRepoVariantsStrata(t *testing.T) {
+	sha, blob := strings.Repeat("a", 64), strings.Repeat("b", 40)
+	lfs := func(p string, size int) string {
+		return `{"type":"file","path":"` + p + `","size":` + strconv.Itoa(size) + `,"oid":"` + blob + `","lfs":{"oid":"` + sha + `"}}`
+	}
+	small := func(p string, size int) string {
+		return `{"type":"file","path":"` + p + `","size":` + strconv.Itoa(size) + `,"oid":"` + blob + `"}`
+	}
+	c := treeServer(t, "["+strings.Join([]string{
+		lfs("Qwen4-35B-A3B-Balanced.strata", 300),
+		lfs("Qwen4-35B-A3B-Compact.strata", 100),
+		lfs("Qwen4-35B-A3B-MTP.strata", 4),
+		lfs("Qwen4-35B-A3B-Vision.strata", 9),
+		lfs("Qwen4-35B-A3B-PLE-Q4.gguf", 110),
+		lfs("Qwen4-35B-A3B-PLE-Q8_0.gguf", 210),
+		small("README.md", 5),
+		small("SHA256SUMS.txt", 5),
+		lfs("tokenizer/tokenizer.json", 13),
+		small("tokenizer/chat_template.jinja", 2),
+		lfs("tokenizer/tiktoken.model", 48),
+		lfs("assets/hero.svg", 1),
+	}, ",")+"]")
+	vs, err := c.RepoVariants(context.Background(), "o/Edge0-145B-q3k", testRev)
+	if err != nil || len(vs) != 2 {
+		t.Fatalf("variants = %+v, err = %v", vs, err)
+	}
+	v := vs[0]
+	if v.Name != "Qwen4-35B-A3B-Balanced" || v.Engine != models.EngineStrata || v.RAM != 110 || v.Size != 300+4+110+13+2 || v.Shards != 5 {
+		t.Errorf("variant = %+v", v)
+	}
+	var paths []string
+	for _, f := range v.Files {
+		if f.Dest != f.Path {
+			t.Errorf("file %+v must keep its path", f)
+		}
+		paths = append(paths, f.Path)
+	}
+	if got := strings.Join(paths, " "); got != "Qwen4-35B-A3B-Balanced.strata Qwen4-35B-A3B-MTP.strata Qwen4-35B-A3B-PLE-Q4.gguf tokenizer/chat_template.jinja tokenizer/tokenizer.json" {
+		t.Errorf("files = %s", got)
+	}
+	if vs[1].Name != "Qwen4-35B-A3B-Compact" {
+		t.Errorf("second variant = %+v", vs[1])
+	}
+
+	// A Qwen4 pack without its PLE table is not offered.
+	c = treeServer(t, "["+lfs("Qwen4-35B-A3B-Balanced.strata", 300)+","+lfs("Qwen4-35B-A3B-MTP.strata", 4)+"]")
+	if vs, err := c.RepoVariants(context.Background(), "o/Edge0-145B-q3k", testRev); err != nil || len(vs) != 0 {
+		t.Errorf("without the PLE table: variants = %+v, err = %v", vs, err)
+	}
+
+	// An Inkling pack needs no parts.
+	c = treeServer(t, "["+lfs("Inkling-2-Mini-SQ-20.strata", 200)+","+lfs("Inkling-2-Mini-Vision.strata", 6)+","+lfs("tokenizer.json", 26)+","+small("chat_template.jinja", 7)+"]")
+	vs, err = c.RepoVariants(context.Background(), "o/Edge0-145B-q3k", testRev)
+	if err != nil || len(vs) != 1 || vs[0].Name != "Inkling-2-Mini-SQ-20" || vs[0].Size != 233 || vs[0].RAM != 0 {
+		t.Errorf("inkling variants = %+v, err = %v", vs, err)
+	}
+}
+
 // A repository with no strata pack at its root keeps its GGUF variants.
 func TestRepoVariantsGGUF(t *testing.T) {
 	sha := strings.Repeat("a", 64)
@@ -137,5 +220,47 @@ func TestRepoVariantsGGUF(t *testing.T) {
 	vs, err := c.RepoVariants(context.Background(), "o/Edge0-145B-q3k", testRev)
 	if err != nil || len(vs) != 1 || vs[0].Name != "Model-Q4_K_M" || vs[0].Engine != "" {
 		t.Fatalf("variants = %+v, err = %v", vs, err)
+	}
+}
+
+// Weights reads the tensor index of each shard with a range request. The
+// per-layer embedding table in the second shard counts as system RAM.
+func TestWeightsReadsTensorIndex(t *testing.T) {
+	kv := map[string]any{"general.architecture": "qwen4"}
+	shards := map[string][]gguf.Tensor{
+		"m-00001-of-00002.gguf": {{Name: "token_embd.weight", Size: 1024}, {Name: "blk.0.ffn_up.weight", Size: 512}, {Name: "output.weight", Size: 1024}},
+		"m-00002-of-00002.gguf": {{Name: "per_layer_token_embd.weight", Size: 4096}},
+	}
+	data := map[string][]byte{}
+	var files []File
+	for name, ts := range shards {
+		b, err := gguf.EncodeTensors(kv, ts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data["/o/m/resolve/"+testRev+"/Q8_0/"+name] = b
+		files = append(files, File{Path: "Q8_0/" + name, Size: int64(len(b))})
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, ok := data[r.URL.Path]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		if !strings.HasPrefix(r.Header.Get("Range"), "bytes=0-") {
+			t.Errorf("request for %s has Range %q", r.URL.Path, r.Header.Get("Range"))
+		}
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(b)
+	}))
+	t.Cleanup(srv.Close)
+	c := New(srv.URL, "")
+	gpu, host, err := c.Weights(context.Background(), "o/m", testRev, Variant{Name: "Q8_0/m", Files: files})
+	if err != nil || gpu != 1536 || host != 5120 {
+		t.Errorf("Weights = %d, %d, %v, want 1536, 5120", gpu, host, err)
+	}
+	files[1].Path = "Q8_0/missing.gguf"
+	if _, _, err := c.Weights(context.Background(), "o/m", testRev, Variant{Files: files}); err == nil {
+		t.Error("want an error for a missing file")
 	}
 }

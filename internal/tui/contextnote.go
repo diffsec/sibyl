@@ -14,8 +14,8 @@ import (
 // contextNote describes the context size and its memory cost for the
 // values in the form. It is the description of the context size field.
 func contextNote(m client.Model, f *settingsForm, hw hardware.Config, gpus []gpu.GPU) string {
-	if m.Engine == models.EngineEdge0 {
-		return edge0ContextNote(m)
+	if m.Engine != "" {
+		return engineContextNote(m)
 	}
 	if m.Meta == nil || m.Meta.ContextLength == 0 {
 		return "Tokens. The model file gives no native context, so the memory cost is unknown."
@@ -181,9 +181,14 @@ func thousands(n int) string {
 	return s
 }
 
-// edge0ContextNote describes the context size of an Edge0 model. The
-// engine sizes its own cache, so Sibyl gives no memory cost for it.
-func edge0ContextNote(m client.Model) string {
+// engineContextNote describes the context size of an Edge0 model or a
+// Strata pack. The engine sizes its own cache, so Sibyl gives no memory
+// cost for it.
+func engineContextNote(m client.Model) string {
+	if m.Engine == models.EngineStrata {
+		return "Tokens. Empty runs " + thousands(models.StrataDefaultContext) + ".\n" +
+			"The Strata engine sizes its own cache, so Sibyl does not show its memory cost."
+	}
 	note := "Tokens. Empty runs " + thousands(models.Edge0DefaultContext) + "."
 	if m.Context > 0 {
 		note += " The model allows up to " + thousands(m.Context) + ", and a larger value runs at that limit."

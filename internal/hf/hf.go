@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/diffsec/sibyl/internal/gguf"
 	"github.com/diffsec/sibyl/internal/models"
 )
 
@@ -180,15 +181,35 @@ func (c *Client) get(ctx context.Context, rawURL string, v any) error {
 	return json.NewDecoder(io.LimitReader(resp.Body, 32<<20)).Decode(v)
 }
 
-// Search finds GGUF repositories, most downloaded first.
+// searchTags are the Hub tags of the repositories that Sibyl can run: GGUF
+// files for llama.cpp, and .strata packs for the Strata engines.
+var searchTags = []string{"gguf", "strata"}
+
+// Search finds GGUF and Strata repositories, most downloaded first.
 func (c *Client) Search(ctx context.Context, query string, limit int) ([]Summary, error) {
 	if limit <= 0 || limit > 100 {
 		limit = 30
 	}
-	q := url.Values{"search": {query}, "filter": {"gguf"}, "sort": {"downloads"}, "limit": {fmt.Sprint(limit)}}
+	seen := map[string]bool{}
 	var out []Summary
-	err := c.get(ctx, c.Base+"/api/models?"+q.Encode(), &out)
-	return out, err
+	for _, tag := range searchTags {
+		q := url.Values{"search": {query}, "filter": {tag}, "sort": {"downloads"}, "limit": {fmt.Sprint(limit)}}
+		var page []Summary
+		if err := c.get(ctx, c.Base+"/api/models?"+q.Encode(), &page); err != nil {
+			return nil, err
+		}
+		for _, s := range page {
+			if !seen[s.ID] {
+				seen[s.ID] = true
+				out = append(out, s)
+			}
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Downloads > out[j].Downloads })
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
 }
 
 // Revision returns the commit that "main" points to.
@@ -242,42 +263,69 @@ func (c *Client) Files(ctx context.Context, repo, rev string) ([]File, error) {
 	return out, nil
 }
 
+// treeEntry is one entry of a repository's file tree.
+type treeEntry struct {
+	Type string `json:"type"`
+	Path string `json:"path"`
+	Size int64  `json:"size"`
+	OID  string `json:"oid"`
+	LFS  *struct {
+		OID string `json:"oid"`
+	} `json:"lfs"`
+}
+
+// tree lists every file of repo at rev.
+func (c *Client) tree(ctx context.Context, repo, rev string) ([]treeEntry, error) {
+	if !ValidRepo(repo) || !ValidRevision(rev) {
+		return nil, fmt.Errorf("invalid repository %q or revision %q", repo, rev)
+	}
+	var tree []treeEntry
+	if err := c.get(ctx, c.Base+"/api/models/"+repo+"/tree/"+rev+"?recursive=true", &tree); err != nil {
+		return nil, err
+	}
+	return tree, nil
+}
+
+// folderFile returns the download of a tree entry that keeps its path
+// inside the model folder, and false for a file that cannot be verified.
+func folderFile(e treeEntry) (File, bool) {
+	f := File{Path: e.Path, Size: e.Size, Dest: e.Path}
+	switch {
+	case e.Type != "file" || !SafePath(e.Path):
+		return File{}, false // a hidden file such as .gitattributes, or an unsafe name
+	case e.LFS != nil && sha256Re.MatchString(e.LFS.OID):
+		f.SHA256 = e.LFS.OID
+	case e.LFS == nil && gitOIDRe.MatchString(e.OID):
+		f.GitOID = e.OID
+	default:
+		return File{}, false // no digest to verify against
+	}
+	return f, true
+}
+
 // Edge0Variant returns the whole-folder variant of an Edge0 repository, or
 // false for any other repository. An Edge0 repository holds a strata pack at
 // its root: model.json and the expert file. The variant leaves out the
 // repository's assets folder, which holds pictures for the model card.
 func (c *Client) Edge0Variant(ctx context.Context, repo, rev string) (Variant, bool, error) {
-	if !ValidRepo(repo) || !ValidRevision(rev) {
-		return Variant{}, false, fmt.Errorf("invalid repository %q or revision %q", repo, rev)
-	}
-	var tree []struct {
-		Type string `json:"type"`
-		Path string `json:"path"`
-		Size int64  `json:"size"`
-		OID  string `json:"oid"`
-		LFS  *struct {
-			OID string `json:"oid"`
-		} `json:"lfs"`
-	}
-	if err := c.get(ctx, c.Base+"/api/models/"+repo+"/tree/"+rev+"?recursive=true", &tree); err != nil {
+	tree, err := c.tree(ctx, repo, rev)
+	if err != nil {
 		return Variant{}, false, err
 	}
-	v := Variant{Name: path.Base(repo), Engine: models.EngineEdge0}
+	v, ok := edge0Variant(path.Base(repo), tree)
+	return v, ok, nil
+}
+
+func edge0Variant(name string, tree []treeEntry) (Variant, bool) {
+	v := Variant{Name: name, Engine: models.EngineEdge0}
 	var manifest, experts bool
 	for _, e := range tree {
-		if e.Type != "file" || strings.HasPrefix(e.Path, "assets/") {
+		if strings.HasPrefix(e.Path, "assets/") {
 			continue
 		}
-		f := File{Path: e.Path, Size: e.Size, Dest: e.Path}
-		switch {
-		case !SafePath(e.Path):
-			continue // a hidden file such as .gitattributes, or an unsafe name
-		case e.LFS != nil && sha256Re.MatchString(e.LFS.OID):
-			f.SHA256 = e.LFS.OID
-		case e.LFS == nil && gitOIDRe.MatchString(e.OID):
-			f.GitOID = e.OID
-		default:
-			continue // no digest to verify against
+		f, ok := folderFile(e)
+		if !ok {
+			continue
 		}
 		switch e.Path {
 		case "model.json":
@@ -291,23 +339,86 @@ func (c *Client) Edge0Variant(ctx context.Context, repo, rev string) (Variant, b
 		v.Shards++
 	}
 	if !manifest || !experts {
-		return Variant{}, false, nil
+		return Variant{}, false
 	}
 	sort.Slice(v.Files, func(i, j int) bool { return v.Files[i].Path < v.Files[j].Path })
-	return v, true, nil
+	return v, true
+}
+
+// strataParts are the files that a pack of each family needs beside it, by
+// their path in the repository. The tokenizer files at the root or in
+// tokenizer/ go with every pack.
+var strataParts = map[string][]string{
+	models.StrataQwen4: {models.StrataPLEFiles[0], "Qwen4-35B-A3B-MTP.strata"},
+}
+
+// strataVariants returns one variant for each .strata pack at the root of a
+// repository of the strata-engine kind. A variant holds the pack, the parts
+// that its family needs, and the tokenizer and template files. The other
+// packs, the picture reader and the model card's pictures stay out. A pack
+// whose required parts are missing is not offered.
+func strataVariants(tree []treeEntry) []Variant {
+	byPath := map[string]File{}
+	var shared []File
+	for _, e := range tree {
+		f, ok := folderFile(e)
+		if !ok {
+			continue
+		}
+		byPath[e.Path] = f
+		dir, base := path.Split(e.Path)
+		if (dir == "" || dir == "tokenizer/") && (strings.HasSuffix(base, ".json") || strings.HasSuffix(base, ".jinja")) {
+			shared = append(shared, f)
+		}
+	}
+	var out []Variant
+	for p, f := range byPath {
+		family := models.StrataFamily(p)
+		if family == "" || strings.Contains(p, "/") {
+			continue
+		}
+		v := Variant{Name: strings.TrimSuffix(p, path.Ext(p)), Engine: models.EngineStrata, Files: []File{f}}
+		complete := true
+		for _, part := range strataParts[family] {
+			pf, ok := byPath[part]
+			if !ok {
+				complete = false
+				break
+			}
+			v.Files = append(v.Files, pf)
+			if strings.HasSuffix(part, ".gguf") {
+				v.RAM = pf.Size
+			}
+		}
+		if !complete {
+			continue
+		}
+		v.Files = append(v.Files, shared...)
+		for _, vf := range v.Files {
+			v.Size += vf.Size
+		}
+		v.Shards = len(v.Files)
+		sort.Slice(v.Files, func(i, j int) bool { return v.Files[i].Path < v.Files[j].Path })
+		out = append(out, v)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
 }
 
 // RepoVariants lists what a repository offers for download: its GGUF
-// variants, and the whole folder when the repository is an Edge0 model. The
-// GGUF files of an Edge0 repository are parts of the folder, so they are not
-// offered alone.
+// variants, the whole folder when the repository is an Edge0 model, or one
+// variant for each .strata pack. The GGUF files of an Edge0 or a Strata
+// repository are parts of its models, so they are not offered alone.
 func (c *Client) RepoVariants(ctx context.Context, repo, rev string) ([]Variant, error) {
-	folder, ok, err := c.Edge0Variant(ctx, repo, rev)
+	tree, err := c.tree(ctx, repo, rev)
 	if err != nil {
 		return nil, err
 	}
-	if ok {
+	if folder, ok := edge0Variant(path.Base(repo), tree); ok {
 		return []Variant{folder}, nil
+	}
+	if packs := strataVariants(tree); len(packs) > 0 {
+		return packs, nil
 	}
 	files, err := c.Files(ctx, repo, rev)
 	if err != nil {
@@ -392,6 +503,60 @@ func FindVariant(vs []Variant, name string) (Variant, error) {
 		}
 	}
 	return Variant{}, errors.New("no complete GGUF variant named " + name)
+}
+
+// headerLimit bounds the bytes that Weights reads of each file. The tensor
+// index follows the keys, and the tokenizer of a large vocabulary makes
+// the keys a few MiB.
+const headerLimit = 64 << 20
+
+// Weights reads the tensor index of each GGUF file of a variant, with one
+// range request per file, and returns the bytes that llama.cpp puts on the
+// GPUs and the bytes that it keeps in system RAM. A per-layer embedding
+// table in a file of its own, as in unsloth/Qwen4-35B-A3B-GGUF, counts as
+// system RAM.
+func (c *Client) Weights(ctx context.Context, repo, rev string, v Variant) (gpu, host int64, err error) {
+	if !ValidRepo(repo) || !ValidRevision(rev) {
+		return 0, 0, fmt.Errorf("invalid repository %q or revision %q", repo, rev)
+	}
+	var all []gguf.Tensor
+	for _, f := range v.Files {
+		if !isGGUF(f.Path) {
+			continue
+		}
+		ts, err := c.tensors(ctx, repo, rev, f)
+		if err != nil {
+			return 0, 0, fmt.Errorf("%s: %w", f.Path, err)
+		}
+		all = append(all, ts...)
+	}
+	if len(all) == 0 {
+		return 0, 0, errors.New("the variant has no GGUF tensors")
+	}
+	gpu, host, _ = models.SplitTensors(all)
+	return gpu, host, nil
+}
+
+func (c *Client) tensors(ctx context.Context, repo, rev string, f File) ([]gguf.Tensor, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.FileURL(repo, rev, f.Path), nil)
+	if err != nil {
+		return nil, err
+	}
+	c.Authorize(req)
+	req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", headerLimit-1))
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	switch resp.StatusCode {
+	case http.StatusOK, http.StatusPartialContent:
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return nil, ErrAccess
+	default:
+		return nil, fmt.Errorf("hugging face: %s", resp.Status)
+	}
+	return gguf.Tensors(io.LimitReader(resp.Body, headerLimit), f.Size)
 }
 
 // FileURL is the download address of one file at one revision.
