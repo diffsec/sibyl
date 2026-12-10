@@ -64,6 +64,7 @@ qwen3-32b-q4_k_m:
 | `batch` | integer | 0, or 32 to 65536 | `--batch-size` | The logical batch size. 0 leaves llama-server's default. |
 | `ubatch` | integer | 0, or 32 to 65536, and not larger than `batch` | `--ubatch-size` | The physical batch size. A larger value makes the prompt faster and needs a larger compute buffer on the GPU. 0 leaves llama-server's default. |
 | `split_mode` | string | `layer` or `row` | `--split-mode` | How a spanning model splits across the GPUs. Empty is `layer`. It has no effect on one GPU. |
+| `backend` | string | `hip`, `vulkan` or `cuda`, as the running image holds them | The `llama-server` build | The llama.cpp backend of this model. Empty uses the hardware backend. The HIP image also holds a Vulkan build, so a model there can use `hip` or `vulkan`. The other images hold one build. The Edge0 and Strata engines run on `hip` only. |
 | `kv_cache.type_k` | string | `f32`, `f16`, `bf16`, `q8_0`, `q4_0`, `q4_1`, `iq4_nl`, `q5_0`, `q5_1` | `--cache-type-k` | The K cache type. |
 | `kv_cache.type_v` | string | same as `type_k` | `--cache-type-v` | The V cache type. |
 | `speculative.types` | list of strings | `none`, `draft-simple`, `draft-eagle3`, `draft-mtp`, `draft-dflash`, `draft-dspark`, `ngram-simple`, `ngram-map-k`, `ngram-map-k4v`, `ngram-mod`, `ngram-cache` | `--spec-type` | The speculative decoding types, tried in order. |

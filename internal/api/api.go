@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -416,6 +417,9 @@ func (s *Server) setModel(id string, set models.Settings) (int, error) {
 	if err := set.Validate(len(hw.GPUs)); err != nil {
 		return http.StatusUnprocessableEntity, err
 	}
+	if code, err := checkModelBackend(m, set, hw); err != nil {
+		return code, err
+	}
 	settings, err := models.LoadSettings(s.Paths.settingsFile())
 	if err != nil {
 		return http.StatusInternalServerError, err
@@ -813,4 +817,19 @@ func (s *Server) OllamaModels(context.Context) ([]ollama.ModelInfo, error) {
 		out = append(out, ollama.ModelInfo{ID: m.ID, Size: m.Size, Embedding: st.Embedding})
 	}
 	return out, nil
+}
+
+// checkModelBackend refuses a backend setting that the running image
+// cannot give the model. The Edge0 and Strata engines run on HIP only.
+func checkModelBackend(m models.Model, set models.Settings, hw hardware.Config) (int, error) {
+	b := hardware.Backend(set.Backend)
+	switch {
+	case b == "" || b == hw.Backend:
+		return 0, nil
+	case m.Engine != "":
+		return http.StatusUnprocessableEntity, fmt.Errorf("backend: the %s engine runs on %s only", m.Engine, hardware.BackendHIP)
+	case !slices.Contains(hardware.ModelBackends(hw.Backend), b):
+		return http.StatusUnprocessableEntity, fmt.Errorf("backend %s: the %s image has no %s build of llama-server", b, hw.Backend, b)
+	}
+	return 0, nil
 }

@@ -509,6 +509,7 @@ func TestStrataModel(t *testing.T) {
 	}
 	for _, c := range []struct{ method, path, body string }{
 		{"PUT", "/models/" + id, `{"embedding":true}`},
+		{"PUT", "/models/" + id, `{"backend":"vulkan"}`},
 		{"POST", "/models/" + id + "/benchmark", ""},
 		{"POST", "/models/" + id + "/optimize", `{"profile":"single"}`},
 	} {
@@ -555,6 +556,7 @@ func TestEdge0Model(t *testing.T) {
 	}
 	for _, c := range []struct{ method, path, body string }{
 		{"PUT", "/models/" + id, `{"embedding":true}`},
+		{"PUT", "/models/" + id, `{"backend":"vulkan"}`},
 		{"POST", "/models/" + id + "/benchmark", ""},
 		{"POST", "/models/" + id + "/optimize", `{"profile":"single"}`},
 	} {
@@ -571,5 +573,31 @@ func TestEdge0Model(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(f.paths.Models, "chat-14b.gguf")); err != nil {
 		t.Errorf("another model went with it: %v", err)
+	}
+}
+
+// A model on the HIP image can run on the Vulkan build. The API refuses a
+// backend that the running image does not hold.
+func TestModelBackend(t *testing.T) {
+	f := newFixture(t)
+	f.do(t, "PUT", "/hardware", `{"backend":"hip","gpus":[1,0],"layout":"span"}`, true)
+	if code, b := f.do(t, "PUT", "/models/big", `{"backend":"vulkan"}`, true); code != http.StatusOK {
+		t.Fatalf("PUT backend vulkan = %d %v", code, b)
+	}
+	cfg, _ := os.ReadFile(filepath.Join(f.paths.Config, "llama-swap", "config.yaml"))
+	for _, want := range []string{"/opt/llama-vulkan/bin/llama-server", "LD_LIBRARY_PATH=/opt/llama-vulkan/lib", "--device Vulkan0,Vulkan1"} {
+		if !strings.Contains(string(cfg), want) {
+			t.Errorf("config lacks %q:\n%s", want, cfg)
+		}
+	}
+	for _, body := range []string{`{"backend":"metal"}`, `{"backend":"cuda"}`} {
+		if code, b := f.do(t, "PUT", "/models/big", body, true); code != http.StatusUnprocessableEntity {
+			t.Errorf("PUT %s = %d %v, want 422", body, code, b)
+		}
+	}
+	f.do(t, "PUT", "/models/big", `{}`, true)
+	f.do(t, "PUT", "/hardware", `{"backend":"vulkan","gpus":[1,0],"layout":"span"}`, true)
+	if code, b := f.do(t, "PUT", "/models/big", `{"backend":"hip"}`, true); code != http.StatusUnprocessableEntity {
+		t.Errorf("PUT hip on the vulkan image = %d %v, want 422", code, b)
 	}
 }

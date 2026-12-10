@@ -462,6 +462,10 @@ type Settings struct {
 	// SplitMode is how a spanning model splits across the GPUs: layer (the
 	// default) or row. It has no effect on one GPU.
 	SplitMode string `yaml:"split_mode,omitempty" json:"split_mode,omitempty"`
+	// Backend runs the model on another llama.cpp backend than the
+	// hardware choice, where the image holds that build
+	// (hardware.ModelBackends). Empty uses the hardware choice.
+	Backend string `yaml:"backend,omitempty" json:"backend,omitempty"`
 	// Args are extra llama-server flags for anything the typed fields do not cover.
 	Args []string `yaml:"args,omitempty" json:"args,omitempty"`
 }
@@ -503,6 +507,11 @@ func (s Settings) Validate(selected int) error {
 	}
 	if s.CtxSize < 0 {
 		return errors.New("ctx_size: must not be negative")
+	}
+	switch hardware.Backend(s.Backend) {
+	case "", hardware.BackendHIP, hardware.BackendVulkan, hardware.BackendCUDA:
+	default:
+		return fmt.Errorf("backend %q: must be %s, %s or %s", s.Backend, hardware.BackendHIP, hardware.BackendVulkan, hardware.BackendCUDA)
 	}
 	if s.Reasoning != nil {
 		if err := s.Reasoning.Validate(); err != nil {

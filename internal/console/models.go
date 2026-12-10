@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/diffsec/sibyl/internal/client"
+	"github.com/diffsec/sibyl/internal/hardware"
 	"github.com/diffsec/sibyl/internal/hf"
 	"github.com/diffsec/sibyl/internal/modelform"
 	"github.com/diffsec/sibyl/internal/models"
@@ -152,6 +153,10 @@ func (c *Console) modelPage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	layouts := [][2]string{{"", "Hardware default (" + string(hw.Layout) + ")"}, {"span", "Span all selected GPUs"}}
+	backends := [][2]string{{"", "Hardware default (" + string(hw.Backend) + ")"}}
+	for _, b := range hardware.ModelBackends(hw.Backend)[1:] {
+		backends = append(backends, [2]string{string(b), string(b)})
+	}
 	for g := range hw.GPUs {
 		layouts = append(layouts, [2]string{"gpu:" + strconv.Itoa(g), fmt.Sprintf("Pin to selected GPU %d", g)})
 	}
@@ -201,7 +206,7 @@ func (c *Console) modelPage(w http.ResponseWriter, r *http.Request) {
 	data := pageData(r)
 	for k, v := range map[string]any{
 		"Model": m, "Head": head, "Fit": fitText(m.Fit), "Form": modelform.FromSettings(m.Settings),
-		"Layouts": layouts, "Drafts": drafts, "SimpleDrafts": simple, "CacheTypes": models.CacheTypes, "Presets": models.Presets,
+		"Layouts": layouts, "Backends": backends, "Drafts": drafts, "SimpleDrafts": simple, "CacheTypes": models.CacheTypes, "Presets": models.Presets,
 		"SpecTypes": spec, "MoE": moe, "Reasoning": reasoningControl(m), "Advisors": advisors,
 		"EngineContext": engineCtx, "EngineNote": engineNote,
 	} {
@@ -216,7 +221,7 @@ func formFromPost(r *http.Request) modelform.Form {
 	v := func(name string) string { return strings.TrimSpace(r.PostFormValue(name)) }
 	return modelform.Form{
 		Layout: v("layout"), CtxSize: v("ctxsize"), Parallel: v("parallel"), TensorSplit: v("tensorsplit"),
-		Batch: v("batch"), UBatch: v("ubatch"), SplitMode: v("splitmode"),
+		Batch: v("batch"), UBatch: v("ubatch"), SplitMode: v("splitmode"), Backend: v("backend"),
 		Embedding: r.PostFormValue("embedding") == "on", Hidden: r.PostFormValue("hidden") == "on",
 		Temperature: v("temperature"), TopK: v("topk"), TopP: v("topp"), MinP: v("minp"),
 		RepeatPenalty: v("repeatpenalty"), PresencePenalty: v("presencepenalty"),

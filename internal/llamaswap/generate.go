@@ -5,6 +5,7 @@ package llamaswap
 import (
 	"fmt"
 	"path"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -17,6 +18,14 @@ import (
 
 // ServerBinary is the llama-server path inside the inference image.
 const ServerBinary = "/opt/llama/bin/llama-server"
+
+// VulkanServerBinary is the Vulkan build of llama-server in the HIP image,
+// for a model whose backend setting is vulkan. VulkanLibDir holds its ggml
+// libraries, which have the same names as the HIP build's.
+const (
+	VulkanServerBinary = "/opt/llama-vulkan/bin/llama-server"
+	VulkanLibDir       = "/opt/llama-vulkan/lib"
+)
 
 // ModelsMount is where the models directory is mounted in the inference container.
 const ModelsMount = "/models"
@@ -57,9 +66,10 @@ type Matrix struct {
 }
 
 type ModelEntry struct {
-	Name     string `yaml:"name"`
-	Cmd      string `yaml:"cmd"`
-	Unlisted bool   `yaml:"unlisted,omitempty"`
+	Name     string   `yaml:"name"`
+	Cmd      string   `yaml:"cmd"`
+	Env      []string `yaml:"env,omitempty"`
+	Unlisted bool     `yaml:"unlisted,omitempty"`
 }
 
 // Issue records a problem with one model. Skipped is true when the generator
@@ -86,7 +96,6 @@ func Generate(hw hardware.Config, installed []models.Model, settings map[string]
 		Models:             map[string]ModelEntry{},
 	}
 	selected := len(hw.GPUs)
-	devPrefix := DevicePrefix(hw.Backend)
 
 	var issues []Issue
 	byID := make(map[string]models.Model, len(installed))
@@ -131,7 +140,26 @@ func Generate(hw hardware.Config, installed []models.Model, settings map[string]
 			issues = append(issues, Issue{ID: m.ID, Reason: "this Strata engine runs on one GPU; the model runs on GPU 0"})
 			p = placement{gpu: 0}
 		}
-		cmd := command(m, s, p, selected, devPrefix, draftPath)
+		backend := hw.Backend
+		if b := hardware.Backend(s.Backend); b != "" && b != hw.Backend {
+			switch {
+			case m.Engine != "":
+				issues = append(issues, Issue{ID: m.ID, Reason: fmt.Sprintf("backend %s: the %s engine runs on hip only; the setting is ignored", b, m.Engine)})
+			case !slices.Contains(hardware.ModelBackends(hw.Backend), b):
+				issues = append(issues, Issue{ID: m.ID, Reason: fmt.Sprintf("backend %s: the %s image has no %s build; the model runs on %s", b, hw.Backend, b, hw.Backend)})
+			default:
+				backend = b
+			}
+		}
+		bin := ServerBinary
+		var env []string
+		if backend != hw.Backend {
+			// The HIP image's LD_LIBRARY_PATH finds the HIP build's ggml
+			// libraries first, so the Vulkan build needs its own path.
+			bin = VulkanServerBinary
+			env = []string{"LD_LIBRARY_PATH=" + VulkanLibDir}
+		}
+		cmd := command(m, s, p, selected, bin, backend, draftPath)
 		if m.Engine == models.EngineEdge0 {
 			// The engine is built for HIP only, and it has no embedding mode.
 			if hw.Backend != hardware.BackendHIP || s.Embedding {
@@ -151,6 +179,7 @@ func Generate(hw hardware.Config, installed []models.Model, settings map[string]
 		cfg.Models[m.ID] = ModelEntry{
 			Name:     m.ID,
 			Cmd:      cmd,
+			Env:      env,
 			Unlisted: s.Hidden,
 		}
 		switch {
@@ -192,9 +221,10 @@ func modelPath(m models.Model) string {
 	return path.Join(ModelsMount, strings.ReplaceAll(m.Path, "\\", "/"))
 }
 
-func command(m models.Model, s models.Settings, p placement, selected int, devPrefix, draftPath string) string {
+func command(m models.Model, s models.Settings, p placement, selected int, bin string, backend hardware.Backend, draftPath string) string {
+	devPrefix := DevicePrefix(backend)
 	args := []string{
-		ServerBinary,
+		bin,
 		"--host", "127.0.0.1",
 		"--port", "${PORT}",
 		"--model", modelPath(m),
@@ -435,6 +465,8 @@ Image=%s/sibyl-llama-swap:%s-%s
 	for _, d := range devices(v, hw.Backend) {
 		fmt.Fprintf(&b, "AddDevice=%s\n", d)
 	}
-	fmt.Fprintf(&b, "Environment=%s=%s\n", visibleEnv(hw.Backend), strings.Join(idx, ","))
+	for _, mb := range hardware.ModelBackends(hw.Backend) {
+		fmt.Fprintf(&b, "Environment=%s=%s\n", visibleEnv(mb), strings.Join(idx, ","))
+	}
 	return b.String()
 }
