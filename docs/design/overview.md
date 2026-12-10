@@ -255,6 +255,8 @@ The System API also writes the backend drop-in (`internal/llamaswap` `DropIn`). 
 
 The System API learns the variant from `SIBYL_GPU_VARIANT`, and accepts only that variant's backends.
 
+The HIP image also holds a Vulkan build of `llama-server` in `/opt/llama-vulkan`, so each model on an AMD host can use either backend (`hardware.ModelBackends`). A model with `backend: vulkan` runs `/opt/llama-vulkan/bin/llama-server` with `Vulkan` device names. Its llama-swap entry sets `LD_LIBRARY_PATH=/opt/llama-vulkan/lib`, because the ggml libraries of both builds have the same names. The HIP drop-in sets `GGML_VK_VISIBLE_DEVICES` as well as `HIP_VISIBLE_DEVICES`. The final stage of the HIP image is Ubuntu 26.04 for Mesa 26.2. On two RX 7900 XTX, the b13082 Vulkan build generated 87.6 tokens per second on Qwen4-35B-A3B `Q8_0` with Mesa 26.2, and 80.2 with the Mesa 25.2 of Ubuntu 24.04. The HIP build gave 64.9. The ROCm, Edge0 and Strata binaries come from Ubuntu 24.04 stages and run on 26.04.
+
 `--split-mode tensor` is experimental upstream, and upstream gives no performance guarantee outside CUDA (`docs/multi-gpu.md` in llama.cpp). The benchmark decides if it beats `layer` on two 7900 XTX cards.
 
 ### System API
@@ -361,6 +363,7 @@ Each model has typed settings in `models.yaml`. The System API checks every valu
 | `moe.cache_mib` | `--moe-cache-mib` | 0 (off) to 1,048,576, and only with `moe.cpu_layers` |
 | `parallel` | `--parallel` | See [Context size and memory estimate](#context-size-and-memory-estimate) |
 | `tensor_split` | `--tensor-split` | The share of the layers on each GPU of a spanning model |
+| `backend` | The `llama-server` build | `hip` or `vulkan` on the HIP image. Empty uses the hardware backend. |
 | `reasoning` | `--chat-template-kwargs` | A value of the variable that the model's chat template reads |
 
 The flag names and the `--spec-type` values come from llama.cpp b11889, and llama.cpp b13082 still takes each of them. A llama.cpp upgrade must recheck them, because llama.cpp renames speculative flags between releases.
@@ -464,7 +467,7 @@ The System API refuses `moe` settings for a model file with no `expert_count`, b
 3. Each run uses 512 prompt tokens and 128 generated tokens, twice each.
 4. `GET /models/{id}/benchmark` and the model list report tokens per second for each backend, and recommend the faster one by generation speed.
 
-llama-swap runs one image, so the backend applies to every model. The recommendation is advice: the owner sets the backend on the Hardware screen.
+The recommendation is advice. On an AMD host, the owner can set the backend of one model in its settings, because the HIP image holds both builds. On the other variants, llama-swap runs one image, and the backend on the Hardware screen applies to every model.
 
 ### Embeddings for Open WebUI
 

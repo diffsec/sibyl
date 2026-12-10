@@ -226,6 +226,8 @@ func (v *modelsView) editFormWith(m client.Model, fields settingsForm) tea.Cmd {
 			huh.NewSelect[string]().Title("Split mode").Inline(true).Options(
 				huh.NewOption("Layer", ""), huh.NewOption("Row", "row"),
 			).Value(&f.SplitMode).Description("Only for a model that spans GPUs."),
+			huh.NewSelect[string]().Title("Backend").Inline(true).Options(backendChoices(v.hw.Backend)...).Value(&f.Backend).
+				Description("The llama.cpp build that runs this model. The benchmark (b) shows which is faster."),
 			huh.NewSelect[string]().Title("KV cache K type").Inline(true).Options(kv...).Value(&f.KVTypeK),
 			huh.NewSelect[string]().Title("KV cache V type").Inline(true).Options(kv...).Value(&f.KVTypeV),
 			huh.NewConfirm().Title("Embedding model").Value(&f.Embedding),
@@ -763,4 +765,14 @@ func draftChoices(list []client.Model, target string, types []string, current st
 		}
 	}
 	return out
+}
+
+// backendChoices are the backends that a model can use with the image of
+// the hardware choice. The first is the hardware choice itself.
+func backendChoices(hw hardware.Backend) []huh.Option[string] {
+	opts := []huh.Option[string]{huh.NewOption("Hardware default ("+string(hw)+")", "")}
+	for _, b := range hardware.ModelBackends(hw)[1:] {
+		opts = append(opts, huh.NewOption(string(b), string(b)))
+	}
+	return opts
 }

@@ -23,6 +23,7 @@ type Form struct {
 	Batch           string
 	UBatch          string
 	SplitMode       string // empty (layer), layer or row
+	Backend         string // empty (the hardware choice), or a backend
 	Embedding       bool
 	Hidden          bool
 	Temperature     string
@@ -88,6 +89,7 @@ func FromSettings(s models.Settings) Form {
 		Fit:             string(s.Fit),
 		Preset:          s.Preset,
 		SplitMode:       s.SplitMode,
+		Backend:         s.Backend,
 
 		Args: strings.Join(s.Args, " "),
 	}
@@ -179,6 +181,7 @@ func (f Form) Settings() (models.Settings, error) {
 		Fit:       models.FitMode(f.Fit),
 		Preset:    f.Preset,
 		SplitMode: f.SplitMode,
+		Backend:   f.Backend,
 	}
 	if v := strings.TrimSpace(f.Reasoning); v != "" {
 		name, value, ok := strings.Cut(v, "=")

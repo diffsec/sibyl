@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -217,7 +218,7 @@ func (s *Server) optimizeInput(id string, profile optimize.Profile, adv *Optimiz
 		list[i] = strconv.Itoa(g.Index)
 	}
 	in := optimize.Input{
-		Profile: profile, Settings: set, Backend: string(hw.Backend), Backends: s.runnableBackends(hw), GPUs: len(used),
+		Profile: profile, Settings: set, Backend: modelBackend(set, hw), Backends: s.runnableBackends(hw), GPUs: len(used),
 	}
 	meta := s.modelMeta(m)
 	fit := fits[id]
@@ -439,16 +440,26 @@ func (s *Server) applyOptimize(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if code, err := s.setModel(id, rec.Settings); err != nil {
+	hw, err := s.hardware()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	set := rec.Settings
+	// The image of the hardware choice can hold the faster backend's build.
+	// The model then switches alone, and the other models keep theirs.
+	perModel := req.Backend && rec.Backend != "" && slices.Contains(hardware.ModelBackends(hw.Backend), hardware.Backend(rec.Backend))
+	if perModel {
+		set.Backend = rec.Backend
+		if hardware.Backend(rec.Backend) == hw.Backend {
+			set.Backend = ""
+		}
+	}
+	if code, err := s.setModel(id, set); err != nil {
 		writeError(w, code, err)
 		return
 	}
-	if req.Backend && rec.Backend != "" {
-		hw, err := s.hardware()
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, err)
-			return
-		}
+	if req.Backend && rec.Backend != "" && !perModel {
 		gpus, err := gpu.Detect(s.Paths.SysfsRoot)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err)
@@ -467,4 +478,13 @@ func (s *Server) applyOptimize(w http.ResponseWriter, r *http.Request) {
 	st.Applied = time.Now().UTC().Format(time.RFC3339)
 	_ = s.writeOptimize(id, st)
 	s.respondApply(w)
+}
+
+// modelBackend is the backend that a model runs on: its own setting, or
+// the hardware choice.
+func modelBackend(set models.Settings, hw hardware.Config) string {
+	if set.Backend != "" {
+		return set.Backend
+	}
+	return string(hw.Backend)
 }

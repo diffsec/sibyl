@@ -46,6 +46,17 @@ func Backends(v Variant) []Backend {
 	}
 }
 
+// ModelBackends returns the backends that a model can use when the host
+// runs the image of backend b, b first. The HIP image also holds a Vulkan
+// build of llama-server, so each model there can run on either. The other
+// images hold one build.
+func ModelBackends(b Backend) []Backend {
+	if b == BackendHIP {
+		return []Backend{BackendHIP, BackendVulkan}
+	}
+	return []Backend{b}
+}
+
 // HIPTargets are the ROCm targets that the HIP image is built for. They
 // must match GPU_TARGETS in containers/llama-swap/Containerfile.hip.
 var HIPTargets = []string{"gfx1030", "gfx1100", "gfx1101", "gfx1102", "gfx1150", "gfx1151", "gfx1200", "gfx1201"}

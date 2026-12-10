@@ -390,3 +390,58 @@ func TestGenerateEdge0(t *testing.T) {
 		t.Error("the GGUF model must stay")
 	}
 }
+
+// A model with backend vulkan on the HIP image runs the Vulkan build, with
+// its own library path and Vulkan device names. The setting does not apply
+// where the image has no such build, or to an engine model.
+func TestGenerateModelBackend(t *testing.T) {
+	gguf := models.Model{ID: "qwen4-35b-a3b-q8_0", Path: "Qwen4-35B-A3B-Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf"}
+	other := models.Model{ID: "small", Path: "small.gguf"}
+	ink := models.Model{ID: "ink", Path: "Ink/Ink.strata", Engine: models.EngineStrata, Family: models.StrataInkling}
+	all := []models.Model{gguf, other, ink}
+	settings := map[string]models.Settings{
+		"qwen4-35b-a3b-q8_0": {Layout: "span", Backend: "vulkan"},
+		"small":              {Layout: "gpu:0"},
+		"ink":                {Layout: "gpu:1", Backend: "vulkan"},
+	}
+	cfg, issues := Generate(twoGPUs(hardware.LayoutSpan), all, settings)
+	q := cfg.Models["qwen4-35b-a3b-q8_0"]
+	if !strings.HasPrefix(q.Cmd, VulkanServerBinary+" ") || !strings.Contains(q.Cmd, " --device Vulkan0,Vulkan1") {
+		t.Errorf("vulkan cmd = %q", q.Cmd)
+	}
+	if len(q.Env) != 1 || q.Env[0] != "LD_LIBRARY_PATH="+VulkanLibDir {
+		t.Errorf("vulkan env = %v", q.Env)
+	}
+	s := cfg.Models["small"]
+	if !strings.HasPrefix(s.Cmd, ServerBinary+" ") || !strings.Contains(s.Cmd, " --device ROCm0") || s.Env != nil {
+		t.Errorf("hip cmd = %q, env = %v", s.Cmd, s.Env)
+	}
+	if !strings.HasPrefix(cfg.Models["ink"].Cmd, StrataLauncher) {
+		t.Errorf("strata cmd = %q", cfg.Models["ink"].Cmd)
+	}
+	if len(issues) != 1 || issues[0].ID != "ink" || issues[0].Skipped {
+		t.Errorf("want one note for the Strata model: %+v", issues)
+	}
+
+	// The CUDA image has no HIP build: the model stays on CUDA.
+	hw := twoGPUs(hardware.LayoutSpan)
+	hw.Backend = hardware.BackendCUDA
+	cfg, issues = Generate(hw, []models.Model{other}, map[string]models.Settings{"small": {Backend: "hip"}})
+	if c := cfg.Models["small"].Cmd; !strings.HasPrefix(c, ServerBinary+" ") || !strings.Contains(c, "CUDA0") {
+		t.Errorf("cuda cmd = %q", c)
+	}
+	if len(issues) != 1 || issues[0].Skipped {
+		t.Errorf("want one note: %+v", issues)
+	}
+}
+
+// The HIP drop-in also limits the Vulkan build to the selected GPUs.
+func TestDropInHIPVulkanDevices(t *testing.T) {
+	hw := hardware.Config{Backend: hardware.BackendHIP, GPUs: []int{1, 0}}
+	got := DropIn(hardware.VariantAMD, hw, "r", "t")
+	for _, want := range []string{"Environment=HIP_VISIBLE_DEVICES=0,1\n", "Environment=GGML_VK_VISIBLE_DEVICES=0,1\n"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("drop-in missing %q:\n%s", want, got)
+		}
+	}
+}

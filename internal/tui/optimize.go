@@ -132,7 +132,7 @@ func (v *modelsView) applyForm(m client.Model) tea.Cmd {
 	}
 	if r.Backend != "" {
 		fields = append(fields, huh.NewConfirm().Title("Switch the backend to "+r.Backend+" too?").
-			Description("The backend applies to every model, and llama-swap restarts.").
+			Description("On an AMD host only this model switches. Otherwise it applies to every model, and llama-swap restarts.").
 			Affirmative("Switch").Negative("Keep "+r.Baseline.Backend).Value(&v.optBackend))
 	}
 	v.form = huh.NewForm(huh.NewGroup(fields...)).WithShowHelp(false)

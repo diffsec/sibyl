@@ -125,12 +125,13 @@ func TestOptimizeRunAndApply(t *testing.T) {
 	if code, b := f.do(t, "POST", "/models/big/optimize/apply", `{"backend":true}`, true); code != 200 {
 		t.Fatalf("apply = %d %v", code, b)
 	}
+	// The HIP image holds a Vulkan build, so only this model switches.
 	hw, err := f.server.hardware()
-	if err != nil || hw.Backend != "vulkan" {
+	if err != nil || hw.Backend != "hip" {
 		t.Errorf("hardware %+v %v", hw, err)
 	}
 	set, _ := models.LoadSettings(f.paths.settingsFile())
-	if set["big"].CtxSize != 32768 {
+	if set["big"].CtxSize != 32768 || set["big"].Backend != "vulkan" {
 		t.Errorf("settings %+v", set["big"])
 	}
 	if _, b := f.do(t, "GET", "/models/big/optimize", "", true); b["applied"] == nil {

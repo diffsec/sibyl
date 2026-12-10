@@ -1,5 +1,7 @@
 # llama.cpp (HIP/ROCm) + llama-swap, for the Radeon and Ryzen GPUs that ROCm
 # supports. GPU_TARGETS must match hardware.HIPTargets, which a test checks.
+# The image also holds a Vulkan build of llama-server in /opt/llama-vulkan,
+# for a model whose backend setting is vulkan (hardware.ModelBackends).
 
 
 FROM docker.io/rocm/dev-ubuntu-24.04:7.2.4-complete AS build
@@ -133,6 +135,36 @@ RUN set -eu; \
     test -x /out/opt/strata/q4-lite/strata-q4-lite; \
     test -f /out/opt/strata/terminal/serve/server.py
 
+# The Vulkan build of llama-server. It builds on the same Ubuntu release as
+# the final stage, so that it links against the final stage's libraries.
+FROM docker.io/ubuntu:26.04 AS vulkan-build
+
+ARG LLAMA_CPP_REF=b13082
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends build-essential cmake git ca-certificates libssl-dev \
+        libvulkan-dev glslc spirv-headers \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN git clone --depth 1 --branch "${LLAMA_CPP_REF}" https://github.com/ggml-org/llama.cpp /src
+
+COPY patches/ /patches/
+RUN for p in /patches/*.patch; do [ -e "$p" ] || continue; git -C /src apply --verbose "$p"; done
+
+WORKDIR /src
+RUN cmake -S . -B build \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DGGML_VULKAN=ON \
+        -DGGML_NATIVE=OFF \
+        -DLLAMA_BUILD_TESTS=OFF \
+        -DLLAMA_BUILD_EXAMPLES=OFF \
+        -DLLAMA_BUILD_UI=OFF \
+        -DLLAMA_USE_PREBUILT_UI=OFF \
+    && cmake --build build --config Release -j"$(nproc)" --target llama-server \
+    && mkdir -p /out/opt/llama-vulkan/bin /out/opt/llama-vulkan/lib \
+    && cp build/bin/llama-server /out/opt/llama-vulkan/bin/ \
+    && find build -name '*.so*' -exec cp -P {} /out/opt/llama-vulkan/lib/ \;
+
 FROM docker.io/ubuntu:24.04 AS llama-swap-dl
 
 ARG LLAMA_SWAP_VERSION=266
@@ -143,16 +175,22 @@ RUN apt-get update \
 COPY fetch-llama-swap.sh /usr/local/bin/fetch-llama-swap.sh
 RUN /usr/local/bin/fetch-llama-swap.sh "${LLAMA_SWAP_VERSION}" "${LLAMA_SWAP_SHA256}" /out
 
-FROM docker.io/ubuntu:24.04
+# Ubuntu 26.04 for Mesa 26.2. On two RX 7900 XTX, its Vulkan driver
+# generated 87.6 tokens per second on Qwen4-35B-A3B Q8_0, and the Mesa 25.2
+# of Ubuntu 24.04 gave 80.2. The ROCm, Edge0 and Strata binaries from the
+# 24.04 stages run on it.
+FROM docker.io/ubuntu:26.04
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates libgomp1 libssl3t64 curl \
         libdrm2 libdrm-amdgpu1 libelf1t64 libnuma1 python3 python3-venv \
+        libvulkan1 mesa-vulkan-drivers \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system --gid 10001 app \
     && useradd --system --uid 10001 --gid 10001 --home /app --no-create-home app
 
 COPY --from=build /out/ /
+COPY --from=vulkan-build /out/ /
 COPY --from=llama-swap-dl /out/llama-swap /app/llama-swap
 # The Edge0 engine, its server, and the server's Python packages at the
 # versions that the engine pins.
@@ -170,6 +208,7 @@ COPY config.yaml /app/config/config.yaml
 COPY check-libs.sh /usr/local/bin/check-libs.sh
 # Fail the build if any binary or library has an unresolved dependency.
 RUN LD_LIBRARY_PATH=/opt/rocm/lib:/opt/llama/lib /usr/local/bin/check-libs.sh /opt/llama/bin /opt/llama/lib /opt/rocm/lib \
+    && LD_LIBRARY_PATH=/opt/llama-vulkan/lib /usr/local/bin/check-libs.sh /opt/llama-vulkan/bin /opt/llama-vulkan/lib \
     && LD_LIBRARY_PATH=/opt/strata/inkling /usr/local/bin/check-libs.sh /opt/strata/inkling \
     && LD_LIBRARY_PATH=/opt/strata/q4-lite /usr/local/bin/check-libs.sh /opt/strata/q4-lite
 

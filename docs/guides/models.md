@@ -217,7 +217,10 @@ On the test host, at temperature 0 with reasoning off:
 | Engine | GPUs | Prompt, 4,233 tokens | Generation |
 |---|---|---|---|
 | llama.cpp b13082 Vulkan, `Q8_0` | 2 | 2,255 tokens per second | 76.5 to 77.4 tokens per second |
+| llama.cpp b13082 HIP, `Q8_0` | 2 | 4,235 tokens per second (4,148 tokens) | 63.6 tokens per second |
 | Strata, `Balanced` with MTP | 1 | 2,114 tokens per second | 90.1 to 106.0 tokens per second |
+
+The benchmark on the same host gave Vulkan 3,278 prompt and 87.7 generated tokens per second, and HIP 2,332 and 64.9. On the AMD variant, set the model's Backend to `vulkan` to run the `Q8_0` file on the Vulkan build. The Strata models stay on HIP.
 
 ## Benchmark the backends
 
@@ -226,9 +229,9 @@ A backend is the GPU library that llama.cpp uses: `hip` (ROCm), `cuda` or `vulka
 1. On the Models screen, select a model and press `b`. In the web console, choose Benchmark on the Models page.
 2. Wait a few minutes. Sibyl unloads the running models and measures each backend of your variant on that model.
 3. Read the result in the model's details on the Models screen. The TUI names a faster backend only when it generates at least 5% faster. A smaller gap is within the noise of one run, so it says that the backends are within 5% of each other.
-4. If you want the faster backend, change it on the Hardware screen.
-
-The backend applies to every model, because llama-swap runs one image.
+4. If you want the faster backend, set it for the model:
+   - On an AMD host, open the model's settings and set Backend. The HIP image holds a Vulkan build too, so the other models keep their backend.
+   - On an NVIDIA or Intel host, change the backend on the Hardware screen. It applies to every model, because those images hold one build.
 
 ## Optimize a model
 
@@ -240,7 +243,7 @@ The optimizer measures llama.cpp settings for one model on your hardware, and re
    - Throughput: the total speed over parallel requests, where each request keeps at least half the speed of one alone.
 3. Wait 5 to 15 minutes. Sibyl unloads the running models while the optimizer runs. Press `o` again to cancel.
 4. Read the result in the model's details: the speed now, the best speed, and each setting that changes.
-5. Press `a` to apply the settings. In the web console, use "Apply these settings". If a different backend was faster, Sibyl asks whether to switch the backend too. The backend applies to every model.
+5. Press `a` to apply the settings. In the web console, use "Apply these settings". If a different backend was faster, Sibyl asks whether to switch the backend too. On an AMD host, only this model switches. On the other variants, the backend applies to every model.
 
 If the router has a provider with a key, you can choose an advisor when you start. The advisor is a provider model that proposes more settings after the fixed stages, and the optimizer measures them like the others. It gets the GPUs, the system RAM, the model facts and the measurements. It gets no prompts, no user data and no file paths. Each run makes one call, and the router counts its cost under `@optimizer`.
 
