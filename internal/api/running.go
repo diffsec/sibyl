@@ -180,8 +180,8 @@ func (s *Server) loadModel(w http.ResponseWriter, r *http.Request) {
 }
 
 // ramShort returns an error when the host does not have the free system
-// RAM that model id keeps while it runs. Only an Edge0 model has such a
-// need. A model that llama-swap already runs holds its RAM, so it passes.
+// RAM that model id keeps while it runs. Only an Edge0 model and a Qwen4
+// Strata pack have such a need. A model that llama-swap already runs holds its RAM, so it passes.
 // The launcher in the image makes the same check, for a load that a chat
 // request starts.
 func (s *Server) ramShort(ctx context.Context, id string) error {

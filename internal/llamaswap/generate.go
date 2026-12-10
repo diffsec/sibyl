@@ -126,6 +126,11 @@ func Generate(hw hardware.Config, installed []models.Model, settings map[string]
 			}
 		}
 		p := place(hw, s, selected)
+		if m.Engine == models.EngineStrata && m.Family != models.StrataInkling && p.span && selected > 1 {
+			// Only strata-inkling splits a model across GPUs.
+			issues = append(issues, Issue{ID: m.ID, Reason: "this Strata engine runs on one GPU; the model runs on GPU 0"})
+			p = placement{gpu: 0}
+		}
 		cmd := command(m, s, p, selected, devPrefix, draftPath)
 		if m.Engine == models.EngineEdge0 {
 			// The engine is built for HIP only, and it has no embedding mode.
@@ -134,6 +139,14 @@ func Generate(hw hardware.Config, installed []models.Model, settings map[string]
 				continue
 			}
 			cmd = edge0Command(m, s, p, selected)
+		}
+		if m.Engine == models.EngineStrata {
+			// The engines are built for HIP only, and they have no embedding mode.
+			if hw.Backend != hardware.BackendHIP || s.Embedding {
+				issues = append(issues, Issue{ID: m.ID, Reason: "a Strata model needs the hip backend, and it cannot be an embedding model", Skipped: true})
+				continue
+			}
+			cmd = strataCommand(m, s, p, selected)
 		}
 		cfg.Models[m.ID] = ModelEntry{
 			Name:     m.ID,
@@ -246,23 +259,49 @@ const Edge0Launcher = "/opt/venv/bin/python /opt/edge0/launch.py"
 // position in the selected GPU list. A spanning model is a layer split across
 // every selected GPU. The llama.cpp settings do not apply to this engine.
 func edge0Command(m models.Model, s models.Settings, p placement, selected int) string {
-	gpus := strconv.Itoa(p.gpu)
-	if p.span && selected > 1 {
-		parts := make([]string, selected)
-		for i := range parts {
-			parts[i] = strconv.Itoa(i)
-		}
-		gpus = strings.Join(parts, ",")
-	}
 	args := []string{
 		Edge0Launcher,
 		"--model-dir", modelPath(m),
 		"--alias", m.ID,
-		"--gpus", gpus,
+		"--gpus", gpuList(p, selected),
 		"--context", strconv.Itoa(m.Edge0Context(s.CtxSize)),
 		"--port", "${PORT}",
 	}
 	return strings.Join(args, " ")
+}
+
+// StrataLauncher starts Strata's server for one .strata pack. It is in the
+// HIP llama-swap image.
+const StrataLauncher = "/opt/strata/venv/bin/python /opt/strata/launch.py"
+
+// strataCommand is the launcher command for a .strata pack. The launcher
+// picks the engine from the family. GPU numbers are as HIP numbers them
+// inside the container. A spanning Inkling model splits its experts across
+// every selected GPU. The llama.cpp settings do not apply to these engines.
+func strataCommand(m models.Model, s models.Settings, p placement, selected int) string {
+	args := []string{
+		StrataLauncher,
+		"--pack", modelPath(m),
+		"--family", m.Family,
+		"--alias", m.ID,
+		"--gpus", gpuList(p, selected),
+		"--context", strconv.Itoa(models.StrataContext(s.CtxSize)),
+		"--port", "${PORT}",
+	}
+	return strings.Join(args, " ")
+}
+
+// gpuList returns the GPU numbers of a placement for a launcher: one GPU,
+// or every selected GPU for a spanning model.
+func gpuList(p placement, selected int) string {
+	if !p.span || selected < 2 {
+		return strconv.Itoa(p.gpu)
+	}
+	parts := make([]string, selected)
+	for i := range parts {
+		parts[i] = strconv.Itoa(i)
+	}
+	return strings.Join(parts, ",")
 }
 
 // matrix lists which models can run together:

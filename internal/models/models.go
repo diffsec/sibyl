@@ -24,18 +24,85 @@ import (
 // runs. A GGUF model has an empty Engine, and llama.cpp runs it.
 const EngineEdge0 = "edge0"
 
+// EngineStrata is the Engine of a .strata pack, which an engine of the
+// Strata project (github.com/Niko1221/Strata) runs. Family names the engine.
+const EngineStrata = "strata"
+
+// The Strata families that the image has an engine for.
+const (
+	// StrataInkling is Inkling 2 Mini. The engine is strata-inkling.
+	StrataInkling = "inkling"
+	// StrataQwen4 is Qwen4-35B-A3B. The engine is strata-q4-lite. The pack
+	// needs the PLE table, a GGUF file that the engine keeps in system RAM.
+	StrataQwen4 = "qwen4"
+)
+
+// strataPacks maps the file name prefix of a model pack to its family. The
+// other .strata files of a repository, such as Vision, MTP and Engram, are
+// parts of a model, and they have other names.
+var strataPacks = []struct {
+	prefix, family string
+	parts          []string
+}{
+	{"Inkling-2-Mini-SQ-", StrataInkling, nil},
+	{"Qwen4-35B-A3B-", StrataQwen4, []string{"Vision", "MTP", "Loop"}},
+}
+
+// StrataFamily returns the family of a .strata file name, or "" when the
+// file is not a model pack that the image can run.
+func StrataFamily(name string) string {
+	if !strings.EqualFold(filepath.Ext(name), ".strata") {
+		return ""
+	}
+	stem := strings.TrimSuffix(name, filepath.Ext(name))
+	for _, p := range strataPacks {
+		rest, ok := strings.CutPrefix(stem, p.prefix)
+		if !ok || rest == "" {
+			continue
+		}
+		for _, part := range p.parts {
+			if strings.HasPrefix(rest, part) {
+				return ""
+			}
+		}
+		return p.family
+	}
+	return ""
+}
+
+// StrataPLEFiles are the PLE tables of Qwen4-35B-A3B, in the order that the
+// launcher takes them. The Q4 table is Strata's default.
+var StrataPLEFiles = []string{"Qwen4-35B-A3B-PLE-Q4.gguf", "Qwen4-35B-A3B-PLE-Q8_0.gguf"}
+
+// StrataDefaultContext is the context that a Strata model runs with when
+// its settings name none. Inkling 2 Mini and Qwen4-35B-A3B were measured
+// with it on one RX 7900 XTX.
+const StrataDefaultContext = 32768
+
+// StrataContext returns the context that a Strata model runs with for the
+// ctx_size setting.
+func StrataContext(ctxSize int) int {
+	if ctxSize > 0 {
+		return ctxSize
+	}
+	return StrataDefaultContext
+}
+
 // Model is one installed model: a GGUF model, listed once by its first
-// shard, or an Edge0 model folder.
+// shard, an Edge0 model folder, or a .strata pack.
 type Model struct {
 	ID     string `json:"id"`
 	Path   string `json:"path"` // relative to the models directory, or to its pool
 	Engine string `json:"engine,omitempty"`
+	// Family is the Strata family of a .strata pack, such as "inkling".
+	Family string `json:"family,omitempty"`
 	// Context is the context length that an Edge0 folder declares. A GGUF
 	// model's context is in its file metadata.
 	Context int `json:"context,omitempty"`
 	// RAM is the system memory that an Edge0 model keeps while it runs on
-	// one GPU. Edge0RAMOn gives the lower figure of a model that spans
-	// GPUs. A GGUF model runs from VRAM, and it has no value here.
+	// one GPU, or the PLE table that a Qwen4 Strata pack keeps. Edge0RAMOn
+	// gives the lower figure of an Edge0 model that spans GPUs. A GGUF
+	// model runs from VRAM, and it has no value here.
 	RAM    int64  `json:"ram_bytes,omitempty"`
 	Pool   string `json:"pool,omitempty"` // empty for the models directory
 	Size   int64  `json:"size_bytes"`
@@ -69,9 +136,10 @@ func Edge0RAM(experts int64) int64 { return experts + Edge0RAMOverhead }
 const Edge0SpanShare = 0.65
 
 // Edge0RAMOn returns the system memory that the model keeps while it runs
-// on the given number of GPUs. A GGUF model has none.
+// on the given number of GPUs. A GGUF model has none. Only an Edge0 model
+// keeps less on more GPUs.
 func (m Model) Edge0RAMOn(gpus int) int64 {
-	if m.RAM == 0 || gpus < 2 {
+	if m.RAM == 0 || gpus < 2 || m.Engine != EngineEdge0 {
 		return m.RAM
 	}
 	experts := m.RAM - Edge0RAMOverhead
@@ -159,10 +227,22 @@ var (
 	idUnsafe   = regexp.MustCompile(`[^a-z0-9._-]+`)
 )
 
-// Scan walks dir for *.gguf files. It skips multimodal projector files
-// (mmproj-*), and lists a split model once with the size of all shards.
+// Scan walks dir for *.gguf files and .strata packs. It skips multimodal
+// projector files (mmproj-*), and lists a split model once with the size of
+// all shards. A GGUF file beside a .strata pack is a part of the pack, such
+// as the PLE table of Qwen4-35B-A3B, so it is not listed.
 func Scan(dir string) ([]Model, error) {
 	byID := map[string]*Model{}
+	strataDir := map[string]bool{}
+	holdsPack := func(d string) bool {
+		if v, ok := strataDir[d]; ok {
+			return v
+		}
+		entries, _ := os.ReadDir(d)
+		v := slices.ContainsFunc(entries, func(e fs.DirEntry) bool { return !e.IsDir() && StrataFamily(e.Name()) != "" })
+		strataDir[d] = v
+		return v
+	}
 	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -192,7 +272,18 @@ func Scan(dir string) ([]Model, error) {
 			return filepath.SkipDir
 		}
 		name := d.Name()
+		if family := StrataFamily(name); family != "" {
+			m, err := strataModel(dir, path, family)
+			if err != nil {
+				return err
+			}
+			byID[m.ID] = &m
+			return nil
+		}
 		if !strings.HasSuffix(strings.ToLower(name), ".gguf") || strings.HasPrefix(strings.ToLower(name), "mmproj") {
+			return nil
+		}
+		if holdsPack(filepath.Dir(path)) {
 			return nil
 		}
 		info, err := d.Info()
@@ -234,6 +325,42 @@ func Scan(dir string) ([]Model, error) {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out, nil
+}
+
+// strataModel returns the model of the .strata pack at path. Its size
+// counts the parts that the launcher starts it with. A Qwen4 pack keeps its
+// PLE table in system RAM.
+func strataModel(dir, path, family string) (Model, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return Model{}, err
+	}
+	rel, err := filepath.Rel(dir, path)
+	if err != nil {
+		return Model{}, err
+	}
+	m := Model{
+		ID:     ID(strings.TrimSuffix(rel, filepath.Ext(rel))),
+		Path:   rel,
+		Engine: EngineStrata,
+		Family: family,
+		Size:   info.Size(),
+		Shards: 1,
+	}
+	if family == StrataQwen4 {
+		folder := filepath.Dir(path)
+		for _, name := range StrataPLEFiles {
+			if fi, err := os.Stat(filepath.Join(folder, name)); err == nil {
+				m.RAM = fi.Size()
+				m.Size += fi.Size()
+				break
+			}
+		}
+		if fi, err := os.Stat(filepath.Join(folder, "Qwen4-35B-A3B-MTP.strata")); err == nil {
+			m.Size += fi.Size()
+		}
+	}
+	return m, nil
 }
 
 // edge0Manifest is the part of an Edge0 folder's model.json that Sibyl reads.

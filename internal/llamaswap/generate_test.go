@@ -290,6 +290,58 @@ func TestGenerateReasoningEffort(t *testing.T) {
 	}
 }
 
+func TestGenerateStrata(t *testing.T) {
+	ink := models.Model{ID: "inkling-2-mini-sq-20", Path: "Inkling-2-Mini-SQ-20/Inkling-2-Mini-SQ-20.strata", Engine: models.EngineStrata, Family: models.StrataInkling}
+	q4 := models.Model{ID: "qwen4-35b-a3b-balanced", Path: "Qwen4-35B-A3B-Balanced/Qwen4-35B-A3B-Balanced.strata", Engine: models.EngineStrata, Family: models.StrataQwen4}
+	both := []models.Model{ink, q4}
+
+	settings := map[string]models.Settings{
+		"inkling-2-mini-sq-20":   {Layout: "gpu:1", CtxSize: 65536},
+		"qwen4-35b-a3b-balanced": {Layout: "gpu:0"},
+	}
+	cfg, issues := Generate(twoGPUs(hardware.LayoutSpan), both, settings)
+	if len(issues) != 0 {
+		t.Fatalf("issues = %+v", issues)
+	}
+	want := StrataLauncher + " --pack /models/Inkling-2-Mini-SQ-20/Inkling-2-Mini-SQ-20.strata --family inkling --alias inkling-2-mini-sq-20 --gpus 1 --context 65536 --port ${PORT}"
+	if cmd := cfg.Models["inkling-2-mini-sq-20"].Cmd; cmd != want {
+		t.Errorf("inkling cmd = %q, want %q", cmd, want)
+	}
+	want = StrataLauncher + " --pack /models/Qwen4-35B-A3B-Balanced/Qwen4-35B-A3B-Balanced.strata --family qwen4 --alias qwen4-35b-a3b-balanced --gpus 0 --context 32768 --port ${PORT}"
+	if cmd := cfg.Models["qwen4-35b-a3b-balanced"].Cmd; cmd != want {
+		t.Errorf("qwen4 cmd = %q, want %q", cmd, want)
+	}
+
+	// Spanning: Inkling splits its experts across both GPUs. The Qwen4
+	// engine runs on one GPU, so it goes to GPU 0 with a note.
+	cfg, issues = Generate(twoGPUs(hardware.LayoutSpan), both, nil)
+	if !strings.Contains(cfg.Models["inkling-2-mini-sq-20"].Cmd, " --gpus 0,1 ") {
+		t.Errorf("inkling span cmd = %q", cfg.Models["inkling-2-mini-sq-20"].Cmd)
+	}
+	if !strings.Contains(cfg.Models["qwen4-35b-a3b-balanced"].Cmd, " --gpus 0 ") {
+		t.Errorf("qwen4 span cmd = %q", cfg.Models["qwen4-35b-a3b-balanced"].Cmd)
+	}
+	if len(issues) != 1 || issues[0].ID != "qwen4-35b-a3b-balanced" || issues[0].Skipped {
+		t.Errorf("want one note for the Qwen4 model: %+v", issues)
+	}
+	mx := cfg.Routing.Router.Settings.Matrix
+	if len(mx.Sets) != 2 || mx.Sets["pinned"] == "" {
+		t.Errorf("Qwen4 must be pinned, Inkling must span: sets = %+v", mx.Sets)
+	}
+
+	// The engines are built for HIP only, and have no embedding mode.
+	hw := twoGPUs(hardware.LayoutSpan)
+	hw.Backend = hardware.BackendVulkan
+	cfg, issues = Generate(hw, both, nil)
+	if len(cfg.Models) != 0 || len(issues) < 2 {
+		t.Errorf("want both skipped on vulkan: models = %+v, issues = %+v", cfg.Models, issues)
+	}
+	cfg, _ = Generate(twoGPUs(hardware.LayoutSpan), []models.Model{ink}, map[string]models.Settings{"inkling-2-mini-sq-20": {Embedding: true}})
+	if _, ok := cfg.Models["inkling-2-mini-sq-20"]; ok {
+		t.Error("a Strata model cannot be an embedding model")
+	}
+}
+
 func TestGenerateEdge0(t *testing.T) {
 	edge0 := models.Model{ID: "edge0-145b-q3k", Path: "Edge0-145B-q3k", Engine: models.EngineEdge0, Context: 262144}
 	chat := models.Model{ID: "chat-14b", Path: "chat-14b-Q8_0.gguf"}

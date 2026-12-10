@@ -4,7 +4,7 @@
 
 FROM docker.io/rocm/dev-ubuntu-24.04:7.2.4-complete AS build
 
-ARG LLAMA_CPP_REF=b12600
+ARG LLAMA_CPP_REF=b13082
 # RDNA2 (RX 6800/6900, PRO W6800), RDNA3 (RX 7000, PRO W7000), RDNA3.5
 # (Ryzen AI 300 and Strix Halo APUs), RDNA4 (RX 9000, AI PRO R9700). The same
 # list as llama.cpp's own ROCm image, without the Instinct cards.
@@ -20,7 +20,8 @@ RUN git clone --depth 1 --branch "${LLAMA_CPP_REF}" https://github.com/ggml-org/
 # Fixes that llama.cpp did not merge yet. patches/README.md gives the source
 # of each file and says when to remove it.
 COPY patches/ /patches/
-RUN git -C /src apply --verbose /patches/*.patch
+# With no patch in the directory, the loop applies nothing.
+RUN for p in /patches/*.patch; do [ -e "$p" ] || continue; git -C /src apply --verbose "$p"; done
 
 WORKDIR /src
 RUN HIPCXX="$(hipconfig -l)/clang" HIP_PATH="$(hipconfig -R)" \
@@ -95,6 +96,43 @@ RUN /usr/local/bin/collect-rocm-libs.sh /out "${EDGE0_GPU_TARGETS}" build/strata
     && cp -r serve strata_control strata_cli tools requirements.txt /out/opt/edge0/ \
     && find /out/opt/edge0 -name '__pycache__' -prune -exec rm -rf {} +
 
+# Strata (github.com/Niko1221/Strata) engines for .strata packs, and the
+# project's Python server. The project publishes prebuilt engines for the RX
+# 7900 cards (gfx1100 to gfx1103, gfx1150). Each tarball holds the engine and
+# its own HIP runtime. A release ships only the engines that changed, so each
+# engine has its own release tag. llama-swap starts them through
+# strata-launch.py.
+FROM docker.io/ubuntu:24.04 AS strata-dl
+
+ARG STRATA_INKLING=v0.2.25/strata-inkling-0.1.73-linux-x86_64-hip-rx7900.tar.gz
+ARG STRATA_INKLING_SHA256=3dce219645e9b55159f010c740456ff2507f77621a064c74c156b25f540a713a
+# strata-q4-lite 0.1.74 (Strata 0.2.26) is the first to run Qwen4-35B-A3B.
+ARG STRATA_Q4_LITE=v0.2.28/strata-q4-lite-0.1.76-linux-x86_64-hip-rx7900.tar.gz
+ARG STRATA_Q4_LITE_SHA256=ea4cbcc9255c7a905fc7287236ae31ed2946bfc5081fe0283944bc31c72f9c8d
+# The server source: tag v0.2.29. Its server takes the arch names of both
+# engines, and its requirements add zstandard to read the pack manifests.
+ARG STRATA_REF=c9eea9679fa71b2bb73b4e46128d8b91748c93d1
+ARG STRATA_SRC_SHA256=d49e402fe1d102ff419f41d92f1e7f2cd3c9e6d3fb0364a7775f2226fff7c85d
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /dl
+RUN set -eu; \
+    base=https://github.com/Niko1221/Strata; \
+    curl -fsSL -o inkling.tgz "$base/releases/download/${STRATA_INKLING}"; \
+    curl -fsSL -o q4.tgz "$base/releases/download/${STRATA_Q4_LITE}"; \
+    curl -fsSL -o src.tgz "$base/archive/${STRATA_REF}.tar.gz"; \
+    printf '%s  %s\n' "${STRATA_INKLING_SHA256}" inkling.tgz "${STRATA_Q4_LITE_SHA256}" q4.tgz "${STRATA_SRC_SHA256}" src.tgz \
+        | sha256sum -c -; \
+    mkdir -p /out/opt/strata/inkling /out/opt/strata/q4-lite; \
+    tar -xzf inkling.tgz -C /out/opt/strata/inkling; \
+    tar -xzf q4.tgz -C /out/opt/strata/q4-lite; \
+    tar -xzf src.tgz -C /out/opt/strata --strip-components=1 --wildcards '*/terminal'; \
+    test -x /out/opt/strata/inkling/strata-inkling; \
+    test -x /out/opt/strata/q4-lite/strata-q4-lite; \
+    test -f /out/opt/strata/terminal/serve/server.py
+
 FROM docker.io/ubuntu:24.04 AS llama-swap-dl
 
 ARG LLAMA_SWAP_VERSION=266
@@ -122,10 +160,18 @@ COPY --from=edge0-build /out/ /
 RUN python3 -m venv /opt/venv \
     && /opt/venv/bin/pip install --no-cache-dir -r /opt/edge0/requirements.txt
 COPY edge0-launch.py /opt/edge0/launch.py
+# The Strata engines, their server, and the server's Python packages at the
+# versions that the project pins.
+COPY --from=strata-dl /out/ /
+RUN python3 -m venv /opt/strata/venv \
+    && /opt/strata/venv/bin/pip install --no-cache-dir -r /opt/strata/terminal/requirements.txt
+COPY strata-launch.py /opt/strata/launch.py
 COPY config.yaml /app/config/config.yaml
 COPY check-libs.sh /usr/local/bin/check-libs.sh
 # Fail the build if any binary or library has an unresolved dependency.
-RUN LD_LIBRARY_PATH=/opt/rocm/lib:/opt/llama/lib /usr/local/bin/check-libs.sh /opt/llama/bin /opt/llama/lib /opt/rocm/lib
+RUN LD_LIBRARY_PATH=/opt/rocm/lib:/opt/llama/lib /usr/local/bin/check-libs.sh /opt/llama/bin /opt/llama/lib /opt/rocm/lib \
+    && LD_LIBRARY_PATH=/opt/strata/inkling /usr/local/bin/check-libs.sh /opt/strata/inkling \
+    && LD_LIBRARY_PATH=/opt/strata/q4-lite /usr/local/bin/check-libs.sh /opt/strata/q4-lite
 
 # GPU_MAX_HW_QUEUES=1: with the default of 4 queues per process, two idle
 # llama-server processes on one RX 7900 XTX kept it 100% busy at its top

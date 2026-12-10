@@ -21,12 +21,12 @@ You can manage models in two places:
 
 | Fit | Meaning |
 |---|---|
-| `gpu` | The file fits in the VRAM of the selected GPUs, with room for the context. |
+| `gpu` | The weights that llama.cpp puts on the GPUs fit in the VRAM of the selected GPUs, with room for the context. |
 | `split` | The model needs system RAM as well, and it runs slower. |
 | `no` | The model is too large for this host. |
 | `?` | The GPU does not report its VRAM. This is normal on NVIDIA and Intel. |
 
-The fit estimate compares the file size with the VRAM of the selected GPUs, less 2 GiB per GPU for the context. Some `split` models still run fully on the GPUs, because llama.cpp keeps a large token embedding table in system RAM. The model card says so.
+The fit estimate compares the file size with the VRAM of the selected GPUs, less 2 GiB per GPU for the context. When the file is larger, Sibyl reads the list of tensors in each file. llama.cpp keeps the token embedding tables in system RAM, so Sibyl does not count them against VRAM.
 
 The download runs in the background, and you can leave the screen. Sibyl does these things for each download:
 
@@ -173,7 +173,7 @@ A client can pick a preset for one request without a model reload. Ask for the m
 
 ## Inkling 2 Mini
 
-Inkling 2 Mini is a looped Mixture of Experts model from Thinking Machines Lab. Its middle 12 layers run 3 times for each token. Sibyl runs it from llama.cpp b12600.
+Inkling 2 Mini is a looped Mixture of Experts model from Thinking Machines Lab. Its middle 12 layers run 3 times for each token. Sibyl runs it from llama.cpp b13082.
 
 1. Download a variant from `unsloth/Inkling-2-Mini-GGUF` or from `ggml-org/Inkling-2-Mini-GGUF`. For the Unsloth repository, Sibyl downloads the file from its `Mainline_Support` folder, because llama.cpp cannot load the file of the same name at the top of the repository.
 2. Open the model's settings and set Layout to one GPU, if the file fits on one GPU. The loop sends each token across the GPUs many times, so a model that spans GPUs is slow.
@@ -198,6 +198,26 @@ These limits apply:
 - The Unsloth files need a llama.cpp fix that the AMD and Intel images of Sibyl have. The NVIDIA image does not have it.
 - The `draft-mtp` type does not apply, and llama.cpp b12600 cannot run the model's DSpark drafter.
 - The Reasoning setting offers `none`, `minimal`, `low`, `medium`, `high`, `xhigh` and `max`. The template refuses any other value.
+
+### Inkling 2 Mini in Strata
+
+On the AMD variant, the Strata engine runs the `.strata` packs of `strata-engine/Inkling-2-Mini-Strata`. Download `Inkling-2-Mini-SQ-20` from that repository. On one RX 7900 XTX it read a 4,825-token prompt at 2,174 tokens per second and generated at 67.7 to 79.6 tokens per second. The same prompt in llama.cpp with the IQ4_NL file ran at 702 and 26.2. A Strata model that spans the GPUs splits its experts across them. [The design](../design/overview.md#strata-models) gives the details.
+
+## Qwen4-35B-A3B
+
+Qwen4-35B-A3B is a Mixture of Experts model with a 20B n-gram embedding table, which the GGUF files keep in a second file. Sibyl runs it in two ways:
+
+- llama.cpp b13082 or later runs the GGUF files, such as `Q8_0` from `unsloth/Qwen4-35B-A3B-GGUF`. The model can span the GPUs. Older llama.cpp releases stop with `unknown pre-tokenizer type: 'qwen4'`.
+- On the AMD variant, the Strata engine runs a pack from `strata-engine/Qwen4-35B-A3B-Strata`. It runs on one GPU only.
+
+The second file holds the n-gram table, and llama.cpp keeps it in system RAM. The download picker rates `Q8_0` as "fits in VRAM" on two 24 GB GPUs, because 37.7 GB of its weights go to the GPUs.
+
+On the test host, at temperature 0 with reasoning off:
+
+| Engine | GPUs | Prompt, 4,233 tokens | Generation |
+|---|---|---|---|
+| llama.cpp b13082 Vulkan, `Q8_0` | 2 | 2,255 tokens per second | 76.5 to 77.4 tokens per second |
+| Strata, `Balanced` with MTP | 1 | 2,114 tokens per second | 90.1 to 106.0 tokens per second |
 
 ## Benchmark the backends
 

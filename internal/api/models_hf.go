@@ -2,10 +2,12 @@ package api
 
 import (
 	"bufio"
+	"context"
 	"net/http"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/diffsec/sibyl/internal/gpu"
 	"github.com/diffsec/sibyl/internal/hardware"
@@ -17,13 +19,12 @@ import (
 type Fit string
 
 const (
-	// FitGPU means the whole file fits in the selected GPUs' VRAM, with room for the KV cache.
+	// FitGPU means the weights that llama.cpp puts on the GPUs fit in the
+	// selected GPUs' VRAM, with room for the KV cache.
 	FitGPU Fit = "gpu"
-	// FitSplit means the file needs system RAM as well. Models whose token
-	// embedding table is large (llama.cpp keeps it in RAM) can still run
-	// fully on GPU; check the model card.
+	// FitSplit means some of those weights need system RAM as well.
 	FitSplit Fit = "split"
-	// FitNo means the file is larger than VRAM plus half of system RAM.
+	// FitNo means the model is larger than VRAM plus half of system RAM.
 	FitNo Fit = "no"
 	// FitUnknown means a selected GPU does not report its VRAM. amdgpu does
 	// in sysfs; the NVIDIA and Intel drivers do not.
@@ -85,7 +86,8 @@ func (s *Server) hfRepo(w http.ResponseWriter, r *http.Request) {
 	}
 	vram, ram, known := s.memory()
 	out := repoView{Repo: repo, Revision: rev, VRAM: vram, RAM: ram}
-	for _, v := range variants {
+	tensorFit := s.tensorFits(r.Context(), repo, rev, variants, vram, ram, known)
+	for i, v := range variants {
 		f := FitUnknown
 		switch {
 		case v.Engine == models.EngineEdge0:
@@ -97,12 +99,63 @@ func (s *Server) hfRepo(w http.ResponseWriter, r *http.Request) {
 					f = FitSplit
 				}
 			}
+		case v.Engine == models.EngineStrata && known:
+			// The pack goes to VRAM. A Qwen4 PLE table stays in RAM.
+			f = fit(v.Size-v.RAM, vram, 0)
+			if f == FitGPU && v.RAM > 0 {
+				f = FitSplit
+				if ram > 0 && v.RAM > ram/2 {
+					f = FitNo
+				}
+			}
+		case tensorFit[i] != "":
+			f = tensorFit[i]
 		case known:
 			f = fit(v.Size, vram, ram)
 		}
 		out.Variants = append(out.Variants, variantView{Variant: v, Fit: f})
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+// tensorFits rates the GGUF variants that do not fit in VRAM by file size
+// from their tensor index. llama.cpp keeps the input layer in system RAM,
+// so a model with a large embedding table, such as the per-layer table of
+// Qwen4 or Gemma, can still run fully on the GPUs. An empty Fit means the
+// file size decides: the variant fits by size, or the index cannot be read.
+func (s *Server) tensorFits(ctx context.Context, repo, rev string, variants []hf.Variant, vram, ram int64, known bool) []Fit {
+	out := make([]Fit, len(variants))
+	if !known {
+		return out
+	}
+	var wg sync.WaitGroup
+	for i, v := range variants {
+		if v.Engine != "" || fit(v.Size, vram, ram) == FitGPU {
+			continue
+		}
+		wg.Go(func() {
+			gpu, host, err := s.HF.Weights(ctx, repo, rev, v)
+			if err != nil {
+				s.Log.Debug("read the tensor index", "repo", repo, "variant", v.Name, "err", err)
+				return
+			}
+			out[i] = weightsFit(gpu, host, vram, ram)
+		})
+	}
+	wg.Wait()
+	return out
+}
+
+// weightsFit rates a model from the bytes that llama.cpp puts on the GPUs
+// and the bytes that it keeps in system RAM.
+func weightsFit(gpu, host, vram, ram int64) Fit {
+	if f := fit(gpu, vram, ram); f != FitGPU {
+		return fit(gpu+host, vram, ram)
+	}
+	if ram > 0 && host > ram/2 {
+		return FitNo
+	}
+	return FitGPU
 }
 
 func fit(size, vram, ram int64) Fit {

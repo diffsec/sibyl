@@ -84,7 +84,7 @@ The System API also makes these checks:
 - `args` cannot set a flag that Sibyl sets: `--model`, `-m`, `--host`, `--port`, `--device`, `-dev`, `--split-mode`, `-sm`, `--hf-repo`, `-hf`, `--api-key`, `--api-key-file`, `--chat-template-kwargs`.
 - `args` cannot set a flag that has a typed field, or any alias of it. Set the typed field instead.
 
-The flag names and the `--spec-type` values come from llama.cpp b11889, and llama.cpp b12600 still takes each of them.
+The flag names and the `--spec-type` values come from llama.cpp b11889, and llama.cpp b13082 still takes each of them.
 
 `models.yaml` keeps only the values that you set. The values that Sibyl chooses, such as an automatic context, go into the llama-swap configuration and `models.json`. `GET /models` reports them as `fit`.
 

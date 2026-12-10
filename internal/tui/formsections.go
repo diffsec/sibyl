@@ -10,7 +10,6 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/diffsec/sibyl/internal/client"
-	"github.com/diffsec/sibyl/internal/models"
 )
 
 // A long settings form shows one group at a time. The section bar above it
@@ -33,9 +32,10 @@ var settingsSections = []settingsSection{
 	{"Advanced", []string{"Args"}},
 }
 
-// edge0Sections are the settings that apply to an Edge0 model. Its engine
-// is not llama.cpp, so the llama-server settings have no effect on it.
-var edge0Sections = []settingsSection{
+// engineSections are the settings that apply to an Edge0 model or a Strata
+// pack. Its engine is not llama.cpp, so the llama-server settings have no
+// effect on it.
+var engineSections = []settingsSection{
 	{"Model", []string{"Layout", "CtxSize", "Hidden"}},
 }
 
@@ -43,8 +43,8 @@ var edge0Sections = []settingsSection{
 // form hides the experts group for a dense model, and the reasoning group
 // for a template with no reasoning control.
 func visibleSections(m client.Model) []settingsSection {
-	if m.Engine == models.EngineEdge0 {
-		return edge0Sections
+	if m.Engine != "" {
+		return engineSections
 	}
 	var out []settingsSection
 	for _, s := range settingsSections {

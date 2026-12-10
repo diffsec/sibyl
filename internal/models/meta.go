@@ -157,40 +157,53 @@ var expertTensor = regexp.MustCompile(`^blk\.([0-9]+)\.ffn_(up|down|gate|gate_up
 // token embedding as the output layer, and llama.cpp puts a copy of it on
 // the GPUs.
 func gpuWeights(path string) (int64, []int64, error) {
-	var gpu, embd int64
-	var experts []int64
-	output := false
+	var all []gguf.Tensor
 	for _, p := range shardPaths(path) {
 		ts, err := gguf.ReadTensors(p)
 		if err != nil {
 			return 0, nil, err
 		}
-		for _, t := range ts {
-			switch t.Name {
-			case "token_embd.weight":
-				embd = t.Size
-			case "output.weight":
-				output = true
-			}
-			if !hostTensors[t.Name] {
-				gpu += t.Size
-			}
-			if m := expertTensor.FindStringSubmatch(t.Name); m != nil {
-				// block_count bounds the index in a valid file; the
-				// limit keeps a corrupt name from allocating.
-				if b, err := strconv.Atoi(m[1]); err == nil && b < maxMoELayers {
-					for len(experts) <= b {
-						experts = append(experts, 0)
-					}
-					experts[b] += t.Size
+		all = append(all, ts...)
+	}
+	gpu, _, experts := SplitTensors(all)
+	return gpu, experts, nil
+}
+
+// SplitTensors sorts the tensors of all shards of a model by where
+// llama.cpp puts them. gpu is the bytes on the GPUs, host the bytes of the
+// input layer in system RAM, and experts the expert bytes of each block. A
+// model with no output.weight uses its token embedding as the output
+// layer, and llama.cpp puts a copy of it on the GPUs.
+func SplitTensors(ts []gguf.Tensor) (gpu, host int64, experts []int64) {
+	var embd int64
+	output := false
+	for _, t := range ts {
+		switch t.Name {
+		case "token_embd.weight":
+			embd = t.Size
+		case "output.weight":
+			output = true
+		}
+		if hostTensors[t.Name] {
+			host += t.Size
+		} else {
+			gpu += t.Size
+		}
+		if m := expertTensor.FindStringSubmatch(t.Name); m != nil {
+			// block_count bounds the index in a valid file; the
+			// limit keeps a corrupt name from allocating.
+			if b, err := strconv.Atoi(m[1]); err == nil && b < maxMoELayers {
+				for len(experts) <= b {
+					experts = append(experts, 0)
 				}
+				experts[b] += t.Size
 			}
 		}
 	}
 	if !output {
 		gpu += embd
 	}
-	return gpu, experts, nil
+	return gpu, host, experts
 }
 
 // shardPaths returns every shard of a split model from its first shard,
@@ -270,7 +283,7 @@ func (m Meta) BytesPerToken(typeK, typeV string, ubatch int) int64 {
 	return int64(per)
 }
 
-// draftArchs are the llama.cpp b12600 architectures (src/llama-arch.cpp)
+// draftArchs are the llama.cpp b13082 architectures (src/llama-arch.cpp)
 // that only draft tokens for a target model.
 var draftArchs = map[string]bool{"dflash": true, "eagle3": true}
 

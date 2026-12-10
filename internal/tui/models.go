@@ -171,8 +171,8 @@ func (v *modelsView) editFormWith(m client.Model, fields settingsForm) tea.Cmd {
 		kv = append(kv, huh.NewOption(t, t))
 	}
 
-	if m.Engine == models.EngineEdge0 {
-		return v.edge0Form(m, layouts)
+	if m.Engine != "" {
+		return v.engineForm(m, layouts)
 	}
 	head := fmt.Sprintf("%s · %d shard(s)", gib(m.Size), m.Shards)
 	var fileSampling models.Sampling
@@ -275,9 +275,21 @@ func (v *modelsView) editFormWith(m client.Model, fields settingsForm) tea.Cmd {
 // edge0Form builds the settings form for an Edge0 model. Its engine is not
 // llama.cpp, so the form holds only the settings that apply to it, the
 // fields of edge0Sections.
-func (v *modelsView) edge0Form(m client.Model, layouts []huh.Option[string]) tea.Cmd {
+// engineForm is the settings form of a model that an engine other than
+// llama.cpp runs: an Edge0 model folder or a .strata pack.
+func (v *modelsView) engineForm(m client.Model, layouts []huh.Option[string]) tea.Cmd {
 	f := &v.fields
 	head := gib(m.Size) + " · Edge0 model folder"
+	layout := "Span runs the model as a layer split across the GPUs. Pin runs it on one GPU, and other models can use the rest."
+	ctx := m.Edge0Context(0)
+	if m.Engine == models.EngineStrata {
+		head = gib(m.Size) + " · Strata pack (" + m.Family + ")"
+		layout = "Span splits the experts across the GPUs. Pin runs it on one GPU, and other models can use the rest."
+		if m.Family != models.StrataInkling {
+			layout = "This engine runs on one GPU. Span runs it on GPU 0."
+		}
+		ctx = models.StrataContext(0)
+	}
 	if m.Context > 0 {
 		head += " · native context " + thousands(m.Context) + " tokens"
 	}
@@ -285,9 +297,9 @@ func (v *modelsView) edge0Form(m client.Model, layouts []huh.Option[string]) tea
 		huh.NewGroup(
 			huh.NewNote().Title(m.ID).Description(head),
 			huh.NewSelect[string]().Title("Layout").Inline(true).Options(layouts...).Value(&f.Layout).
-				Description("Span runs the model as a layer split across the GPUs. Pin runs it on one GPU, and other models can use the rest."),
-			optionalNumber("Context size", "", true, &f.CtxSize).Placeholder(thousands(m.Edge0Context(0))).
-				Description(edge0ContextNote(m)),
+				Description(layout),
+			optionalNumber("Context size", "", true, &f.CtxSize).Placeholder(thousands(ctx)).
+				Description(engineContextNote(m)),
 			huh.NewConfirm().Title("Hide from the model list").Value(&f.Hidden),
 		).Title("Model"),
 	).WithShowHelp(false)

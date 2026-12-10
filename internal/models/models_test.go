@@ -184,6 +184,72 @@ func TestScanEdge0Folder(t *testing.T) {
 	}
 }
 
+func TestStrataFamily(t *testing.T) {
+	for name, want := range map[string]string{
+		"Inkling-2-Mini-SQ-20.strata":    StrataInkling,
+		"Inkling-2-Mini-Vision.strata":   "",
+		"Qwen4-35B-A3B-Balanced.strata":  StrataQwen4,
+		"Qwen4-35B-A3B-Compact.strata":   StrataQwen4,
+		"Qwen4-35B-A3B-MTP.strata":       "",
+		"Qwen4-35B-A3B-MTP-ptq-1.strata": "",
+		"Qwen4-35B-A3B-Vision.strata":    "",
+		"Qwen4-35B-A3B-PLE-Q4.gguf":      "",
+		"Hy4-Flash-SQ-64.strata":         "",
+		"Inkling-2-Mini-SQ-.strata":      "",
+	} {
+		if got := StrataFamily(name); got != want {
+			t.Errorf("StrataFamily(%q) = %q, want %q", name, got, want)
+		}
+	}
+}
+
+// A .strata pack is one model. The GGUF files and the other .strata files
+// beside it are its parts, so the scan does not list them.
+func TestScanStrataPacks(t *testing.T) {
+	dir := t.TempDir()
+	ink := filepath.Join(dir, "Inkling-2-Mini-SQ-20")
+	touch(t, filepath.Join(ink, "Inkling-2-Mini-SQ-20.strata"), 20)
+	touch(t, filepath.Join(ink, "Inkling-2-Mini-Vision.strata"), 2)
+	touch(t, filepath.Join(ink, "tokenizer.json"), 1)
+	q4 := filepath.Join(dir, "Qwen4-35B-A3B-Balanced")
+	touch(t, filepath.Join(q4, "Qwen4-35B-A3B-Balanced.strata"), 30)
+	touch(t, filepath.Join(q4, "Qwen4-35B-A3B-MTP.strata"), 4)
+	touch(t, filepath.Join(q4, "Qwen4-35B-A3B-PLE-Q4.gguf"), 11)
+	touch(t, filepath.Join(q4, "tokenizer", "tokenizer.json"), 1)
+	touch(t, filepath.Join(dir, "other", "Other.gguf"), 3)
+
+	got, err := Scan(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Model{
+		{ID: "inkling-2-mini-sq-20", Path: filepath.Join("Inkling-2-Mini-SQ-20", "Inkling-2-Mini-SQ-20.strata"), Engine: EngineStrata, Family: StrataInkling, Size: 20, Shards: 1},
+		{ID: "other", Path: filepath.Join("other", "Other.gguf"), Size: 3, Shards: 1},
+		{ID: "qwen4-35b-a3b-balanced", Path: filepath.Join("Qwen4-35B-A3B-Balanced", "Qwen4-35B-A3B-Balanced.strata"), Engine: EngineStrata, Family: StrataQwen4, RAM: 11, Size: 45, Shards: 1},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("model %d = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+}
+
+func TestStrataContext(t *testing.T) {
+	if got := StrataContext(0); got != StrataDefaultContext {
+		t.Errorf("no setting: %d", got)
+	}
+	if got := StrataContext(65536); got != 65536 {
+		t.Errorf("a setting: %d", got)
+	}
+	// Only an Edge0 model keeps less RAM on more GPUs.
+	if got := (Model{Engine: EngineStrata, RAM: 11}).Edge0RAMOn(2); got != 11 {
+		t.Errorf("a Qwen4 pack on two GPUs: %d", got)
+	}
+}
+
 func TestEdge0Context(t *testing.T) {
 	m := Model{Engine: EngineEdge0, Context: 262144}
 	for _, c := range []struct{ setting, want int }{
