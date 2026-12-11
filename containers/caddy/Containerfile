@@ -1,7 +1,7 @@
 # Caddy TLS front door on Wolfi.
 
 
-FROM cgr.dev/chainguard/wolfi-base:latest@sha256:be019c1c74fe69204a42c4e10bc4d886a49bf5403ffa74374ef7baa408fc9a26
+FROM cgr.dev/chainguard/wolfi-base:latest@sha256:3a97cc2ccbb589a53d256882949da5ec51d043b5c832c8ceeea7e48c732a00ee
 
 RUN apk add --no-cache caddy \
     && addgroup -S -g 10001 caddy-nd \
