@@ -139,6 +139,17 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case noteMsg:
 		a.note, a.noteOK = msg.text, msg.ok
 		return a, nil
+	case visionQueued:
+		if msg.err != nil {
+			a.note, a.noteOK = fmt.Sprintf("install vision for %s: %v", msg.id, msg.err), false
+			return a, nil
+		}
+		a.active = 3
+		v := a.views[a.active].(*downloadView)
+		v.stage, v.cursor = stageJobs, len(v.jobs)
+		v.jobs = append(v.jobs, msg.job)
+		a.note, a.noteOK = "vision companion queued for "+msg.id+"; follow progress and errors in Downloads", true
+		return a, v.activate()
 	case tea.KeyPressMsg:
 		if msg.String() == "ctrl+c" {
 			return a, tea.Quit

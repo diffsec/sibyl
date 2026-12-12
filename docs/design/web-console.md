@@ -43,6 +43,8 @@ The pages use one stylesheet with a light and a dark theme from `prefers-color-s
 
 The model settings form of the console and the TUI's form share `internal/modelform`, so both check a value the same way. For an Edge0 model or a Strata pack, both forms show only the settings its engine supports rather than llama-server flags. GGUF and Strata chat models with a matching installed vision companion also offer Image input: Automatic (on), On, or Off. Automatic keeps the default unset; Off persists across other settings changes. Embedding models and drafters have no image-input control. Installed sizes include companion files even when image input is off; download sizes include the matched companion and identify its share. The TUI's live context estimate counts enabled companion weights as extra GPU memory.
 
+Models also offers **Install vision companion** for GGUF and Strata chat models without one. It takes an optional Hugging Face repository and uses `POST /downloads` with the installed model ID, just like `v` in the TUI. The API determines the folder and pool. Downloads shows progress and verification errors.
+
 ## Components
 
 ### Sign-in and sessions

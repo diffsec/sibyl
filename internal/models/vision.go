@@ -19,6 +19,13 @@ func StrataVisionFiles(family string) []string {
 	}
 }
 
+// CanInstallVision excludes models that cannot accept images and models
+// that already have a companion, even when the operator switched it off.
+func (m Model) CanInstallVision(s Settings) bool {
+	return m.VisionPath == "" && !m.Drafter && !s.Embedding &&
+		(m.Engine == "" || m.Engine == EngineStrata && len(StrataVisionFiles(m.Family)) > 0)
+}
+
 // VisionEnabled reports whether the local server will load the image weights.
 // Without a setting, finding a matching companion enables image input.
 func (m Model) VisionEnabled(s Settings) bool {

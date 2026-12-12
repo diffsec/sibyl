@@ -208,12 +208,14 @@ The benchmark leaves out HIP when a selected GPU has a ROCm target that the HIP 
 | `GET /hf/search?q=<term>&limit=<n>` | None | A list of repositories | Searches Hugging Face for GGUF and Strata repositories, most downloaded first. `q` must be 1 to 200 characters. `limit` is 1 to 100, and the default is 30. |
 | `GET /hf/repos/{owner}/{name}?revision=<sha>` | None | `repo`, `revision`, `vram_bytes`, `ram_bytes`, `variants` | The complete GGUF variants of a repository at one commit, each with its size and `fit`. An Edge0 repository has one variant, the whole folder, with `engine` set to `edge0` and `ram_bytes`. Its `fit` is `split` when the host's RAM holds the model, and `no` when it does not. A Strata repository has one variant for each pack, with `engine` set to `strata`. Without `revision`, the System API uses the current commit. A given `revision` must be a 40-character commit SHA. |
 | `GET /downloads` | None | A list of download jobs | Every download job. |
-| `POST /downloads` | `{"repo", "variant", "revision", "pool"}` | `202` and the new job | Queues a download. `revision` and `pool` are optional. Without `pool`, the model goes to the models directory. |
+| `POST /downloads` | `{"repo", "variant", "revision", "pool"}` or `{"model_id", "repo", "revision"}` | `202` and the new job | Queues a model download or adds only a vision companion to an installed model. `revision` and `pool` are optional. For a new model the default is the models directory. |
 | `GET /downloads/{id}` | None | One job | The progress of one job. `404` if it does not exist. |
 | `DELETE /downloads/{id}` | None | `{"status": "canceled"}` | Cancels a job. `409` if the job cannot be canceled. |
 | `POST /downloads/{id}/retry` | None | `202`, `{"status": "queued"}` | Resumes a failed job. `409` if the job cannot be retried. |
 
 For a variant with image input, `vision_bytes` is the companion's share of the total download `size_bytes`. Requesting the same variant and pool again can add the missing companion to a previous Sibyl download whose base files match. That job lists and counts only the new file.
+
+To install a companion without a managed download record, send `{"model_id":"<installed ID>","repo":"owner/name"}`. Omit `repo` to use the recorded source or, for a manual Strata pack, the official repository for its family. The model ID selects the folder and pool; do not send `variant` or `pool`. A missing model returns `404`; an unsupported model, a companion already installed, or no matching source returns `422`. The job reports `model_id` and `companion_only: true`. Before fetching the companion it checks the SHA-256 of the installed Strata pack or every GGUF shard against the pinned revision. A mismatch fails the job without modifying the installation. The job never downloads the base model or changes its settings.
 
 The `fit` of a variant is one of these values:
 

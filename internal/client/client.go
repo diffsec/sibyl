@@ -142,6 +142,9 @@ func (m Model) VisionAvailable() bool {
 		(m.Engine == "" || m.Engine == models.EngineStrata)
 }
 
+// CanInstallVision reports whether the operator can request a companion.
+func (m Model) CanInstallVision() bool { return m.Model.CanInstallVision(m.Settings) }
+
 // InstalledBytes includes the companion even when image input is off.
 func (m Model) InstalledBytes() int64 { return m.Size + m.VisionSize }
 
@@ -473,6 +476,14 @@ func (c *Client) Repo(ctx context.Context, id string) (Repo, error) {
 func (c *Client) Download(ctx context.Context, repo, revision, variant, pool string) (download.Job, error) {
 	var j download.Job
 	in := map[string]string{"repo": repo, "revision": revision, "variant": variant, "pool": pool}
+	return j, c.do(ctx, http.MethodPost, "/downloads", in, &j)
+}
+
+// InstallVision fetches only a companion for an existing model. An empty
+// repo asks Sibyl to use the recorded source or the official Strata repo.
+func (c *Client) InstallVision(ctx context.Context, id, repo string) (download.Job, error) {
+	var j download.Job
+	in := map[string]string{"model_id": id, "repo": strings.TrimSpace(repo)}
 	return j, c.do(ctx, http.MethodPost, "/downloads", in, &j)
 }
 

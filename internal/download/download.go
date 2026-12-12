@@ -64,6 +64,9 @@ type Job struct {
 	// installed model. BaseFiles pins the installed files that must match.
 	CompanionOnly bool      `json:"companion_only,omitempty"`
 	BaseFiles     []hf.File `json:"base_files,omitempty"`
+	// ModelID identifies an explicit in-place install. Verify its weights
+	// directly, without requiring or creating a download manifest.
+	ModelID string `json:"model_id,omitempty"`
 }
 
 // Manager runs download jobs.
@@ -82,6 +85,7 @@ type Manager struct {
 	// StallTimeout aborts and retries an attempt that receives no data.
 	StallTimeout time.Duration
 
+	saveMu  sync.Mutex // serialize snapshots and writes to the shared temporary file
 	mu      sync.Mutex
 	jobs    map[string]*Job
 	cancels map[string]context.CancelFunc
@@ -176,17 +180,7 @@ func (m *Manager) Add(ctx context.Context, repo, revision, variant, pool string)
 			return Job{}, fmt.Errorf("no model pool %q", pool)
 		}
 	}
-	if revision == "" {
-		rev, err := m.HF.Revision(ctx, repo)
-		if err != nil {
-			return Job{}, err
-		}
-		revision = rev
-	}
-	if !hf.ValidRevision(revision) {
-		return Job{}, fmt.Errorf("revision must be a 40-character commit SHA, got %q", revision)
-	}
-	variants, err := m.HF.RepoVariants(ctx, repo, revision)
+	revision, variants, err := m.variants(ctx, repo, revision)
 	if err != nil {
 		return Job{}, err
 	}
@@ -219,19 +213,45 @@ func (m *Manager) Add(ctx context.Context, repo, revision, variant, pool string)
 		v.Files, v.Size = []hf.File{vision}, vision.Size
 	}
 
+	return m.enqueue(Job{
+		Repo: repo, Revision: revision, Variant: v.Name, Dir: dir,
+		Pool: pool, Files: v.Files, BytesTotal: v.Size,
+		CompanionOnly: len(baseFiles) > 0, BaseFiles: baseFiles,
+	})
+}
+
+func (m *Manager) variants(ctx context.Context, repo, revision string) (string, []hf.Variant, error) {
+	if revision == "" {
+		rev, err := m.HF.Revision(ctx, repo)
+		if err != nil {
+			return "", nil, err
+		}
+		revision = rev
+	}
+	if !hf.ValidRevision(revision) {
+		return "", nil, fmt.Errorf("revision must be a 40-character commit SHA, got %q", revision)
+	}
+	variants, err := m.HF.RepoVariants(ctx, repo, revision)
+	return revision, variants, err
+}
+
+func (m *Manager) enqueue(job Job) (Job, error) {
 	m.mu.Lock()
-	for _, j := range m.jobs {
-		if j.Dir == dir && (j.Status == Queued || j.Status == Downloading || j.Status == Verifying) {
+	for _, existing := range m.jobs {
+		if existing.Pool != job.Pool || existing.Dir != job.Dir {
+			continue
+		}
+		if existing.CompanionOnly && job.CompanionOnly && destOf(existing.Files[0]) != destOf(job.Files[0]) {
+			continue
+		}
+		if existing.Status == Queued || existing.Status == Downloading || existing.Status == Verifying {
 			m.mu.Unlock()
-			return Job{}, fmt.Errorf("%s is already downloading (job %s)", dir, j.ID)
+			return Job{}, fmt.Errorf("%s is already downloading (job %s)", job.Dir, existing.ID)
 		}
 	}
-	now := time.Now().UTC()
-	j := &Job{
-		ID: newID(), Repo: repo, Revision: revision, Variant: v.Name, Dir: dir,
-		Pool: pool, Files: v.Files, Status: Queued, BytesTotal: v.Size, Created: now, Updated: now,
-		CompanionOnly: len(baseFiles) > 0, BaseFiles: baseFiles,
-	}
+	j := &job
+	j.ID, j.Status, j.Created = newID(), Queued, time.Now().UTC()
+	j.Updated = j.Created
 	m.jobs[j.ID] = j
 	// The worker can change the job as soon as the lock is free.
 	out := *j
@@ -469,12 +489,23 @@ func (m *Manager) run(parent context.Context, j *Job) {
 }
 
 func (m *Manager) fetchAll(ctx context.Context, j *Job) error {
+	var checked []os.FileInfo
 	if j.CompanionOnly {
-		if err := m.checkInstalledBase(j); err != nil {
+		var err error
+		if j.ModelID != "" {
+			m.setStatus(j, Verifying, "")
+			checked, err = m.verifyWeights(ctx, j)
+		} else {
+			err = m.checkInstalledBase(j)
+		}
+		if err != nil {
 			return err
 		}
 		if exists, err := m.installedCompanion(j); err != nil || exists {
 			return err
+		}
+		if j.ModelID != "" {
+			m.setStatus(j, Downloading, "")
 		}
 	}
 	partial := m.partialDir(j)
@@ -491,17 +522,31 @@ func (m *Manager) fetchAll(ctx context.Context, j *Job) error {
 	}
 	m.setStatus(j, Verifying, "")
 	for _, f := range j.Files {
-		if err := verify(filepath.Join(partial, destOf(f)), f); err != nil {
+		path := filepath.Join(partial, destOf(f))
+		if err := verify(path, f); err != nil {
+			_ = os.Remove(path) // discard corrupt partials, never an installed file
 			return fmt.Errorf("%s: %w", f.Path, err)
 		}
 	}
 	if j.CompanionOnly {
-		if err := m.checkInstalledBase(j); err != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if j.ModelID != "" {
+			if _, err := m.weightFiles(j, checked); err != nil {
+				return err
+			}
+		} else if err := m.checkInstalledBase(j); err != nil {
 			return err
 		}
 		f := j.Files[0]
-		dest := filepath.Join(m.root(j.Pool), j.Dir, destOf(f))
-		if err := os.Link(filepath.Join(partial, destOf(f)), dest); err != nil {
+		root, err := os.OpenRoot(m.root(j.Pool))
+		if err != nil {
+			return err
+		}
+		defer func() { _ = root.Close() }()
+		src := filepath.Join(filepath.Base(partial), destOf(f))
+		if err := root.Link(src, filepath.Join(j.Dir, destOf(f))); err != nil {
 			if exists, checkErr := m.installedCompanion(j); checkErr != nil || !exists {
 				return fmt.Errorf("publish image companion without replacing existing files: %w", err)
 			}
@@ -696,33 +741,34 @@ func verify(path string, f hf.File) error {
 		return err
 	}
 	defer func() { _ = file.Close() }()
+	return checkDigest(file, f)
+}
+
+func checkDigest(file io.Reader, f hf.File) error {
 	want, name, h := f.SHA256, "SHA-256", sha256.New()
 	if want == "" {
-		fi, err := file.Stat()
-		if err != nil {
-			return err
+		if f.GitOID == "" {
+			return errors.New("no digest to verify against")
 		}
 		// SHA-1 is what Git names a blob with. The commit that pins the
 		// download is itself a SHA-1.
 		want, name, h = f.GitOID, "Git blob ID", sha1.New()
-		if _, err := fmt.Fprintf(h, "blob %d\x00", fi.Size()); err != nil {
+		if _, err := fmt.Fprintf(h, "blob %d\x00", f.Size); err != nil {
 			return err
 		}
-	}
-	if want == "" {
-		return errors.New("no digest to verify against")
 	}
 	if _, err := io.Copy(h, file); err != nil {
 		return err
 	}
 	if got := hex.EncodeToString(h.Sum(nil)); got != want {
-		_ = os.Remove(path) // a corrupt file must be downloaded again
 		return fmt.Errorf("%s mismatch: got %s, want %s", name, got, want)
 	}
 	return nil
 }
 
 func (m *Manager) save() error {
+	m.saveMu.Lock()
+	defer m.saveMu.Unlock()
 	m.mu.Lock()
 	jobs := make([]*Job, 0, len(m.jobs))
 	for _, j := range m.jobs {
