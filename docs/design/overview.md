@@ -208,6 +208,7 @@ The project publishes prebuilt engines for the RX 7900 cards only. The `strata-d
 
 The model's llama-swap command is `containers/llama-swap/strata-launch.py`. It writes the server configuration to `/tmp/strata/<model>` and replaces itself with `serve/server.py --engine strata`:
 
+- The server listens on loopback. Its `allowed_hosts` includes `llama-swap` because llama-swap forwards `Host: llama-swap:8080` from the router and the System API.
 - `inkling` runs `strata-inkling --native <pack> --max-context <ctx>`. The server builds the tokenizer from `tokenizer.json` and `chat_template.jinja` beside the pack.
 - `qwen4` runs `strata-q4-lite --model <pack> --ple-gguf <PLE> --max-ctx <ctx>`, and adds `--mtp <MTP> --spec 2` when the MTP head is in the folder. The launcher converts `tokenizer/` with the project's `strata_tokenizer.extract_hf`, because the server reads `vocab.json`, `merges.txt` and `token_type.json`, which the repository does not ship.
 - The context comes from the model's `ctx_size`. With no setting it is 32768 (`models.StrataDefaultContext`).
