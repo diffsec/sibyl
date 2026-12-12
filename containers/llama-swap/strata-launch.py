@@ -59,8 +59,8 @@ def first_file(folder, names):
     return None
 
 
-def configure(family, pack, alias, gpus, context, work, root=ROOT):
-    """Return the server configuration, and the system RAM that it keeps."""
+def configure(family, pack, alias, gpus, context, work, root=ROOT, vision=None):
+    """Return the server configuration and its system RAM budget."""
     fam = FAMILIES[family]
     engine_dir = os.path.join(root, fam["dir"])
     folder = os.path.dirname(pack)
@@ -81,6 +81,15 @@ def configure(family, pack, alias, gpus, context, work, root=ROOT):
         mtp = first_file(folder, (QWEN4_MTP,))
         if mtp:
             args += ["--mtp", mtp, "--spec", "2"]
+    if vision:
+        if not os.path.isabs(vision) or not os.path.isfile(vision):
+            raise SystemExit("strata: --vision needs an existing absolute native Vision.strata path")
+        # Both engines read their own family's native shard in-process, not
+        # a GGUF mmproj through the server's separate "vision" reader.
+        args += ["--vision", vision]
+        # Leave room for image buffers and a CPU reader (Inkling widens BF16
+        # weights to F32), including when the GPU reader cannot take a picture.
+        ram = max(ram, RAM_OVERHEAD) + 2 * os.path.getsize(vision)
     cfg = {
         "model_name": alias,
         # llama-swap forwards Host: llama-swap:8080. Strata matches the name without the port.
@@ -125,6 +134,7 @@ def main():
     ap = argparse.ArgumentParser(description="Start Strata's server for one .strata pack.")
     ap.add_argument("--pack", required=True, help="the path of the .strata pack")
     ap.add_argument("--family", required=True, choices=sorted(FAMILIES))
+    ap.add_argument("--vision", help="the absolute path of this family's native Vision.strata companion; omit for text only")
     ap.add_argument("--alias", required=True, help="the model name that the server answers to")
     ap.add_argument("--gpus", required=True, help="GPU numbers as HIP numbers them here, such as 0 or 0,1")
     ap.add_argument("--context", required=True, type=int)
@@ -139,7 +149,7 @@ def main():
     if opt.family != "inkling" and len(gpus) > 1:
         gpus = gpus[:1]  # strata-q4-lite runs on one GPU
     work = os.path.join(opt.work, opt.alias)
-    cfg, ram = configure(opt.family, opt.pack, opt.alias, gpus, opt.context, work, opt.root)
+    cfg, ram = configure(opt.family, opt.pack, opt.alias, gpus, opt.context, work, opt.root, opt.vision)
     if opt.print_config:
         json.dump(cfg, sys.stdout, indent=1)
         return
@@ -151,6 +161,11 @@ def main():
                  % (opt.alias, short[0] / (1 << 30), short[1] / (1 << 30)))
     os.makedirs(work, exist_ok=True)
     if opt.family == "qwen4":
+        if opt.vision:
+            # v0.2.29 also checks the installed component manifest before
+            # keeping --vision, even when the executable reports vision=1.
+            # The image registers its pinned q4-lite package read-only here.
+            os.environ["STRATA_COMPONENTS_DIR"] = os.path.join(opt.root, "components")
         qwen4_tokenizer(os.path.dirname(opt.pack), work, server_dir)
     # The image sets GPU_MAX_HW_QUEUES=1 for idle llama-server processes.
     # Strata engines wait on the GPU in one stream for a copy in another

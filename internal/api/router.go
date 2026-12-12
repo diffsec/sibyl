@@ -46,7 +46,7 @@ func (s *Server) writeRouterModels(installed []models.Model, settings map[string
 		}
 		st := settings[m.ID]
 		meta := s.modelMeta(m)
-		lm := router.LocalModel{ID: m.ID, Context: st.CtxSize, Embedding: st.Embedding}
+		lm := router.LocalModel{ID: m.ID, Context: st.CtxSize, Embedding: st.Embedding, Vision: m.VisionEnabled(st)}
 		switch m.Engine {
 		case models.EngineEdge0:
 			lm.Context = m.Edge0Context(st.CtxSize)

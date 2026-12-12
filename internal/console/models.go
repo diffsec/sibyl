@@ -128,7 +128,7 @@ func (c *Console) modelsPage(w http.ResponseWriter, r *http.Request) {
 		if m.Drafters != nil {
 			n = *m.Drafters
 		}
-		rows = append(rows, row{m, gib(m.Size), fitText(m.Fit), benchText(m.Benchmark), drafterFor(m, list), n, run.State(m.ID)})
+		rows = append(rows, row{m, gib(m.InstalledBytes()), fitText(m.Fit), benchText(m.Benchmark), drafterFor(m, list), n, run.State(m.ID)})
 	}
 	data["Models"] = rows
 	c.render(w, r, http.StatusOK, "models", data)
@@ -198,6 +198,9 @@ func (c *Console) modelPage(w http.ResponseWriter, r *http.Request) {
 		head += fmt.Sprintf(" · %s · native context %d tokens", m.Meta.Architecture, m.Meta.ContextLength)
 		moe = m.Meta.ExpertCount > 0
 	}
+	if m.VisionPath != "" {
+		head += fmt.Sprintf(" · vision companion %s · installed total %s", gib(m.VisionSize), gib(m.InstalledBytes()))
+	}
 	spec := slices.DeleteFunc(slices.Clone(models.SpecTypes), func(s string) bool { return s == "none" })
 	var advisors []string
 	if rc, err := c.client.Router(r.Context()); err == nil {
@@ -208,6 +211,7 @@ func (c *Console) modelPage(w http.ResponseWriter, r *http.Request) {
 		"Model": m, "Head": head, "Fit": fitText(m.Fit), "Form": modelform.FromSettings(m.Settings),
 		"Layouts": layouts, "Backends": backends, "Drafts": drafts, "SimpleDrafts": simple, "CacheTypes": models.CacheTypes, "Presets": models.Presets,
 		"SpecTypes": spec, "MoE": moe, "Reasoning": reasoningControl(m), "Advisors": advisors,
+		"VisionMemory":  gib(m.VisionWeights(models.Settings{})),
 		"EngineContext": engineCtx, "EngineNote": engineNote,
 	} {
 		data[k] = v
@@ -223,6 +227,7 @@ func formFromPost(r *http.Request) modelform.Form {
 		Layout: v("layout"), CtxSize: v("ctxsize"), Parallel: v("parallel"), TensorSplit: v("tensorsplit"),
 		Batch: v("batch"), UBatch: v("ubatch"), SplitMode: v("splitmode"), Backend: v("backend"),
 		Embedding: r.PostFormValue("embedding") == "on", Hidden: r.PostFormValue("hidden") == "on",
+		Vision:      v("vision"),
 		Temperature: v("temperature"), TopK: v("topk"), TopP: v("topp"), MinP: v("minp"),
 		RepeatPenalty: v("repeatpenalty"), PresencePenalty: v("presencepenalty"),
 		SpecTypes: r.PostForm["spectypes"], DraftModel: v("draftmodel"), DraftMax: v("draftmax"), DraftMin: v("draftmin"),
@@ -355,10 +360,14 @@ func (c *Console) repoPage(w http.ResponseWriter, r *http.Request) {
 		RAM string
 		// Engine is the engine of a variant that llama.cpp does not run.
 		Engine string
+		Vision string
 	}
 	var rows []row
 	for _, v := range repo.Variants {
 		rw := row{Name: v.Name, Size: gib(v.Size), Fit: v.Fit, Shards: v.Shards, Engine: v.Engine}
+		if v.VisionSize > 0 {
+			rw.Vision = gib(v.VisionSize)
+		}
 		if v.Engine == models.EngineEdge0 {
 			rw.RAM = gib(v.RAM)
 		}

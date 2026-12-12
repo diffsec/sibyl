@@ -60,6 +60,10 @@ type Job struct {
 	Error      string    `json:"error,omitempty"`
 	Created    time.Time `json:"created"`
 	Updated    time.Time `json:"updated"`
+	// CompanionOnly adds a missing image companion without replacing the
+	// installed model. BaseFiles pins the installed files that must match.
+	CompanionOnly bool      `json:"companion_only,omitempty"`
+	BaseFiles     []hf.File `json:"base_files,omitempty"`
 }
 
 // Manager runs download jobs.
@@ -194,8 +198,25 @@ func (m *Manager) Add(ctx context.Context, repo, revision, variant, pool string)
 	if dir == "" {
 		return Job{}, fmt.Errorf("variant %q has no usable name", v.Name)
 	}
-	if _, err := os.Stat(filepath.Join(m.root(pool), dir)); err == nil {
-		return Job{}, fmt.Errorf("%s is already installed", dir)
+	var baseFiles []hf.File
+	if _, err := os.Lstat(filepath.Join(m.root(pool), dir)); err == nil {
+		vision, ok := visionFile(v)
+		if !ok {
+			return Job{}, fmt.Errorf("%s is already installed", dir)
+		}
+		for _, f := range v.Files {
+			if f.Path != vision.Path {
+				baseFiles = append(baseFiles, f)
+			}
+		}
+		probe := &Job{Repo: repo, Variant: v.Name, Dir: dir, Pool: pool, Files: []hf.File{vision}, BaseFiles: baseFiles}
+		if err := m.checkInstalledBase(probe); err != nil {
+			return Job{}, fmt.Errorf("%s is already installed: %w", dir, err)
+		}
+		if _, err := os.Lstat(filepath.Join(m.root(pool), dir, destOf(vision))); !errors.Is(err, os.ErrNotExist) {
+			return Job{}, fmt.Errorf("%s is already installed", dir)
+		}
+		v.Files, v.Size = []hf.File{vision}, vision.Size
 	}
 
 	m.mu.Lock()
@@ -209,6 +230,7 @@ func (m *Manager) Add(ctx context.Context, repo, revision, variant, pool string)
 	j := &Job{
 		ID: newID(), Repo: repo, Revision: revision, Variant: v.Name, Dir: dir,
 		Pool: pool, Files: v.Files, Status: Queued, BytesTotal: v.Size, Created: now, Updated: now,
+		CompanionOnly: len(baseFiles) > 0, BaseFiles: baseFiles,
 	}
 	m.jobs[j.ID] = j
 	// The worker can change the job as soon as the lock is free.
@@ -220,6 +242,99 @@ func (m *Manager) Add(ctx context.Context, repo, revision, variant, pool string)
 	}
 	m.poke()
 	return out, nil
+}
+
+// visionFile is the companion already selected by Hugging Face discovery,
+// not any other auxiliary file in the repository.
+func visionFile(v hf.Variant) (hf.File, bool) {
+	if v.VisionSize == 0 {
+		return hf.File{}, false
+	}
+	family := models.StrataFamily(v.Name + ".strata")
+	for _, f := range v.Files {
+		base := filepath.Base(f.Path)
+		if v.Engine == "" && models.IsProjector(base) {
+			return f, true
+		}
+		for _, name := range models.StrataVisionFiles(family) {
+			if base == name {
+				return f, true
+			}
+		}
+	}
+	return hf.File{}, false
+}
+
+// checkInstalledBase checks provenance and file presence without rehashing
+// all installed weights. Only an identical pinned set can gain a companion.
+func (m *Manager) checkInstalledBase(j *Job) error {
+	dir := filepath.Join(m.root(j.Pool), j.Dir)
+	if st, err := os.Lstat(dir); err != nil || !st.IsDir() {
+		return fmt.Errorf("the installed model directory changed")
+	}
+	sourcePath := filepath.Join(dir, ".sibyl-source.json")
+	if st, err := os.Lstat(sourcePath); err != nil || !st.Mode().IsRegular() {
+		return fmt.Errorf("no managed model provenance")
+	}
+	data, err := os.ReadFile(sourcePath)
+	if err != nil {
+		return err
+	}
+	var source struct {
+		Repo, Variant string
+		Files         []hf.File
+	}
+	if err := json.Unmarshal(data, &source); err != nil {
+		return fmt.Errorf("read installed provenance: %w", err)
+	}
+	if source.Repo != j.Repo || source.Variant != j.Variant {
+		return fmt.Errorf("the installed model has different provenance")
+	}
+	for _, f := range j.BaseFiles {
+		matched := false
+		for _, old := range source.Files {
+			if old.Path == f.Path && destOf(old) == destOf(f) && old.Size == f.Size &&
+				((f.SHA256 != "" && old.SHA256 == f.SHA256) || (f.GitOID != "" && old.GitOID == f.GitOID)) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return fmt.Errorf("the installed source of %s differs; refusing to mix model revisions", f.Path)
+		}
+		dest := dir
+		parts := strings.Split(destOf(f), string(filepath.Separator))
+		for i, part := range parts {
+			dest = filepath.Join(dest, part)
+			st, err := os.Lstat(dest)
+			if err != nil || (i < len(parts)-1 && !st.IsDir()) ||
+				(i == len(parts)-1 && (!st.Mode().IsRegular() || st.Size() != f.Size)) {
+				return fmt.Errorf("the installed file %s changed", f.Path)
+			}
+		}
+	}
+	return nil
+}
+
+// installedCompanion also handles a restart just after atomic publication:
+// identical verified content is complete, but user files are never replaced.
+func (m *Manager) installedCompanion(j *Job) (bool, error) {
+	f := j.Files[0]
+	dest := filepath.Join(m.root(j.Pool), j.Dir, destOf(f))
+	st, err := os.Lstat(dest)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !st.Mode().IsRegular() || st.Size() != f.Size {
+		return false, fmt.Errorf("the companion destination already exists")
+	}
+	if err := verify(dest, f); err != nil {
+		return false, fmt.Errorf("the companion destination already exists: %w", err)
+	}
+	return true, nil
 }
 
 // Cancel stops a job and deletes its partial files.
@@ -354,6 +469,14 @@ func (m *Manager) run(parent context.Context, j *Job) {
 }
 
 func (m *Manager) fetchAll(ctx context.Context, j *Job) error {
+	if j.CompanionOnly {
+		if err := m.checkInstalledBase(j); err != nil {
+			return err
+		}
+		if exists, err := m.installedCompanion(j); err != nil || exists {
+			return err
+		}
+	}
 	partial := m.partialDir(j)
 	if err := os.MkdirAll(partial, 0o750); err != nil {
 		return err
@@ -371,6 +494,24 @@ func (m *Manager) fetchAll(ctx context.Context, j *Job) error {
 		if err := verify(filepath.Join(partial, destOf(f)), f); err != nil {
 			return fmt.Errorf("%s: %w", f.Path, err)
 		}
+	}
+	if j.CompanionOnly {
+		if err := m.checkInstalledBase(j); err != nil {
+			return err
+		}
+		f := j.Files[0]
+		dest := filepath.Join(m.root(j.Pool), j.Dir, destOf(f))
+		if err := os.Link(filepath.Join(partial, destOf(f)), dest); err != nil {
+			if exists, checkErr := m.installedCompanion(j); checkErr != nil || !exists {
+				return fmt.Errorf("publish image companion without replacing existing files: %w", err)
+			}
+		}
+		// Existing provenance continues to describe the untouched base
+		// revision. The job records the companion's own pinned source.
+		if err := os.RemoveAll(partial); err != nil {
+			m.Log.Warn("remove completed companion partial", "job", j.ID, "err", err)
+		}
+		return nil
 	}
 	source, err := json.MarshalIndent(map[string]any{
 		"repo": j.Repo, "revision": j.Revision, "variant": j.Variant, "files": j.Files,

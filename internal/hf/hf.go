@@ -150,10 +150,12 @@ type File struct {
 // Variant is one downloadable model: a single GGUF file, a full split set,
 // or a whole Edge0 model folder.
 type Variant struct {
-	Name   string `json:"name"`
-	Size   int64  `json:"size_bytes"`
-	Shards int    `json:"shards"`
-	Files  []File `json:"files"`
+	Name string `json:"name"`
+	Size int64  `json:"size_bytes"`
+	// VisionSize is the matched image companion's size, included in Size.
+	VisionSize int64  `json:"vision_bytes,omitempty"`
+	Shards     int    `json:"shards"`
+	Files      []File `json:"files"`
 	// Engine is "edge0" for an Edge0 model folder, and empty for GGUF.
 	Engine string `json:"engine,omitempty"`
 	// RAM is the system memory that an Edge0 model keeps while it runs.
@@ -354,9 +356,9 @@ var strataParts = map[string][]string{
 
 // strataVariants returns one variant for each .strata pack at the root of a
 // repository of the strata-engine kind. A variant holds the pack, the parts
-// that its family needs, and the tokenizer and template files. The other
-// packs, the picture reader and the model card's pictures stay out. A pack
-// whose required parts are missing is not offered.
+// that its family needs, its matched image companion, and the tokenizer and
+// template files. Other packs and model card pictures stay out. A pack whose
+// required parts are missing is not offered.
 func strataVariants(tree []treeEntry) []Variant {
 	byPath := map[string]File{}
 	var shared []File
@@ -392,6 +394,13 @@ func strataVariants(tree []treeEntry) []Variant {
 		}
 		if !complete {
 			continue
+		}
+		for _, name := range models.StrataVisionFiles(family) {
+			if vision, ok := byPath[name]; ok {
+				v.Files = append(v.Files, vision)
+				v.VisionSize = vision.Size
+				break
+			}
 		}
 		v.Files = append(v.Files, shared...)
 		for _, vf := range v.Files {
@@ -441,9 +450,9 @@ func SafePath(p string) bool {
 }
 
 // Variants groups GGUF files into downloadable models. A split set is one
-// variant, and only when every shard is present. Multimodal projector files
-// (mmproj-*) and importance matrices (imatrix*), which a quantizer reads and
-// llama-server cannot run, are left out.
+// variant, and only when every shard is present. A matched multimodal
+// projector goes with the model, never alone. Importance matrices
+// (imatrix*), which a quantizer reads, are left out.
 //
 // A .gguf_file file is the build of a model for mainline llama.cpp. It
 // takes the name of the model, without its folder, and it replaces the
@@ -452,14 +461,35 @@ func Variants(files []File) []Variant {
 	byName := map[string]*Variant{}
 	want := map[string]int{}
 	alt := map[string]bool{}
+	projectors := make(map[string]map[string]File)
 	for _, f := range files {
+		if oldSupport(f.Path) {
+			continue
+		}
+		if models.IsProjector(path.Base(f.Path)) {
+			dir := path.Dir(f.Path)
+			if projectors[dir] == nil {
+				projectors[dir] = make(map[string]File)
+			}
+			base := path.Base(f.Path)
+			if isAlt(base) {
+				base = strings.TrimSuffix(base, path.Ext(base)) + ".gguf"
+				f.Dest = base
+			}
+			if old, ok := projectors[dir][base]; !ok || isAlt(f.Path) || !isAlt(old.Path) {
+				projectors[dir][base] = f
+			}
+		}
 		if isAlt(f.Path) {
 			alt[strings.TrimSuffix(path.Base(f.Path), path.Ext(f.Path))] = true
 		}
 	}
 	for _, f := range files {
+		if oldSupport(f.Path) {
+			continue
+		}
 		base := path.Base(f.Path)
-		if lower := strings.ToLower(base); strings.HasPrefix(lower, "mmproj") || strings.HasPrefix(lower, "imatrix") {
+		if lower := strings.ToLower(base); models.IsProjector(base) || strings.HasPrefix(lower, "imatrix") {
 			continue
 		}
 		name := strings.TrimSuffix(f.Path, path.Ext(f.Path))
@@ -467,9 +497,12 @@ func Variants(files []File) []Variant {
 			if !isAlt(f.Path) {
 				continue
 			}
-			name = stem
 		}
-		if m := splitRe.FindStringSubmatch(f.Path); m != nil {
+		splitPath := f.Path
+		if isAlt(splitPath) {
+			splitPath = strings.TrimSuffix(splitPath, path.Ext(splitPath)) + ".gguf"
+		}
+		if m := splitRe.FindStringSubmatch(splitPath); m != nil {
 			name = m[1]
 			n, _ := strconv.Atoi(m[3]) // five digits, so it always parses
 			want[name] = n
@@ -477,11 +510,31 @@ func Variants(files []File) []Variant {
 		v, ok := byName[name]
 		if !ok {
 			v = &Variant{Name: name}
+			if isAlt(f.Path) {
+				v.Name = path.Base(name)
+			}
 			byName[name] = v
 		}
 		v.Files = append(v.Files, f)
 		v.Size += f.Size
 		v.Shards++
+	}
+	stems := make(map[string]map[string]bool)
+	allStems := make(map[string]bool)
+	for name, v := range byName {
+		if companionExcluded.MatchString(path.Base(name)) {
+			continue
+		}
+		if n, split := want[name]; split && n != v.Shards {
+			continue
+		}
+		dir := path.Dir(v.Files[0].Path)
+		if stems[dir] == nil {
+			stems[dir] = make(map[string]bool)
+		}
+		stem := models.GGUFStem(v.Files[0].Path)
+		stems[dir][stem] = true
+		allStems[stem] = true
 	}
 	var out []Variant
 	for name, v := range byName {
@@ -489,10 +542,71 @@ func Variants(files []File) []Variant {
 			continue // incomplete split set
 		}
 		sort.Slice(v.Files, func(i, j int) bool { return v.Files[i].Path < v.Files[j].Path })
+		if !companionExcluded.MatchString(path.Base(v.Name)) {
+			if f, ok := matchingProjector(v.Files[0], projectors, len(stems[path.Dir(v.Files[0].Path)]) == 1, len(allStems) == 1); ok {
+				v.Files = append(v.Files, f)
+				v.Size += f.Size
+				v.VisionSize = f.Size
+			}
+		}
 		out = append(out, *v)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
+}
+
+// A filename can identify a drafter or embedding model before its metadata
+// is downloaded. Neither can accept images as a full chat model.
+var companionExcluded = regexp.MustCompile(`(?i)(^|[-_.])(dflash[0-9]*|eagle[0-9]*|dspark|engram|draft(er)?|mtp|embeddings?|embed)([-_.]|$)`)
+
+// Old_Support is an obsolete llama.cpp layout, not a mainline alternative.
+func oldSupport(p string) bool {
+	for _, dir := range strings.Split(path.Dir(p), "/") {
+		if strings.EqualFold(dir, "Old_Support") {
+			return true
+		}
+	}
+	return false
+}
+
+// matchingProjector prefers the model's folder, then the repository root,
+// then an mmproj subfolder of either. Do not search unrelated quant folders.
+func matchingProjector(model File, folders map[string]map[string]File, localGeneric, repoGeneric bool) (File, bool) {
+	base := path.Base(model.Path)
+	pick := func(files map[string]File, generic bool) (File, bool) {
+		names := make([]string, 0, len(files))
+		for name := range files {
+			if !generic && models.GenericProjector(name) {
+				continue
+			}
+			names = append(names, name)
+		}
+		name := models.PickProjector(base, names)
+		f, ok := files[name]
+		return f, ok
+	}
+	dir := path.Dir(model.Path)
+	if f, ok := pick(folders[dir], localGeneric); ok {
+		return f, true
+	}
+	if dir != "." {
+		if f, ok := pick(folders["."], repoGeneric); ok {
+			return f, true
+		}
+	}
+	var found File
+	for folder, files := range folders {
+		if !strings.EqualFold(path.Base(folder), "mmproj") || (path.Dir(folder) != dir && path.Dir(folder) != ".") {
+			continue
+		}
+		if f, ok := pick(files, repoGeneric); ok {
+			if found.Path != "" {
+				return File{}, false // competing mmproj folders
+			}
+			found = f
+		}
+	}
+	return found, found.Path != ""
 }
 
 // FindVariant returns the variant called name.
@@ -521,7 +635,7 @@ func (c *Client) Weights(ctx context.Context, repo, rev string, v Variant) (gpu,
 	}
 	var all []gguf.Tensor
 	for _, f := range v.Files {
-		if !isGGUF(f.Path) {
+		if !isGGUF(f.Path) || models.IsProjector(path.Base(f.Path)) {
 			continue
 		}
 		ts, err := c.tensors(ctx, repo, rev, f)

@@ -147,6 +147,8 @@ The setting stays through a runtime suspend and through a GPU reset. A reset sen
 
 All the images add the llama-swap release binary and run as UID 10001 inside the container.
 
+For a GGUF chat model with [image input](../guides/models.md#use-images-in-chat), Sibyl passes the matching projector to `llama-server` with `--mmproj`. The projector is a companion, not another model or a shard. The automatic context fit counts its weights separately from the language model's tensors. On a layer split the first GPU holds the projector, so it gets fewer layers. Turning image input off removes the projector from both the command and the memory estimate.
+
 The HIP image sets `GPU_MAX_HW_QUEUES=1`. With the default of 4 hardware queues per process, two idle `llama-server` processes on one card kept it 100% busy at its top clock, at 60 to 120 W. With 1 queue, the card idles at 20 W. `llama-bench` on flint-q8_0 gave 61.7 tokens per second generation with 1 queue and with 4. Prompt speed at 512 tokens was about 3% higher with 1 queue.
 
 | Build argument | Default | Purpose |
@@ -211,13 +213,14 @@ The model's llama-swap command is `containers/llama-swap/strata-launch.py`. It w
 - The server listens on loopback. Its `allowed_hosts` includes `llama-swap` because llama-swap forwards `Host: llama-swap:8080` from the router and the System API.
 - `inkling` runs `strata-inkling --native <pack> --max-context <ctx>`. The server builds the tokenizer from `tokenizer.json` and `chat_template.jinja` beside the pack.
 - `qwen4` runs `strata-q4-lite --model <pack> --ple-gguf <PLE> --max-ctx <ctx>`, and adds `--mtp <MTP> --spec 2` when the MTP head is in the folder. The launcher converts `tokenizer/` with the project's `strata_tokenizer.extract_hf`, because the server reads `vocab.json`, `merges.txt` and `token_type.json`, which the repository does not ship.
+- For image input both engines take `--vision` and the path of the family's native vision pack. Inkling prefers the aligned v2 file and can also use the original. No separate llama.cpp projector is needed.
 - The context comes from the model's `ctx_size`. With no setting it is 32768 (`models.StrataDefaultContext`).
 - It removes `GPU_MAX_HW_QUEUES` from the environment, for the same reason as for Edge0.
 - On two GPUs, `inkling` gets a list of GPUs, which gives the engine's expert parallel mode. `strata-q4-lite` runs on one GPU, so the generator places a spanning Qwen4 model on GPU 0 and reports it.
 
-`strata-q4-lite` keeps the PLE table in system RAM. Sibyl counts its size as the model's RAM, and the load route and the launcher refuse a load when `MemAvailable` is lower. The TUI and the console show only the layout, the context size and the hidden flag. The benchmark and the optimizer refuse a Strata model.
+`strata-q4-lite` keeps the PLE table in system RAM. The Strata load check budgets for the table and, with image input, twice the vision file size for the CPU reader. It leaves another 2 GiB free. The load route and the launcher refuse a load when `MemAvailable` is lower. The TUI and the console offer the layout, the context size, the hidden flag and, when the vision pack is installed, image input. The benchmark and the optimizer refuse a Strata model.
 
-The download picker offers one variant for each pack at the root of a Strata repository (`hf.strataVariants`). A variant holds the pack, the JSON and Jinja files at the root and in `tokenizer/`, and for `qwen4` the Q4 PLE table and the MTP head. A Qwen4 pack without them is not offered. The search asks Hugging Face for the `gguf` and the `strata` tags.
+The download picker offers one variant for each pack at the root of a Strata repository (`hf.strataVariants`). A variant holds the pack, the JSON and Jinja files at the root and in `tokenizer/`, the matching vision pack if present and, for `qwen4`, the Q4 PLE table and the MTP head. A Qwen4 pack without the table or MTP head is not offered. The fit estimate budgets for the vision weights and the reader's working memory. The search asks Hugging Face for the `gguf` and the `strata` tags.
 
 On the test host, through the launcher in the llama-swap container, at 32768 tokens of context:
 

@@ -173,3 +173,22 @@ func TestLoadEdge0NeedsRAM(t *testing.T) {
 		t.Errorf("llama-swap got %d loads, want 2", loads)
 	}
 }
+
+func TestStrataImageReaderRAM(t *testing.T) {
+	f := newFixture(t)
+	f.server.Paths.MemInfo = filepath.Join(t.TempDir(), "meminfo")
+	write(t, f.server.Paths.MemInfo, "MemAvailable: 2097152 kB\n")
+	const id = "inkling-2-mini-sq-20"
+	folder := filepath.Join(f.paths.Models, id)
+	write(t, filepath.Join(folder, "Inkling-2-Mini-SQ-20.strata"), "pack")
+	write(t, filepath.Join(folder, "Inkling-2-Mini-Vision.strata"), "image weights")
+	if code, body := f.do(t, "POST", "/models/"+id+"/load", "", true); code != http.StatusUnprocessableEntity || !strings.Contains(fmt.Sprint(body["error"]), "system RAM") {
+		t.Fatalf("image load: %d %v", code, body)
+	}
+	if code, body := f.do(t, "PUT", "/models/"+id, `{"vision":false}`, true); code != http.StatusOK {
+		t.Fatalf("disable vision: %d %v", code, body)
+	}
+	if err := f.server.ramShort(t.Context(), id); err != nil {
+		t.Fatalf("disabled image reader still reserves RAM: %v", err)
+	}
+}

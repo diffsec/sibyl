@@ -145,7 +145,7 @@ A value that does not fit the variant or the detected GPUs returns `422`.
 | `DELETE /models/{id}/optimize` | None | `202` | Cancels the run. The tool that runs on the host finishes first. |
 | `POST /models/{id}/optimize/apply` | `{"backend": true}` or `false` | The apply result | Writes the recommended settings. With `backend` true, it also switches the backend when the run found a faster one. If the running image holds that backend's build, only this model switches, through its `backend` setting. Otherwise the hardware backend changes, for every model. `409` if the settings did not load at the model's context. |
 | `GET /running` | None | The running models | The models that llama-swap runs, the loads that wait, and the last failed load of each model. `502` when llama-swap does not answer. |
-| `POST /models/{id}/load` | None | `202`, `{"status": "loading"}` | Starts the model in the background, through llama-swap. llama-swap first stops the models that cannot run with it. `409` while the model is loading, `422` for a drafter, and `422` for an Edge0 model or a Qwen4 Strata pack when the host has less free system RAM than the model keeps. |
+| `POST /models/{id}/load` | None | `202`, `{"status": "loading"}` | Starts the model in the background, through llama-swap. llama-swap first stops the models that cannot run with it. `409` while the model is loading, `422` for a drafter, and `422` when the host lacks the free system RAM needed for Edge0, a Strata PLE table or the Strata image reader. |
 | `POST /models/{id}/unload` | None | `{"status": "unloaded"}` | Stops the model. `422` for a drafter, which stops with its model. |
 | `GET /models/{id}/drafters?refresh=1` | None | The drafter search | Searches Hugging Face for DFlash and EAGLE-3 drafters of the model. A search is cached for 6 hours. `refresh=1` skips the cache. `422` for a drafter, `502` when Hugging Face fails. |
 | `POST /models/{id}/drafter-test` | The `speculative` settings to try | `202`, `{"status": "running"}` | Measures the model without and with the drafter, then restores the model's `speculative` settings. It unloads the running models. `409` while another test runs. |
@@ -156,6 +156,7 @@ Each model in `GET /models` has these fields:
 | Field | Content |
 |---|---|
 | `id`, `path`, `pool`, `size_bytes`, `shards` | The model, its file, its pool (empty for the models directory), its size and its number of shard files |
+| `vision`, `vision_path`, `vision_bytes` | Whether image input is enabled. If a companion is installed, its path relative to the model root or pool, and its size, separate from `size_bytes` and `shards`. |
 | `engine`, `family`, `context`, `ram_bytes` | `engine` is `edge0` for an Edge0 model folder, `strata` for a Strata pack, and missing for a GGUF model. A Strata pack has a `family`, `inkling` or `qwen4`, its `size_bytes` counts the PLE table and the MTP head, and its `ram_bytes` is the PLE table that it keeps in RAM. For an Edge0 model, `path` is the folder, `size_bytes` is the size of all its files, `context` is the context length that the folder declares, and `ram_bytes` is the system RAM that the model keeps while it runs on one GPU. An Edge0 model that spans GPUs keeps less. Edge0 and Strata models have no `meta` and no `fit`. |
 | `settings` | The settings that the owner chose |
 | `fit` | The context size and KV cache types that the model runs with, where Sibyl chooses them |
@@ -164,9 +165,10 @@ Each model in `GET /models` has these fields:
 | `drafter` | `true` for a DFlash or EAGLE-3 drafter. llama-swap, the router and the Ollama list do not serve it, and it has no `fit`. |
 | `drafters` | The number of drafters on Hugging Face, from the last search. Missing until a search finishes. `GET /models` starts the searches in the background. |
 
-The settings body of `PUT /models/{id}` has these fields: `layout`, `ctx_size`, `embedding`, `hidden`, `sampling`, `speculative`, `kv_cache`, `moe`, `fit`, `preset`, `reasoning`, `parallel`, `tensor_split`, `batch`, `ubatch`, `split_mode`, `backend` and `args`. [Configuration](configuration.md) describes each field and its range. The route returns `404` for a model that is not installed. It returns `422` in these cases:
+The settings body of `PUT /models/{id}` has these fields: `layout`, `ctx_size`, `embedding`, `hidden`, `vision`, `sampling`, `speculative`, `kv_cache`, `moe`, `fit`, `preset`, `reasoning`, `parallel`, `tensor_split`, `batch`, `ubatch`, `split_mode`, `backend` and `args`. [Configuration](configuration.md) describes each field and its range. The route returns `404` for a model that is not installed. It returns `422` in these cases:
 
 - A value is out of range.
+- `vision` is `true` without a matching companion, or for an embedding model or a drafter.
 - `moe` is set, but the model file has no experts.
 - `reasoning` does not match what the model's chat template reads.
 - `speculative.draft_model` names the model itself, or a model that is not installed.
@@ -210,6 +212,8 @@ The benchmark leaves out HIP when a selected GPU has a ROCm target that the HIP 
 | `GET /downloads/{id}` | None | One job | The progress of one job. `404` if it does not exist. |
 | `DELETE /downloads/{id}` | None | `{"status": "canceled"}` | Cancels a job. `409` if the job cannot be canceled. |
 | `POST /downloads/{id}/retry` | None | `202`, `{"status": "queued"}` | Resumes a failed job. `409` if the job cannot be retried. |
+
+For a variant with image input, `vision_bytes` is the companion's share of the total download `size_bytes`. Requesting the same variant and pool again can add the missing companion to a previous Sibyl download whose base files match. That job lists and counts only the new file.
 
 The `fit` of a variant is one of these values:
 
@@ -422,13 +426,13 @@ Port 8443 also serves the inference APIs. They take a router client key, not the
 | Path | Served by | Content |
 |---|---|---|
 | `GET /health` | Caddy | Returns `OK`. |
-| `GET /v1/models` | Router | The models and profiles that the calling client can use |
+| `GET /v1/models` | Router | The models and profiles that the calling client can use. Local models report image input as `capabilities.vision`. |
 | `POST /v1/chat/completions` | Router | OpenAI chat completions |
 | `POST /v1/embeddings` | Router | OpenAI embeddings |
 | `POST /v1/messages` | Router | Anthropic Messages |
 | `POST /v1/messages/count_tokens` | Router | The router's own token estimate |
 | Other `/v1/*` paths | Router | Sent to llama-swap. These requests name a local model and never leave the host. |
-| `/api/*` | System API (Ollama shim) | The Ollama-compatible API: `version`, `tags`, `show`, `ps`, `chat`, `generate`, `embed`, `embeddings` |
+| `/api/*` | System API (Ollama shim) | The Ollama-compatible API: `version`, `tags`, `show`, `ps`, `chat`, `generate`, `embed`, `embeddings`. `show` includes `vision` in `capabilities` for a model with image input enabled. |
 | `/console/*` | System API | The web console |
 
 The router also has three routes that only the System API key can call: `POST /sibyl/explain`, `POST /sibyl/classify` and `POST /sibyl/advise`. Caddy does not expose them. Call `POST /router/explain` and `POST /router/classify` on the System API instead. The optimizer's advisor uses `/sibyl/advise`.

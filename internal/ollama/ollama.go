@@ -7,6 +7,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,6 +25,7 @@ type ModelInfo struct {
 	ID        string
 	Size      int64
 	Embedding bool
+	Vision    bool
 }
 
 // Shim translates Ollama requests to an OpenAI-compatible upstream.
@@ -168,6 +170,8 @@ func (s *Shim) show(w http.ResponseWriter, r *http.Request) {
 	caps := []string{"completion", "tools"}
 	if m.Embedding {
 		caps = []string{"embedding"}
+	} else if m.Vision {
+		caps = append(caps, "vision")
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"modelfile": "", "parameters": "", "template": "",
@@ -278,7 +282,7 @@ func openAIRequest(model string, msgs []message, stream bool, o options, format,
 		if len(m.Images) > 0 {
 			parts := []map[string]any{{"type": "text", "text": m.Content}}
 			for _, img := range m.Images {
-				parts = append(parts, map[string]any{"type": "image_url", "image_url": map[string]string{"url": "data:image/png;base64," + img}})
+				parts = append(parts, map[string]any{"type": "image_url", "image_url": map[string]string{"url": imageURL(img)}})
 			}
 			om["content"] = parts
 		} else {
@@ -523,10 +527,54 @@ func noDeadline(w http.ResponseWriter) {
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 }
 
+// decodeGeneration bounds the entire request, including trailing data.
+func decodeGeneration(w http.ResponseWriter, r *http.Request, out any) error {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<20))
+	err := dec.Decode(out)
+	if err == nil {
+		var extra any
+		err = dec.Decode(&extra)
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err == nil {
+			err = errors.New("the request body must contain one JSON value")
+		}
+	}
+	return err
+}
+
+func generationError(w http.ResponseWriter, err error) {
+	code := http.StatusBadRequest
+	var tooBig *http.MaxBytesError
+	if errors.As(err, &tooBig) {
+		code = http.StatusRequestEntityTooLarge
+	}
+	writeErr(w, code, err)
+}
+
+// imageURL detects the type from a short prefix without decoding the image.
+func imageURL(img string) string {
+	if strings.HasPrefix(img, "data:") {
+		return img
+	}
+	prefix := img
+	if len(prefix) > 684 {
+		prefix = prefix[:684]
+	}
+	var buf [513]byte
+	n, _ := base64.StdEncoding.Decode(buf[:], []byte(prefix))
+	mime := http.DetectContentType(buf[:n])
+	if !strings.HasPrefix(mime, "image/") {
+		mime = "image/png"
+	}
+	return "data:" + mime + ";base64," + img
+}
+
 func (s *Shim) chat(w http.ResponseWriter, r *http.Request) {
 	var req chatRequest
-	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<20)).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, err)
+	if err := decodeGeneration(w, r, &req); err != nil {
+		generationError(w, err)
 		return
 	}
 	s.turn(w, r, req.Model, req.Messages, streamOn(req.Stream), req.Options, req.Format, req.Tools, false)
@@ -542,11 +590,11 @@ func (s *Shim) generate(w http.ResponseWriter, r *http.Request) {
 		Format  json.RawMessage `json:"format"`
 		Options options         `json:"options"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<20)).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, err)
+	if err := decodeGeneration(w, r, &req); err != nil {
+		generationError(w, err)
 		return
 	}
-	if req.Prompt == "" {
+	if req.Prompt == "" && len(req.Images) == 0 {
 		// Ollama clients load a model with an empty prompt; nothing to generate.
 		writeJSON(w, http.StatusOK, map[string]any{"model": req.Model, "created_at": s.now().UTC().Format(time.RFC3339Nano), "response": "", "done": true, "done_reason": "load"})
 		return

@@ -107,6 +107,10 @@ type Model struct {
 	Pool   string `json:"pool,omitempty"` // empty for the models directory
 	Size   int64  `json:"size_bytes"`
 	Shards int    `json:"shards"`
+	// VisionPath, like Path, is relative to the model's root. Its bytes are
+	// separate from Size: a projector is not a language-model shard.
+	VisionPath string `json:"vision_path,omitempty"`
+	VisionSize int64  `json:"vision_bytes,omitempty"`
 	// Drafter is true for a draft model that cannot answer requests by
 	// itself, such as a DFlash or EAGLE-3 drafter. The scan does not set
 	// it: the System API reads it from the file's architecture.
@@ -227,12 +231,12 @@ var (
 	idUnsafe   = regexp.MustCompile(`[^a-z0-9._-]+`)
 )
 
-// Scan walks dir for *.gguf files and .strata packs. It skips multimodal
-// projector files (mmproj-*), and lists a split model once with the size of
-// all shards. A GGUF file beside a .strata pack is a part of the pack, such
-// as the PLE table of Qwen4-35B-A3B, so it is not listed.
+// Scan walks dir for *.gguf files and .strata packs. It attaches image
+// weights to their model and lists a split model once with the size of all
+// shards. A GGUF file beside a .strata pack is part of it, not a model.
 func Scan(dir string) ([]Model, error) {
 	byID := map[string]*Model{}
+	projectors := map[string][]string{}
 	strataDir := map[string]bool{}
 	holdsPack := func(d string) bool {
 		if v, ok := strataDir[d]; ok {
@@ -280,7 +284,14 @@ func Scan(dir string) ([]Model, error) {
 			byID[m.ID] = &m
 			return nil
 		}
-		if !strings.HasSuffix(strings.ToLower(name), ".gguf") || strings.HasPrefix(strings.ToLower(name), "mmproj") {
+		if IsProjector(name) {
+			if d.Type().IsRegular() {
+				folder := filepath.Dir(path)
+				projectors[folder] = append(projectors[folder], name)
+			}
+			return nil
+		}
+		if !strings.HasSuffix(strings.ToLower(name), ".gguf") {
 			return nil
 		}
 		if holdsPack(filepath.Dir(path)) {
@@ -316,6 +327,9 @@ func Scan(dir string) ([]Model, error) {
 		return nil, err
 	}
 
+	if len(projectors) != 0 {
+		matchProjectors(dir, byID, projectors)
+	}
 	out := make([]Model, 0, len(byID))
 	for _, m := range byID {
 		if m.Path == "" {
@@ -325,6 +339,37 @@ func Scan(dir string) ([]Model, error) {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out, nil
+}
+
+// A generic mmproj belongs to the whole folder. Different quants can share
+// it, but never guess between unrelated models in the same folder.
+func matchProjectors(dir string, byID map[string]*Model, projectors map[string][]string) {
+	stems := map[string]string{}
+	for _, m := range byID {
+		if m.Engine != "" || m.Path == "" {
+			continue
+		}
+		folder := filepath.Dir(filepath.Join(dir, m.Path))
+		if files := projectors[folder]; len(files) > 0 {
+			stem := GGUFStem(m.Path)
+			if prev, ok := stems[folder]; ok && prev != stem {
+				projectors[folder] = slices.DeleteFunc(files, GenericProjector)
+			}
+			stems[folder] = stem
+		}
+	}
+	for _, m := range byID {
+		if m.Engine != "" || m.Path == "" {
+			continue
+		}
+		files := projectors[filepath.Dir(filepath.Join(dir, m.Path))]
+		if len(files) == 0 {
+			continue
+		}
+		if name := PickProjector(m.Path, files); name != "" {
+			m.attachVision(dir, name)
+		}
+	}
 }
 
 // strataModel returns the model of the .strata pack at path. Its size
@@ -347,6 +392,11 @@ func strataModel(dir, path, family string) (Model, error) {
 		Size:   info.Size(),
 		Shards: 1,
 	}
+	for _, name := range StrataVisionFiles(family) {
+		if m.attachVision(dir, name) {
+			break
+		}
+	}
 	if family == StrataQwen4 {
 		folder := filepath.Dir(path)
 		for _, name := range StrataPLEFiles {
@@ -361,6 +411,16 @@ func strataModel(dir, path, family string) (Model, error) {
 		}
 	}
 	return m, nil
+}
+
+func (m *Model) attachVision(dir, name string) bool {
+	rel := filepath.Join(filepath.Dir(m.Path), name)
+	fi, err := os.Lstat(filepath.Join(dir, rel))
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() == 0 {
+		return false
+	}
+	m.VisionPath, m.VisionSize = rel, fi.Size()
+	return true
 }
 
 // edge0Manifest is the part of an Edge0 folder's model.json that Sibyl reads.
@@ -432,6 +492,7 @@ type Settings struct {
 	CtxSize     int         `yaml:"ctx_size,omitempty" json:"ctx_size,omitempty"`
 	Embedding   bool        `yaml:"embedding,omitempty" json:"embedding,omitempty"`
 	Hidden      bool        `yaml:"hidden,omitempty" json:"hidden,omitempty"`
+	Vision      *bool       `yaml:"vision,omitempty" json:"vision,omitempty"`
 	Sampling    Sampling    `yaml:"sampling,omitempty" json:"sampling,omitzero"`
 	Speculative Speculative `yaml:"speculative,omitempty" json:"speculative,omitzero"`
 	KVCache     KVCache     `yaml:"kv_cache,omitempty" json:"kv_cache,omitzero"`
@@ -489,6 +550,9 @@ var (
 		"--device": true, "-dev": true, "--split-mode": true, "-sm": true,
 		"--hf-repo": true, "-hf": true, "--api-key": true, "--api-key-file": true,
 		"--chat-template-kwargs": true,
+		"--mmproj":               true, "-mm": true, "--mmproj-url": true, "-mmu": true,
+		"--mmproj-auto": true, "--no-mmproj": true, "--no-mmproj-auto": true,
+		"--mmproj-device": true, "-mmdev": true, "--mmproj-offload": true, "--no-mmproj-offload": true,
 	}
 	gpuLayout = regexp.MustCompile(`^gpu:([0-9]+)$`)
 )
@@ -566,6 +630,10 @@ func (s Settings) Validate(selected int) error {
 			return fmt.Errorf("args: %q contains characters that are not allowed", a)
 		}
 		flag, _, _ := strings.Cut(a, "=")
+		// llama.cpp treats underscores in long option names as hyphens.
+		if strings.HasPrefix(flag, "--") {
+			flag = strings.ReplaceAll(flag, "_", "-")
+		}
 		if reservedArg[flag] {
 			return fmt.Errorf("args: %q is set by Sibyl and cannot be overridden", flag)
 		}

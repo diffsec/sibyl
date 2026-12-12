@@ -25,10 +25,10 @@ func TestVariants(t *testing.T) {
 	if len(got) != 2 {
 		t.Fatalf("variants = %+v", got)
 	}
-	if got[0].Name != "Model-Q4_K_M" || got[0].Shards != 1 || got[0].Size != 10 {
+	if got[0].Name != "Model-Q4_K_M" || got[0].Shards != 1 || got[0].Size != 13 || got[0].VisionSize != 3 {
 		t.Errorf("single = %+v", got[0])
 	}
-	if got[1].Name != "big/Model-Q8_0" || got[1].Shards != 2 || got[1].Size != 11 {
+	if got[1].Name != "big/Model-Q8_0" || got[1].Shards != 2 || got[1].Size != 14 || got[1].VisionSize != 3 {
 		t.Errorf("split = %+v", got[1])
 	}
 }
@@ -149,9 +149,9 @@ func TestRepoVariantsEdge0(t *testing.T) {
 	}
 }
 
-// A Strata repository offers one variant for each pack, with the parts and
-// the tokenizer files that the pack needs. The picture reader, the other
-// packs and the PLE table alone are not offered.
+// A Strata repository offers one variant for each pack, with its matched
+// image companion, required parts, and tokenizer files. Other packs and
+// companions are not offered alone.
 func TestRepoVariantsStrata(t *testing.T) {
 	sha, blob := strings.Repeat("a", 64), strings.Repeat("b", 40)
 	lfs := func(p string, size int) string {
@@ -179,7 +179,7 @@ func TestRepoVariantsStrata(t *testing.T) {
 		t.Fatalf("variants = %+v, err = %v", vs, err)
 	}
 	v := vs[0]
-	if v.Name != "Qwen4-35B-A3B-Balanced" || v.Engine != models.EngineStrata || v.RAM != 110 || v.Size != 300+4+110+13+2 || v.Shards != 5 {
+	if v.Name != "Qwen4-35B-A3B-Balanced" || v.Engine != models.EngineStrata || v.RAM != 110 || v.Size != 300+4+110+13+2+9 || v.VisionSize != 9 || v.Shards != 6 {
 		t.Errorf("variant = %+v", v)
 	}
 	var paths []string
@@ -189,7 +189,7 @@ func TestRepoVariantsStrata(t *testing.T) {
 		}
 		paths = append(paths, f.Path)
 	}
-	if got := strings.Join(paths, " "); got != "Qwen4-35B-A3B-Balanced.strata Qwen4-35B-A3B-MTP.strata Qwen4-35B-A3B-PLE-Q4.gguf tokenizer/chat_template.jinja tokenizer/tokenizer.json" {
+	if got := strings.Join(paths, " "); got != "Qwen4-35B-A3B-Balanced.strata Qwen4-35B-A3B-MTP.strata Qwen4-35B-A3B-PLE-Q4.gguf Qwen4-35B-A3B-Vision.strata tokenizer/chat_template.jinja tokenizer/tokenizer.json" {
 		t.Errorf("files = %s", got)
 	}
 	if vs[1].Name != "Qwen4-35B-A3B-Compact" {
@@ -202,10 +202,10 @@ func TestRepoVariantsStrata(t *testing.T) {
 		t.Errorf("without the PLE table: variants = %+v, err = %v", vs, err)
 	}
 
-	// An Inkling pack needs no parts.
-	c = treeServer(t, "["+lfs("Inkling-2-Mini-SQ-20.strata", 200)+","+lfs("Inkling-2-Mini-Vision.strata", 6)+","+lfs("tokenizer.json", 26)+","+small("chat_template.jinja", 7)+"]")
+	// An Inkling pack needs no required parts, but includes matched vision.
+	c = treeServer(t, "["+lfs("Inkling-2-Mini-SQ-20.strata", 200)+","+lfs(models.StrataVisionFiles(models.StrataInkling)[0], 6)+","+lfs("tokenizer.json", 26)+","+small("chat_template.jinja", 7)+"]")
 	vs, err = c.RepoVariants(context.Background(), "o/Edge0-145B-q3k", testRev)
-	if err != nil || len(vs) != 1 || vs[0].Name != "Inkling-2-Mini-SQ-20" || vs[0].Size != 233 || vs[0].RAM != 0 {
+	if err != nil || len(vs) != 1 || vs[0].Name != "Inkling-2-Mini-SQ-20" || vs[0].Size != 239 || vs[0].RAM != 0 || vs[0].VisionSize != 6 {
 		t.Errorf("inkling variants = %+v, err = %v", vs, err)
 	}
 }
@@ -255,6 +255,7 @@ func TestWeightsReadsTensorIndex(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 	c := New(srv.URL, "")
+	files = append(files, File{Path: "Q8_0/mmproj-F16.gguf", Size: 900})
 	gpu, host, err := c.Weights(context.Background(), "o/m", testRev, Variant{Name: "Q8_0/m", Files: files})
 	if err != nil || gpu != 1536 || host != 5120 {
 		t.Errorf("Weights = %d, %d, %v, want 1536, 5120", gpu, host, err)
@@ -262,5 +263,198 @@ func TestWeightsReadsTensorIndex(t *testing.T) {
 	files[1].Path = "Q8_0/missing.gguf"
 	if _, _, err := c.Weights(context.Background(), "o/m", testRev, Variant{Files: files}); err == nil {
 		t.Error("want an error for a missing file")
+	}
+}
+
+func TestVariantsProjectorLocations(t *testing.T) {
+	for _, c := range []struct {
+		name       string
+		model      string
+		projectors []string
+		want       string
+	}{
+		{"same folder before root", "Q4/Model-Q4_K_M.gguf", []string{"mmproj-F16.gguf", "Q4/mmproj-F16.gguf"}, "Q4/mmproj-F16.gguf"},
+		{"repository root", "Q4/Model-Q4_K_M.gguf", []string{"mmproj-F16.gguf"}, "mmproj-F16.gguf"},
+		{"mmproj subfolder", "Q4/Model-Q4_K_M.gguf", []string{"mmproj/mmproj-F16.gguf"}, "mmproj/mmproj-F16.gguf"},
+		{"local mmproj subfolder", "Q4/Model-Q4_K_M.gguf", []string{"Q4/MMProj/mmproj-F16.gguf"}, "Q4/MMProj/mmproj-F16.gguf"},
+		{"unrelated folder", "Q4/Model-Q4_K_M.gguf", []string{"Other/mmproj-F16.gguf"}, ""},
+		{"unrelated model", "Model-Q4_K_M.gguf", []string{"mmproj-Other-f16.gguf"}, ""},
+		{"model suffix projector", "Model-Q4_K_M.gguf", []string{"Model.mmproj-f16.gguf"}, "Model.mmproj-f16.gguf"},
+		{"multiple precisions", "Model-Q4_K_M.gguf", []string{"mmproj-BF16.gguf", "mmproj-F32.gguf", "mmproj-F16.gguf"}, "mmproj-F16.gguf"},
+		{"drafter", "Model-DFlash2-Q4_K_M.gguf", []string{"mmproj-F16.gguf"}, ""},
+		{"dspark drafter", "dspark-Model-Q8_0.gguf", []string{"mmproj-F16.gguf"}, ""},
+		{"embedding", "Model-Embedding-Q8_0.gguf", []string{"mmproj-F16.gguf"}, ""},
+		{"obsolete projector", "Model-Q4_K_M.gguf", []string{"Old_Support/mmproj-F16.gguf_file"}, ""},
+		{"ambiguous mmproj folders", "Q4/Model-Q4_K_M.gguf", []string{"Q4/mmproj/mmproj-F16.gguf", "mmproj/mmproj-F16.gguf"}, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			files := []File{{Path: c.model, Size: 10}}
+			for _, p := range c.projectors {
+				files = append(files, File{Path: p, Size: 3})
+			}
+			vs := Variants(files)
+			if len(vs) != 1 {
+				t.Fatalf("variants = %+v", vs)
+			}
+			v := vs[0]
+			if c.want == "" {
+				if v.VisionSize != 0 || v.Size != 10 || len(v.Files) != 1 {
+					t.Errorf("unexpected companion: %+v", v)
+				}
+			} else if v.VisionSize != 3 || v.Size != 13 || v.Shards != 1 || len(v.Files) != 2 || v.Files[1].Path != c.want {
+				t.Errorf("variant = %+v, want companion %s", v, c.want)
+			}
+		})
+	}
+}
+
+func TestVariantsRejectAmbiguousGenericProjectors(t *testing.T) {
+	for _, c := range []struct {
+		name, other, projector string
+		want                   bool
+	}{
+		{"same model quant", "Orion-Q8_0.gguf", "mmproj-F16.gguf", true},
+		{"different model", "Other-Q8_0.gguf", "mmproj-F16.gguf", false},
+		{"different subfolder", "Other/Other-Q8_0.gguf", "mmproj-F16.gguf", false},
+		{"generic model placeholder", "Other-Q8_0.gguf", "mmproj-model-f16.gguf", false},
+		{"model-specific", "Other-Q8_0.gguf", "mmproj-Orion-f16.gguf", true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			vs := Variants([]File{
+				{Path: "Q4/Orion-Q4_K_M.gguf", Size: 10},
+				{Path: c.other, Size: 20},
+				{Path: c.projector, Size: 3},
+			})
+			v, err := FindVariant(vs, "Q4/Orion-Q4_K_M")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if (v.VisionSize > 0) != c.want {
+				t.Errorf("variant = %+v, want vision %v", v, c.want)
+			}
+		})
+	}
+}
+
+func TestVariantsSplitMainlineVision(t *testing.T) {
+	vs := Variants([]File{
+		{Path: "Model-Q4_K_M-00001-of-00002.gguf", Size: 10},
+		{Path: "Model-Q4_K_M-00002-of-00002.gguf", Size: 10},
+		{Path: "Mainline_Support/Model-Q4_K_M-00001-of-00002.gguf_file", Dest: "Model-Q4_K_M-00001-of-00002.gguf", Size: 11},
+		{Path: "Mainline_Support/Model-Q4_K_M-00002-of-00002.gguf_file", Dest: "Model-Q4_K_M-00002-of-00002.gguf", Size: 12},
+		{Path: "Mainline_Support/mmproj-F16.gguf", Size: 3},
+		{Path: "Mainline_Support/mmproj-F16.gguf_file", Size: 4},
+		{Path: "Old_Support/Model-Q4_K_M-00001-of-00002.gguf_file", Size: 99},
+		{Path: "Old_Support/mmproj-F16.gguf_file", Size: 99},
+	})
+	if len(vs) != 1 {
+		t.Fatalf("variants = %+v", vs)
+	}
+	v := vs[0]
+	if v.Name != "Model-Q4_K_M" || v.Shards != 2 || v.Size != 27 || v.VisionSize != 4 || len(v.Files) != 3 {
+		t.Fatalf("variant = %+v", v)
+	}
+	if f := v.Files[2]; f.Path != "Mainline_Support/mmproj-F16.gguf_file" || f.Dest != "mmproj-F16.gguf" {
+		t.Errorf("companion = %+v", f)
+	}
+}
+
+func TestRepoVariantsVisionChecksums(t *testing.T) {
+	sha := strings.Repeat("a", 64)
+	for _, c := range []struct {
+		name, digest string
+		want         int64
+	}{
+		{"verified", sha, 3},
+		{"invalid checksum", "bad", 0},
+		{"missing checksum", "", 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			hub := treeServer(t, `[
+				{"type":"file","path":"Model-Q4_K_M.gguf","size":10,"lfs":{"oid":"`+sha+`"}},
+				{"type":"file","path":"mmproj-F16.gguf","size":3,"lfs":{"oid":"`+c.digest+`"}}
+			]`)
+			vs, err := hub.RepoVariants(context.Background(), "o/Edge0-145B-q3k", testRev)
+			if err != nil || len(vs) != 1 {
+				t.Fatalf("variants = %+v, %v", vs, err)
+			}
+			if vs[0].VisionSize != c.want || vs[0].Size != 10+c.want {
+				t.Errorf("variant = %+v", vs[0])
+			}
+		})
+	}
+}
+
+func TestStrataVisionPreferenceAndMissingCompanions(t *testing.T) {
+	names := models.StrataVisionFiles(models.StrataInkling)
+	sha := strings.Repeat("a", 64)
+	pack := treeEntry{Type: "file", Path: "Inkling-2-Mini-SQ-20.strata", Size: 100, LFS: &struct {
+		OID string `json:"oid"`
+	}{OID: sha}}
+	for _, c := range []struct {
+		name   string
+		vision []string
+		want   string
+	}{
+		{"preferred", []string{names[1], names[0]}, names[0]},
+		{"compatible fallback", []string{names[1]}, names[1]},
+		{"missing", nil, ""},
+		{"unrelated companion", []string{"Qwen4-35B-A3B-Vision.strata"}, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			tree := []treeEntry{pack}
+			for _, name := range c.vision {
+				f := pack
+				f.Path, f.Size = name, 3
+				tree = append(tree, f)
+			}
+			vs := strataVariants(tree)
+			if len(vs) != 1 {
+				t.Fatalf("variants = %+v", vs)
+			}
+			v := vs[0]
+			if c.want == "" {
+				if v.VisionSize != 0 || v.Size != 100 || len(v.Files) != 1 {
+					t.Errorf("unexpected companion: %+v", v)
+				}
+			} else if v.VisionSize != 3 || v.Size != 103 || len(v.Files) != 2 || v.Files[1].Path != c.want {
+				t.Errorf("variant = %+v, want %s", v, c.want)
+			}
+		})
+	}
+}
+
+func TestVariantsAuxiliaryFilesDoNotMakeVisionAmbiguous(t *testing.T) {
+	vs := Variants([]File{
+		{Path: "Model-Q4_K_M.gguf", Size: 10},
+		{Path: "dspark-Model-Q8_0.gguf", Size: 1},
+		{Path: "engram/Model-engram-BF16.gguf_file", Size: 2},
+		{Path: "Old_Support/Model-Q4_K_M.gguf_file", Size: 99},
+		{Path: "Old_Support/mmproj-F16.gguf_file", Size: 99},
+		{Path: "mmproj-F16.gguf", Size: 3},
+	})
+	v, err := FindVariant(vs, "Model-Q4_K_M")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.Size != 13 || v.VisionSize != 3 || v.Files[0].Path != "Model-Q4_K_M.gguf" {
+		t.Errorf("full model = %+v", v)
+	}
+	for _, v := range vs {
+		if v.Name != "Model-Q4_K_M" && v.VisionSize != 0 {
+			t.Errorf("auxiliary model gained vision: %+v", v)
+		}
+	}
+}
+
+func TestVariantsDoNotMixSplitFormats(t *testing.T) {
+	vs := Variants([]File{
+		{Path: "Model-Q4_K_M-00001-of-00002.gguf", Size: 10},
+		{Path: "Model-Q4_K_M-00002-of-00002.gguf", Size: 10},
+		{Path: "Mainline_Support/Model-Q4_K_M-00001-of-00002.gguf_file", Size: 11},
+		{Path: "mmproj-F16.gguf", Size: 3},
+	})
+	if len(vs) != 0 {
+		t.Errorf("mixed incompatible split formats: %+v", vs)
 	}
 }

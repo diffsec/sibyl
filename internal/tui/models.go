@@ -207,7 +207,7 @@ func (v *modelsView) editFormWith(m client.Model, fields settingsForm) tea.Cmd {
 	}
 
 	v.form = huh.NewForm(
-		huh.NewGroup(
+		modelGroup(m, f,
 			huh.NewNote().Title(m.ID).Description(head),
 			huh.NewSelect[string]().Title("Layout").Inline(true).Options(layouts...).Value(&f.Layout),
 			huh.NewSelect[string]().Title("When VRAM is short").Inline(true).Options(
@@ -232,7 +232,7 @@ func (v *modelsView) editFormWith(m client.Model, fields settingsForm) tea.Cmd {
 			huh.NewSelect[string]().Title("KV cache V type").Inline(true).Options(kv...).Value(&f.KVTypeV),
 			huh.NewConfirm().Title("Embedding model").Value(&f.Embedding),
 			huh.NewConfirm().Title("Hide from the model list").Value(&f.Hidden),
-		).Title("Model"),
+		),
 		huh.NewGroup(
 			huh.NewInput().Title("Experts in system RAM").Placeholder("none").Value(&f.MoELayers).
 				Validate(func(v string) error { _, err := parseMoELayers(v); return err }).
@@ -295,17 +295,40 @@ func (v *modelsView) engineForm(m client.Model, layouts []huh.Option[string]) te
 	if m.Context > 0 {
 		head += " · native context " + thousands(m.Context) + " tokens"
 	}
+	contextSize := optionalNumber("Context size", "", true, &f.CtxSize).Placeholder(thousands(ctx))
+	if m.VisionAvailable() {
+		contextSize.DescriptionFunc(func() string { return engineContextNote(m, f) }, f)
+	} else {
+		contextSize.Description(engineContextNote(m, f))
+	}
 	v.form = huh.NewForm(
-		huh.NewGroup(
+		modelGroup(m, f,
 			huh.NewNote().Title(m.ID).Description(head),
 			huh.NewSelect[string]().Title("Layout").Inline(true).Options(layouts...).Value(&f.Layout).
 				Description(layout),
-			optionalNumber("Context size", "", true, &f.CtxSize).Placeholder(thousands(ctx)).
-				Description(engineContextNote(m)),
+			contextSize,
 			huh.NewConfirm().Title("Hide from the model list").Value(&f.Hidden),
-		).Title("Model"),
+		),
 	).WithShowHelp(false)
 	return v.form.Init()
+}
+
+func modelVisionNote(m client.Model) string {
+	note := m.VisionStatus()
+	if m.VisionPath != "" {
+		note += fmt.Sprintf(" · companion %s · installed total %s", gib(m.VisionSize), gib(m.InstalledBytes()))
+	}
+	return note
+}
+
+func modelGroup(m client.Model, f *settingsForm, fields ...huh.Field) *huh.Group {
+	if m.VisionAvailable() {
+		fields = append(fields, huh.NewSelect[string]().Title("Image input").Inline(true).Options(
+			huh.NewOption("Automatic (on)", ""), huh.NewOption("On", "true"), huh.NewOption("Off", "false"),
+		).Value(&f.Vision).Description("When on, budget about "+gib(m.VisionWeights(models.Settings{}))+
+			" of extra GPU memory ("+gib(m.VisionSize)+" on disk). Off keeps the files."))
+	}
+	return huh.NewGroup(fields...).Title("Model")
 }
 
 // reasoningGroup is the reasoning field, in the variable and values that
@@ -341,7 +364,7 @@ func (v *modelsView) deleteForm(m client.Model) tea.Cmd {
 	v.confirm = false
 	v.form = huh.NewForm(huh.NewGroup(
 		huh.NewConfirm().Title("Delete " + m.ID + "?").
-			Description("This removes " + gib(m.Size) + " of model files from disk.").
+			Description("This removes " + gib(m.InstalledBytes()) + " of model and companion files from disk.").
 			Affirmative("Delete").Negative("Keep").Value(&v.confirm),
 	)).WithShowHelp(false)
 	return v.form.Init()
@@ -579,7 +602,7 @@ func (v *modelsView) render(width int) string {
 		name = ansi.Truncate(name, 34, "…")
 		state := runningMark(v.running, m.ID)
 		v.rows.lines[top+strings.Count(list.String(), "\n")] = i
-		list.WriteString(cursorLine(i == v.cursor, fmt.Sprintf("%-34s %9s  %s", name, gib(m.Size), state)) + "\n")
+		list.WriteString(cursorLine(i == v.cursor, fmt.Sprintf("%-34s %9s  %s", name, gib(m.InstalledBytes()), state)) + "\n")
 	}
 	m, _ := v.selected()
 	b.WriteString(twoPane(list.String(), v.details(m), width))
@@ -609,6 +632,7 @@ func (v *modelsView) details(m client.Model) string {
 		size += " · " + m.Meta.Architecture
 	}
 	fmt.Fprintf(&b, "Size      %s\n", size)
+	fmt.Fprintf(&b, "Images    %s\n", modelVisionNote(m))
 	if m.Drafter {
 		if t := drafterTarget(m, v.list); t != "" {
 			fmt.Fprintf(&b, "Drafter   for %s\n", t)

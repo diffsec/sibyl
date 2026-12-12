@@ -401,6 +401,9 @@ func (v *downloadView) confirmForm(variant client.Variant) tea.Cmd {
 				gib(variant.Size), variant.Shards, gib(variant.RAM), gib(v.repo.RAM), v.repo.Revision[:12])
 		}
 	}
+	if variant.VisionSize > 0 {
+		desc += fmt.Sprintf("\nIncludes the matching vision companion (%s). Image input is on automatically; turn it off in model settings to save GPU memory.", gib(variant.VisionSize))
+	}
 	fields := []huh.Field{}
 	v.pool = ""
 	where := []huh.Option[string]{huh.NewOption("Models folder", "")}
@@ -475,6 +478,9 @@ func (v *downloadView) render(int) string {
 			va := v.repo.Variants[i]
 			v.rows.mark(&b, i)
 			b.WriteString(cursorLine(i == v.cursor, fmt.Sprintf("%-55s %10s  %s", va.Name, gib(va.Size), fitStyled(va.Fit))) + "\n")
+			if va.VisionSize > 0 {
+				fmt.Fprintf(&b, "  includes %s vision companion · image input on by default\n", gib(va.VisionSize))
+			}
 		}
 		b.WriteString(more(start, end, len(v.repo.Variants)))
 	default:

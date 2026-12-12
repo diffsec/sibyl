@@ -449,6 +449,7 @@ type LocalModel struct {
 	// Context is the context size that llama-server runs the model with.
 	Context   int  `json:"context,omitempty"`
 	Embedding bool `json:"embedding,omitempty"`
+	Vision    bool `json:"vision,omitempty"`
 	// Presets are the sampling of each preset, which a client picks per
 	// request with <model>:<preset>.
 	Presets map[string]models.Sampling `json:"presets,omitempty"`

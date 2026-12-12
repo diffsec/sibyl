@@ -276,7 +276,7 @@ func (s *Server) optimizeFacts(m models.Model, meta *models.Meta, used []gpu.GPU
 		}
 		fmt.Fprintf(&b, "GPU %d: %s\n", i, strings.Join(parts, ", "))
 	}
-	if _, ram, _ := s.memory(); ram > 0 {
+	if ram := s.memInfo("MemTotal:"); ram > 0 {
 		fmt.Fprintf(&b, "System RAM: %.1f GiB\n", float64(ram)/(1<<30))
 	}
 	fmt.Fprintf(&b, "Model file: %s, %.1f GiB\n", filepath.Base(m.Path), float64(m.Size)/(1<<30))

@@ -15,6 +15,7 @@ import (
 	"github.com/diffsec/sibyl/internal/hardware"
 	"github.com/diffsec/sibyl/internal/models"
 	"github.com/diffsec/sibyl/internal/owui"
+	"github.com/diffsec/sibyl/internal/router"
 )
 
 // OpenWebUI holds the Open WebUI integration state.
@@ -134,6 +135,15 @@ func (s *Server) syncOnce() (string, error) {
 			notes = append(notes, "connected to the router")
 		}
 	}
+	vision, err := s.openWebUIVision()
+	if err != nil {
+		return "", err
+	}
+	if changed, err := c.SyncModelVision(ctx, vision); err != nil {
+		return "", fmt.Errorf("set model vision capabilities: %w", err)
+	} else if changed {
+		notes = append(notes, "updated model vision capabilities")
+	}
 	model, err := s.embeddingModel()
 	if err != nil {
 		return "", err
@@ -150,6 +160,62 @@ func (s *Server) syncOnce() (string, error) {
 		return strings.Join(append(notes, "set embedding model "+model), "; "), nil
 	}
 	return strings.Join(append(notes, "embedding model "+model+" already set"), "; "), nil
+}
+
+// openWebUIVision limits workspace updates to models with companions. Plain
+// OpenAI models already receive capabilities from the router's model list.
+func (s *Server) openWebUIVision() (map[string]bool, error) {
+	installed, err := s.scanModels()
+	if err != nil {
+		return nil, err
+	}
+	companion := map[string]bool{}
+	for _, m := range installed {
+		if m.VisionPath != "" {
+			companion[m.ID] = true
+		}
+	}
+	if len(companion) == 0 {
+		return nil, nil
+	}
+	cfg, err := router.LoadConfig(s.Paths.routerDir())
+	if err != nil {
+		return nil, err
+	}
+	all := cfg.ModelVision()
+	out := map[string]bool{}
+	for _, m := range cfg.Models {
+		if companion[m.ID] {
+			out[m.ID] = all[m.ID]
+			for preset := range m.Presets {
+				id := m.ID + ":" + preset
+				out[id] = all[id]
+			}
+		}
+	}
+	for name, p := range cfg.Profiles.Profiles {
+		relevant := companion[p.LocalModel] || p.PreferLoaded
+		check := func(s string) {
+			rt, err := router.ParseRoute(s, p.LocalModel, cfg.Providers)
+			if err == nil && rt.Local() && companion[rt.Model] {
+				relevant = true
+			}
+		}
+		for _, rule := range p.Rules {
+			check(rule.Route)
+		}
+		for _, route := range p.Fallback {
+			check(route)
+		}
+		if relevant {
+			id := "auto"
+			if name != "auto" {
+				id += ":" + name
+			}
+			out[id] = all[id]
+		}
+	}
+	return out, nil
 }
 
 type owuiStatus struct {

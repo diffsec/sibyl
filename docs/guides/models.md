@@ -37,6 +37,17 @@ The download runs in the background, and you can leave the screen. Sibyl does th
 
 The model appears on the Models screen when the download is complete. To retry a failed download, press `R`. To cancel a download, press `c`.
 
+## Use images in chat
+
+Sibyl downloads one matching image file with the model when the repository offers it. The download size includes it. Open the model's settings in the web console or the TUI and check **Image input**. Auto uses the companion when one is present. Choose Off to keep the file on disk but run text only. This frees memory for the context. Embedding models and drafters do not use image files.
+
+If you downloaded a model before image support, choose the same repository, variant and pool on the Downloads screen again. When the installed files match the repository, Sibyl downloads just the missing companion. It does not replace the installed weights. For models you copied yourself, put the matching file alongside the model and apply the configuration:
+
+- **llama.cpp:** use the `mmproj` GGUF from the same model repository. Keep each model in its own folder. Quantizations of one model can share a projector, but Sibyl does not assign a generic `mmproj-F16.gguf` to unrelated models in a shared folder.
+- **Strata on AMD:** use `Inkling-2-Mini-Vision-v2.strata` (the original `Inkling-2-Mini-Vision.strata` also works) or `Qwen4-35B-A3B-Vision.strata`. The vision file is not a separate model.
+
+Select the local model in Open WebUI and attach a picture to a chat message. With the OpenAI-compatible API, send an `image_url` content part with a `data:image/png;base64,…` URL alongside your text. An image uses context tokens as well as memory for the image encoder. A router profile with a `has_images` rule can send pictures to a different model; use a local-only client to keep them on the host.
+
 ## Download a gated or private model
 
 A gated model needs a Hugging Face account that accepted the model's terms. A private model needs an account that can read it.
@@ -194,7 +205,6 @@ The context costs about four times as much as on a dense model of the same size,
 These limits apply:
 
 - Experts in system RAM takes the first 6 layers at most. The model loops from layer 6, and llama.cpp gives wrong output with the experts of a looped layer in system RAM. Sibyl refuses a larger number.
-- Sibyl does not load the vision projector (`mmproj`) files, so the model reads text only.
 - The Unsloth files need a llama.cpp fix that the AMD and Intel images of Sibyl have. The NVIDIA image does not have it.
 - The `draft-mtp` type does not apply, and llama.cpp b12600 cannot run the model's DSpark drafter.
 - The Reasoning setting offers `none`, `minimal`, `low`, `medium`, `high`, `xhigh` and `max`. The template refuses any other value.

@@ -1006,6 +1006,7 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request) {
 func (s *Server) models(w http.ResponseWriter, r *http.Request) {
 	c := clientOf(r)
 	cfg := s.config()
+	vision := cfg.ModelVision()
 	data := []json.RawMessage{}
 
 	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, s.LocalURL+"/v1/models", nil)
@@ -1015,7 +1016,17 @@ func (s *Server) models(w http.ResponseWriter, r *http.Request) {
 				Data []json.RawMessage `json:"data"`
 			}
 			if json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&local) == nil {
-				data = append(data, local.Data...)
+				for _, model := range local.Data {
+					var id struct {
+						ID string `json:"id"`
+					}
+					if json.Unmarshal(model, &id) == nil {
+						if enabled, ok := vision[id.ID]; ok {
+							model = modelVisionMetadata(model, enabled)
+						}
+					}
+					data = append(data, model)
+				}
 			}
 			_ = resp.Body.Close()
 		} else {
@@ -1024,6 +1035,9 @@ func (s *Server) models(w http.ResponseWriter, r *http.Request) {
 	}
 	add := func(id, owner string) {
 		b, _ := json.Marshal(map[string]any{"id": id, "object": "model", "owned_by": owner, "created": 0})
+		if enabled, ok := vision[id]; ok {
+			b = modelVisionMetadata(b, enabled)
+		}
 		data = append(data, b)
 	}
 	names := make([]string, 0, len(cfg.Profiles.Profiles))

@@ -15,7 +15,7 @@ import (
 // values in the form. It is the description of the context size field.
 func contextNote(m client.Model, f *settingsForm, hw hardware.Config, gpus []gpu.GPU) string {
 	if m.Engine != "" {
-		return engineContextNote(m)
+		return engineContextNote(m, f)
 	}
 	if m.Meta == nil || m.Meta.ContextLength == 0 {
 		return "Tokens. The model file gives no native context, so the memory cost is unknown."
@@ -27,6 +27,7 @@ func contextNote(m client.Model, f *settingsForm, hw hardware.Config, gpus []gpu
 	weights := m.Meta.Weights(m.Size)
 	moe := formMoE(f)
 	gpuWeights := m.Meta.VRAMWeights(m.Size, moe)
+	vision := formVisionWeights(m, f)
 	// The draft model is the saved one: a drafter chosen in this form
 	// counts after the save. Fit.Draft includes DraftOverhead, which the
 	// fit adds again.
@@ -43,7 +44,7 @@ func contextNote(m client.Model, f *settingsForm, hw hardware.Config, gpus []gpu
 		spec.DraftMax = &n
 	}
 	ubatch, _ := strconv.Atoi(strings.TrimSpace(f.UBatch))
-	fit := m.Meta.FitContext(models.FitInput{Mode: models.FitMode(f.Fit), Weights: gpuWeights, VRAM: vram,
+	fit := m.Meta.FitContext(models.FitInput{Mode: models.FitMode(f.Fit), Weights: gpuWeights + vision, VRAM: vram,
 		Reserved: reserved, Ctx: max(set, 0), TypeK: f.KVTypeK, TypeV: f.KVTypeV, Slots: slots,
 		DraftWeights: draftWeights, Rollback: spec.Rollback(), UBatch: ubatch})
 	draft, recurrent := fit.Draft, fit.Recurrent
@@ -73,10 +74,13 @@ func contextNote(m client.Model, f *settingsForm, hw hardware.Config, gpus []gpu
 		lines = append(lines, "This is over the native context, so answers can get worse.")
 	}
 	cost := m.Meta.ContextBytes(ctx, typeK, typeV, ubatch)
-	total := cost + gpuWeights + reserved + draft + recurrent
+	total := cost + gpuWeights + vision + reserved + draft + recurrent
 	line := fmt.Sprintf("At %s tokens: context about %s + weights %s", thousands(ctx), gib(cost), gib(gpuWeights))
 	if moe.Enabled() {
 		line = fmt.Sprintf("At %s tokens: context about %s + weights and expert cache %s", thousands(ctx), gib(cost), gib(gpuWeights))
+	}
+	if vision > 0 {
+		line += fmt.Sprintf(" + vision companion %s", gib(vision))
 	}
 	if reserved > 0 {
 		line += fmt.Sprintf(" + embedding models %s", gib(reserved))
@@ -102,6 +106,15 @@ func contextNote(m client.Model, f *settingsForm, hw hardware.Config, gpus []gpu
 			"A smaller context, a q8_0 or q4_0 KV cache, or more GPUs keeps it all on the GPUs.")
 	}
 	return strings.Join(lines, "\n")
+}
+
+func formVisionWeights(m client.Model, f *settingsForm) int64 {
+	s := models.Settings{Embedding: f.Embedding}
+	if f.Vision != "" {
+		on := f.Vision == "true"
+		s.Vision = &on
+	}
+	return m.VisionWeights(s)
 }
 
 // formMoE reads the MoE fields of the form. A value that does not parse
@@ -184,10 +197,14 @@ func thousands(n int) string {
 // engineContextNote describes the context size of an Edge0 model or a
 // Strata pack. The engine sizes its own cache, so Sibyl gives no memory
 // cost for it.
-func engineContextNote(m client.Model) string {
+func engineContextNote(m client.Model, f *settingsForm) string {
 	if m.Engine == models.EngineStrata {
-		return "Tokens. Empty runs " + thousands(models.StrataDefaultContext) + ".\n" +
+		note := "Tokens. Empty runs " + thousands(models.StrataDefaultContext) + ".\n" +
 			"The Strata engine sizes its own cache, so Sibyl does not show its memory cost."
+		if vision := formVisionWeights(m, f); vision > 0 {
+			note += "\nImage input budgets about " + gib(vision) + " of extra GPU memory besides the engine's cache."
+		}
+		return note
 	}
 	note := "Tokens. Empty runs " + thousands(models.Edge0DefaultContext) + "."
 	if m.Context > 0 {

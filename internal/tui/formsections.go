@@ -24,7 +24,7 @@ type settingsSection struct {
 }
 
 var settingsSections = []settingsSection{
-	{"Model", []string{"Layout", "Fit", "Parallel", "CtxSize", "TensorSplit", "Batch", "UBatch", "SplitMode", "Backend", "KVTypeK", "KVTypeV", "Embedding", "Hidden"}},
+	{"Model", []string{"Layout", "Fit", "Parallel", "CtxSize", "TensorSplit", "Batch", "UBatch", "SplitMode", "Backend", "KVTypeK", "KVTypeV", "Embedding", "Hidden", "Vision"}},
 	{"Mixture of Experts", []string{"MoELayers", "MoECacheMiB"}},
 	{"Sampling defaults", []string{"Preset", "Temperature", "TopK", "TopP", "MinP", "RepeatPenalty", "PresencePenalty"}},
 	{"Reasoning", []string{"Reasoning"}},
@@ -36,7 +36,7 @@ var settingsSections = []settingsSection{
 // pack. Its engine is not llama.cpp, so the llama-server settings have no
 // effect on it.
 var engineSections = []settingsSection{
-	{"Model", []string{"Layout", "CtxSize", "Hidden"}},
+	{"Model", []string{"Layout", "CtxSize", "Hidden", "Vision"}},
 }
 
 // visibleSections returns the sections that the form shows for m. The

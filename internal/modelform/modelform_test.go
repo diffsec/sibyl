@@ -71,3 +71,25 @@ func TestDraftModelNeedsItsType(t *testing.T) {
 		t.Errorf("draft-dflash with its drafter: %+v, %v", s.Speculative, err)
 	}
 }
+
+func TestVisionPreferenceRoundTrip(t *testing.T) {
+	off, on := false, true
+	for _, preference := range []*bool{nil, &off, &on} {
+		in := models.Settings{Vision: preference}
+		f := FromSettings(in)
+		f.Layout = "gpu:1"
+		out, err := f.Settings()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(out.Vision, preference) || out.Layout != "gpu:1" {
+			t.Errorf("preference %v became %+v", preference, out)
+		}
+		if out.Vision != nil && out.Vision == preference {
+			t.Error("saving the form aliases the original preference")
+		}
+	}
+	if _, err := (Form{Vision: "maybe"}).Settings(); err == nil {
+		t.Error("an invalid image-input preference was accepted")
+	}
+}
