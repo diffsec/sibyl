@@ -35,7 +35,7 @@ func TestScan(t *testing.T) {
 	want := []Model{
 		{ID: "coder-7b", Path: filepath.Join("Coder-7B", "Coder-7B-00001-of-00002.gguf"), Size: 4, Shards: 2},
 		{ID: "llama--llama-3.3-70b-q4_k_m", Path: filepath.Join("llama", "Llama-3.3-70B-Q4_K_M-00001-of-00002.gguf"), Size: 12, Shards: 2},
-		{ID: "qwen3-14b-q8_0", Path: "Qwen3-14B-Q8_0.gguf", Size: 10, Shards: 1},
+		{ID: "qwen3-14b-q8_0", Path: "Qwen3-14B-Q8_0.gguf", Size: 10, Shards: 1, VisionPath: "mmproj-F16.gguf", VisionSize: 3},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("got %+v, want %+v", got, want)
@@ -100,6 +100,10 @@ func TestSettingsValidate(t *testing.T) {
 		{"shell chars", Settings{Args: []string{"--temp;rm"}}, true},
 		{"reserved flag", Settings{Args: []string{"--port=1"}}, true},
 		{"reserved short flag", Settings{Args: []string{"-m"}}, true},
+		{"override projector", Settings{Args: []string{"--mmproj=/models/other.gguf"}}, true},
+		{"remote projector", Settings{Args: []string{"-mmu", "https://example.com/other.gguf"}}, true},
+		{"disable projector", Settings{Args: []string{"--no-mmproj"}}, true},
+		{"projector flag alias", Settings{Args: []string{"--no_mmproj"}}, true},
 		{"negative ctx", Settings{CtxSize: -1}, true},
 		{"reasoning level", Settings{Reasoning: &Reasoning{Var: "reasoning_effort", Value: "xhigh"}}, false},
 		{"reasoning switch", Settings{Reasoning: &Reasoning{Var: "enable_thinking", Value: "off"}}, false},
@@ -223,7 +227,8 @@ func TestScanStrataPacks(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []Model{
-		{ID: "inkling-2-mini-sq-20", Path: filepath.Join("Inkling-2-Mini-SQ-20", "Inkling-2-Mini-SQ-20.strata"), Engine: EngineStrata, Family: StrataInkling, Size: 20, Shards: 1},
+		{ID: "inkling-2-mini-sq-20", Path: filepath.Join("Inkling-2-Mini-SQ-20", "Inkling-2-Mini-SQ-20.strata"), Engine: EngineStrata, Family: StrataInkling, Size: 20, Shards: 1,
+			VisionPath: filepath.Join("Inkling-2-Mini-SQ-20", "Inkling-2-Mini-Vision.strata"), VisionSize: 2},
 		{ID: "other", Path: filepath.Join("other", "Other.gguf"), Size: 3, Shards: 1},
 		{ID: "qwen4-35b-a3b-balanced", Path: filepath.Join("Qwen4-35B-A3B-Balanced", "Qwen4-35B-A3B-Balanced.strata"), Engine: EngineStrata, Family: StrataQwen4, RAM: 11, Size: 45, Shards: 1},
 	}

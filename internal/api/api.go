@@ -312,6 +312,7 @@ func (s *Server) putHardware(w http.ResponseWriter, r *http.Request) {
 type modelView struct {
 	models.Model
 	Settings models.Settings `json:"settings"`
+	Vision   bool            `json:"vision"`
 	// Fit is the context size and KV cache types that the model runs
 	// with, which Sibyl chooses where the settings leave them open.
 	Fit       *models.Fit `json:"fit,omitempty"`
@@ -342,7 +343,8 @@ func (s *Server) getModels(w http.ResponseWriter, _ *http.Request) {
 	_, fits := s.effectiveAll(installed, settings, hw, gpus)
 	out := make([]modelView, len(installed))
 	for i, m := range installed {
-		out[i] = modelView{Model: m, Settings: settings[m.ID], Meta: s.modelMeta(m), Fit: fits[m.ID]}
+		st := settings[m.ID]
+		out[i] = modelView{Model: m, Settings: st, Vision: m.VisionEnabled(st), Meta: s.modelMeta(m), Fit: fits[m.ID]}
 		if b, ok := s.readBenchmark(m.ID); ok {
 			out[i].Benchmark = &b
 		}
@@ -386,6 +388,9 @@ func (s *Server) setModel(id string, set models.Settings) (int, error) {
 	// generator would leave the model out.
 	if m.Engine != "" && set.Embedding {
 		return http.StatusUnprocessableEntity, fmt.Errorf("embedding: a model of the %s engine cannot be an embedding model", m.Engine)
+	}
+	if set.Vision != nil && *set.Vision && !m.VisionEnabled(set) {
+		return http.StatusUnprocessableEntity, errors.New("vision: image input requires a chat model with a matching vision file")
 	}
 	// The MoE settings must suit the model file, or the model does not
 	// load, or it loads and gives wrong output.
@@ -654,12 +659,15 @@ func (s *Server) effective(m models.Model, st models.Settings, hw hardware.Confi
 		sizes[i], held[i] = int64(g.VRAMTotal), resident[g.Index]
 	}
 	vram := hardware.VRAM(used)
+	vision := m.VisionWeights(st)
 	// A fixed split puts each layer where the memory is, whatever loads
 	// first. llama.cpp splits by the free memory at load time otherwise.
 	// On the test host, the DFlash2 drafter put most of its weights on the
 	// first GPU and most of its compute buffer on the last, so those GPUs
 	// get fewer of the model's layers.
 	if len(used) > 1 && len(st.TensorSplit) == 0 && vram > 0 {
+		// llama.cpp loads the projector on the first selected device.
+		held[0] += vision
 		if draft > 0 {
 			held[0] += draft
 			held[len(held)-1] += models.DraftOverhead
@@ -667,7 +675,7 @@ func (s *Server) effective(m models.Model, st models.Settings, hw hardware.Confi
 		st.TensorSplit = models.SplitFor(sizes, held)
 	}
 	fit := meta.FitContext(models.FitInput{
-		Mode: st.Fit, Weights: meta.VRAMWeights(m.Size, st.MoE), VRAM: vram, Reserved: reserved,
+		Mode: st.Fit, Weights: meta.VRAMWeights(m.Size, st.MoE) + vision, VRAM: vram, Reserved: reserved,
 		Ctx: st.CtxSize, TypeK: st.KVCache.TypeK, TypeV: st.KVCache.TypeV, Slots: st.Parallel,
 		DraftWeights: draft, Rollback: st.Speculative.Rollback(), UBatch: st.UBatch,
 	})
@@ -738,6 +746,43 @@ func removeModelFiles(dir string, m models.Model) error {
 		if err := os.Remove(p); err != nil {
 			return err
 		}
+	}
+	return removeGGUFCompanion(dir, m)
+}
+
+// Keep shared projectors until the last quantization is gone. Removing the
+// source manifest and the empty download folder lets the owner reinstall a
+// model that was downloaded before image support.
+func removeGGUFCompanion(dir string, m models.Model) error {
+	folder := filepath.Dir(filepath.Join(dir, m.Path))
+	entries, err := os.ReadDir(folder)
+	if err != nil {
+		return err
+	}
+	var source, other bool
+	for _, entry := range entries {
+		name := entry.Name()
+		switch {
+		case name == ".sibyl-source.json" && entry.Type().IsRegular():
+			source = true
+		case name == filepath.Base(m.VisionPath):
+			continue
+		case strings.EqualFold(filepath.Ext(name), ".gguf") && !models.IsProjector(name):
+			return nil
+		default:
+			other = true
+		}
+	}
+	if m.VisionPath != "" {
+		if err := os.Remove(filepath.Join(folder, filepath.Base(m.VisionPath))); err != nil {
+			return err
+		}
+	}
+	if source && !other && folder != filepath.Clean(dir) {
+		if err := os.Remove(filepath.Join(folder, ".sibyl-source.json")); err != nil {
+			return err
+		}
+		return os.Remove(folder)
 	}
 	return nil
 }
@@ -814,7 +859,7 @@ func (s *Server) OllamaModels(context.Context) ([]ollama.ModelInfo, error) {
 		if st.Hidden || m.Drafter {
 			continue
 		}
-		out = append(out, ollama.ModelInfo{ID: m.ID, Size: m.Size, Embedding: st.Embedding})
+		out = append(out, ollama.ModelInfo{ID: m.ID, Size: m.Size + m.VisionSize, Embedding: st.Embedding, Vision: m.VisionEnabled(st)})
 	}
 	return out, nil
 }

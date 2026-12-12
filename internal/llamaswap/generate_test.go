@@ -290,6 +290,35 @@ func TestGenerateReasoningEffort(t *testing.T) {
 	}
 }
 
+func TestVisionCommands(t *testing.T) {
+	gguf := models.Model{ID: "chat", Pool: "pool-2", Path: "chat/a.gguf", VisionPath: "chat/mmproj-F16.gguf"}
+	ink := models.Model{ID: "ink", Path: "ink/Inkling-2-Mini-SQ-20.strata", Engine: models.EngineStrata,
+		Family: models.StrataInkling, VisionPath: "ink/Inkling-2-Mini-Vision-v2.strata"}
+	q4 := models.Model{ID: "q4", Pool: "pool-1", Path: "q4/Qwen4-35B-A3B-Balanced.strata", Engine: models.EngineStrata,
+		Family: models.StrataQwen4, VisionPath: "q4/Qwen4-35B-A3B-Vision.strata"}
+	ms := []models.Model{gguf, ink, q4}
+	hw := twoGPUs(hardware.LayoutSpan)
+	cfg, _ := Generate(hw, ms, map[string]models.Settings{"chat": {Backend: "vulkan"}})
+	for id, want := range map[string]string{
+		"chat": "--mmproj /pools/pool-2/chat/mmproj-F16.gguf",
+		"ink":  "--vision /models/ink/Inkling-2-Mini-Vision-v2.strata",
+		"q4":   "--vision /pools/pool-1/q4/Qwen4-35B-A3B-Vision.strata",
+	} {
+		if cmd := cfg.Models[id].Cmd; !strings.Contains(cmd, want) {
+			t.Errorf("%s: want %q in %q", id, want, cmd)
+		}
+	}
+	cfg, _ = Generate(hw, ms, map[string]models.Settings{
+		"chat": {Embedding: true}, "ink": {Vision: new(false)}, "q4": {Vision: new(false)},
+	})
+	for _, m := range ms {
+		cmd := cfg.Models[m.ID].Cmd
+		if cmd == "" || strings.Contains(cmd, "--mmproj") || strings.Contains(cmd, "--vision") {
+			t.Errorf("expected a text-only command for %s, got %q", m.ID, cmd)
+		}
+	}
+}
+
 func TestGenerateStrata(t *testing.T) {
 	ink := models.Model{ID: "inkling-2-mini-sq-20", Path: "Inkling-2-Mini-SQ-20/Inkling-2-Mini-SQ-20.strata", Engine: models.EngineStrata, Family: models.StrataInkling}
 	q4 := models.Model{ID: "qwen4-35b-a3b-balanced", Path: "Qwen4-35B-A3B-Balanced/Qwen4-35B-A3B-Balanced.strata", Engine: models.EngineStrata, Family: models.StrataQwen4}

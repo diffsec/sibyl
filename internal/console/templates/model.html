@@ -14,6 +14,7 @@
     <label>Layout <select name="layout">{{range .Layouts}}<option value="{{index . 0}}"{{if eq (index . 0) $f.Layout}} selected{{end}}>{{index . 1}}</option>{{end}}</select></label>
     <label>Context size <input name="ctxsize" inputmode="numeric" placeholder="{{.EngineContext}}" value="{{$f.CtxSize}}"></label>
   </div>
+  {{template "vision" .}}
   <label class="check"><input type="checkbox" name="hidden"{{if $f.Hidden}} checked{{end}}> Hide from the model list</label>
 </section>
 <button type="submit">Save and apply</button>
@@ -51,6 +52,7 @@
   </div>
   <label class="check"><input type="checkbox" name="embedding"{{if $f.Embedding}} checked{{end}}> Embedding model</label>
   <label class="check"><input type="checkbox" name="hidden"{{if $f.Hidden}} checked{{end}}> Hide from the model list</label>
+  {{template "vision" .}}
 </section>
 {{if .MoE}}
 <section class="card stack">
@@ -112,6 +114,20 @@
 </section>
 <button type="submit">Save and apply</button>
 </form>
+{{end}}
+{{end}}
+
+{{define "vision"}}
+{{if .Model.VisionAvailable}}
+  <label>Image input <select name="vision">
+    <option value=""{{if eq .Form.Vision ""}} selected{{end}}>Automatic (on)</option>
+    <option value="true"{{if eq .Form.Vision "true"}} selected{{end}}>On</option>
+    <option value="false"{{if eq .Form.Vision "false"}} selected{{end}}>Off</option>
+  </select></label>
+  <p class="muted">{{.Model.VisionStatus}}. When enabled, budget about {{.VisionMemory}} of extra GPU memory for image input. Turning it off keeps the companion files on disk. Embedding models cannot use image input; choose Automatic or Off before enabling embedding.</p>
+{{else}}
+  <input type="hidden" name="vision" value="{{.Form.Vision}}">
+  <p class="muted">{{.Model.VisionStatus}}.</p>
 {{end}}
 {{end}}
 

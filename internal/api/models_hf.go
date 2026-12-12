@@ -84,7 +84,8 @@ func (s *Server) hfRepo(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadGateway, err)
 		return
 	}
-	vram, ram, known := s.memory()
+	vram, firstGPU, known := s.gpuMemory()
+	ram := s.memInfo("MemTotal:")
 	out := repoView{Repo: repo, Revision: rev, VRAM: vram, RAM: ram}
 	tensorFit := s.tensorFits(r.Context(), repo, rev, variants, vram, ram, known)
 	for i, v := range variants {
@@ -100,13 +101,18 @@ func (s *Server) hfRepo(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		case v.Engine == models.EngineStrata && known:
-			// The pack goes to VRAM. A Qwen4 PLE table stays in RAM.
-			f = fit(v.Size-v.RAM, vram, 0)
-			if f == FitGPU && v.RAM > 0 {
+			// Only Inkling can spread the pack across cards. Qwen4's
+			// default placement is the first selected GPU, not the sum.
+			family := models.StrataFamily(v.Name + ".strata")
+			budget := vram
+			if family == models.StrataQwen4 {
+				budget = firstGPU
+			}
+			f = fit(v.Size-v.RAM-v.VisionSize+models.VisionBudget(family, v.VisionSize), budget, 0)
+			if ram > 0 && models.StrataRAM(v.RAM, v.VisionSize) > ram/2 {
+				f = FitNo
+			} else if f == FitGPU && v.RAM > 0 {
 				f = FitSplit
-				if ram > 0 && v.RAM > ram/2 {
-					f = FitNo
-				}
 			}
 		case tensorFit[i] != "":
 			f = tensorFit[i]
@@ -139,7 +145,7 @@ func (s *Server) tensorFits(ctx context.Context, repo, rev string, variants []hf
 				s.Log.Debug("read the tensor index", "repo", repo, "variant", v.Name, "err", err)
 				return
 			}
-			out[i] = weightsFit(gpu, host, vram, ram)
+			out[i] = weightsFit(gpu+v.VisionSize, host, vram, ram)
 		})
 	}
 	wg.Wait()
@@ -169,24 +175,27 @@ func fit(size, vram, ram int64) Fit {
 	}
 }
 
-// memory returns usable VRAM (selected GPUs, less the KV reserve) and total
-// RAM. known is false when a selected GPU does not report its VRAM.
-func (s *Server) memory() (vram, ram int64, known bool) {
+// gpuMemory returns the usable VRAM of all selected GPUs and of the first
+// one alone. known is false when a selected GPU does not report its VRAM.
+func (s *Server) gpuMemory() (vram, firstGPU int64, known bool) {
 	gpus, _ := gpu.Detect(s.Paths.SysfsRoot)
 	hw, err := hardware.Load(s.Paths.hardwareFile(), s.Variant, gpus)
 	known = err == nil
 	if err == nil {
-		for _, i := range hw.GPUs {
+		for pos, i := range hw.GPUs {
 			if i < 0 || i >= len(gpus) || gpus[i].VRAMTotal == 0 {
 				known = false
 				continue
 			}
 			if gpus[i].VRAMTotal > kvReserve {
 				vram += int64(gpus[i].VRAMTotal) - kvReserve
+				if pos == 0 {
+					firstGPU = vram
+				}
 			}
 		}
 	}
-	return vram, s.memInfo("MemTotal:"), known
+	return vram, firstGPU, known
 }
 
 // memInfo returns one value of /proc/meminfo in bytes, or 0 when the file

@@ -136,6 +136,34 @@ type Model struct {
 	Drafters *int `json:"drafters,omitempty"`
 }
 
+// VisionAvailable reports whether this chat model has a matching companion.
+func (m Model) VisionAvailable() bool {
+	return m.VisionPath != "" && !m.Drafter && !m.Settings.Embedding &&
+		(m.Engine == "" || m.Engine == models.EngineStrata)
+}
+
+// InstalledBytes includes the companion even when image input is off.
+func (m Model) InstalledBytes() int64 { return m.Size + m.VisionSize }
+
+// VisionStatus describes availability separately from the saved preference.
+func (m Model) VisionStatus() string {
+	switch {
+	case m.Settings.Embedding:
+		return "Image input unavailable for embedding models"
+	case m.Drafter:
+		return "Image input unavailable for drafters"
+	case !m.VisionAvailable():
+		return "Image input unavailable: no matching companion"
+	case m.VisionEnabled(m.Settings):
+		if m.Settings.Vision == nil {
+			return "Image input on (automatic)"
+		}
+		return "Image input on"
+	default:
+		return "Image input off"
+	}
+}
+
 // OrderWithDrafters puts each drafter right after the first model that
 // uses it, and the unused drafters last.
 func OrderWithDrafters(list []Model) []Model {

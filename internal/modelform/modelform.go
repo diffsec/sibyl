@@ -26,6 +26,7 @@ type Form struct {
 	Backend         string // empty (the hardware choice), or a backend
 	Embedding       bool
 	Hidden          bool
+	Vision          string // empty = automatic, "true" = on, "false" = off
 	Temperature     string
 	TopK            string
 	TopP            string
@@ -92,6 +93,9 @@ func FromSettings(s models.Settings) Form {
 		Backend:         s.Backend,
 
 		Args: strings.Join(s.Args, " "),
+	}
+	if s.Vision != nil {
+		f.Vision = strconv.FormatBool(*s.Vision)
 	}
 	if s.CtxSize > 0 {
 		f.CtxSize = strconv.Itoa(s.CtxSize)
@@ -182,6 +186,15 @@ func (f Form) Settings() (models.Settings, error) {
 		Preset:    f.Preset,
 		SplitMode: f.SplitMode,
 		Backend:   f.Backend,
+	}
+	if f.Vision != "" {
+		switch f.Vision {
+		case "true", "false":
+			on := f.Vision == "true"
+			s.Vision = &on
+		default:
+			return s, errors.New("image input: choose automatic, on or off")
+		}
 	}
 	if v := strings.TrimSpace(f.Reasoning); v != "" {
 		name, value, ok := strings.Cut(v, "=")

@@ -50,6 +50,7 @@ qwen3-32b-q4_k_m:
 | `fit` | string | `quality` (default), `context` | `--ctx-size`, `--cache-type-k`, `--cache-type-v` | What an automatic context gives up when VRAM is short. `quality` keeps the KV cache types and shortens the context. `context` tries f16, then `q8_0`, then `q4_0` to keep the native context. |
 | `embedding` | boolean | `true`, `false` | `--embedding` | Marks an embedding model. An embedding model with no `ctx_size` gets 8,192 tokens. |
 | `hidden` | boolean | `true`, `false` | none | Leaves the model out of the model lists. |
+| `vision` | boolean | `true`, `false`, or omit for automatic | `--mmproj` for llama.cpp, `--vision` for Strata | Enables [image input](../guides/models.md#use-images-in-chat) for a chat model with a matching companion. Automatic enables it when the file is present. `false` leaves the file on disk. |
 | `preset` | string | `general`, `coding`, `agentic`, `writing` | `--temp`, `--top-k`, `--top-p`, `--min-p` | The sampling preset. The `sampling` fields override its values. |
 | `sampling.temperature` | number | 0 to 5 | `--temp` | Default temperature. |
 | `sampling.top_k` | integer | 0 to 1000 | `--top-k` | Default top-k. |

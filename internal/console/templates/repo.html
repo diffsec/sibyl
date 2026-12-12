@@ -9,7 +9,7 @@
     <thead><tr><th>Variant</th><th class="num">Size</th><th>Fit</th><th></th></tr></thead>
     <tbody>
     {{range .Variants}}
-    <tr><td class="mono">{{.Name}}</td><td class="num">{{.Size}}{{if gt .Shards 1}} in {{.Shards}} files{{end}}</td>
+    <tr><td class="mono">{{.Name}}</td><td class="num">{{.Size}}{{if gt .Shards 1}} in {{.Shards}} files{{end}}{{with .Vision}}<br><span class="muted">includes {{.}} vision companion · image input on by default</span>{{end}}</td>
       <td>{{if eq .Engine "strata"}}Strata pack. {{end}}{{if .RAM}}Edge0 model folder. {{if eq .Fit "no"}}<span class="bad">It keeps {{.RAM}} of system RAM, and this host has {{$.RAM}}</span>{{else}}It keeps {{.RAM}} of system RAM{{end}}{{else if eq .Fit "gpu"}}<span class="good">fits in VRAM</span>{{else if eq .Fit "split"}}needs system RAM too{{else if eq .Fit "unknown"}}<span class="muted">unknown</span>{{else}}<span class="bad">too large</span>{{end}}</td>
       <td><form method="post" action="/console/downloads" class="row">
         <input type="hidden" name="repo" value="{{$.ID}}"><input type="hidden" name="revision" value="{{$.Repo.Revision}}"><input type="hidden" name="variant" value="{{.Name}}">

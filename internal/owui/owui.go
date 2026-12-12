@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 )
@@ -178,6 +180,54 @@ func (c *Client) SyncConnection(ctx context.Context, url, key string, old ...str
 	on := true
 	cur.Enable = &on
 	return true, c.do(ctx, http.MethodPost, "/openai/config/update", cur, nil)
+}
+
+// SyncModelVision updates only saved workspace overrides. Unsaved models use
+// the router's model-list metadata directly; no permanent entries are created.
+// The caller includes only models with an installed vision companion.
+func (c *Client) SyncModelVision(ctx context.Context, vision map[string]bool) (bool, error) {
+	ids := make([]string, 0, len(vision))
+	for id := range vision {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	changed := false
+	for _, id := range ids {
+		var model map[string]json.RawMessage
+		err := c.do(ctx, http.MethodGet, "/api/v1/models/model?id="+url.QueryEscape(id), nil, &model)
+		var se *statusError
+		if errors.As(err, &se) && se.code == http.StatusNotFound {
+			continue
+		}
+		if err != nil {
+			return changed, err
+		}
+		meta := map[string]json.RawMessage{}
+		if raw := model["meta"]; len(raw) > 0 && string(raw) != "null" {
+			if err := json.Unmarshal(raw, &meta); err != nil {
+				return changed, err
+			}
+		}
+		caps := map[string]json.RawMessage{}
+		if raw := meta["capabilities"]; len(raw) > 0 && string(raw) != "null" {
+			if err := json.Unmarshal(raw, &caps); err != nil {
+				return changed, err
+			}
+		}
+		want := vision[id]
+		var current bool
+		if json.Unmarshal(caps["vision"], &current) == nil && current == want {
+			continue
+		}
+		caps["vision"], _ = json.Marshal(want)
+		meta["capabilities"], _ = json.Marshal(caps)
+		model["meta"], _ = json.Marshal(meta)
+		if err := c.do(ctx, http.MethodPost, "/api/v1/models/model/update?id="+url.QueryEscape(id), model, nil); err != nil {
+			return changed, err
+		}
+		changed = true
+	}
+	return changed, nil
 }
 
 // ErrAdminExists means sign-up was refused because Open WebUI already has users.

@@ -116,9 +116,12 @@ func Generate(hw hardware.Config, installed []models.Model, settings map[string]
 			issues = append(issues, Issue{ID: m.ID, Reason: err.Error(), Skipped: true})
 			continue
 		}
-		if strings.ContainsAny(m.Path, " \t\n\"'\\") {
+		if strings.ContainsAny(m.Path, " \t\r\n\"'\\") || (m.VisionEnabled(s) && strings.ContainsAny(m.VisionPath, " \t\r\n\"'\\")) {
 			issues = append(issues, Issue{ID: m.ID, Reason: "file path contains spaces, quotes or backslashes", Skipped: true})
 			continue
+		}
+		if s.Vision != nil && *s.Vision && !m.VisionEnabled(s) {
+			issues = append(issues, Issue{ID: m.ID, Reason: "image input needs a matching vision file and a chat model; running text only"})
 		}
 		draftPath := ""
 		if id := s.Speculative.DraftModel; id != "" {
@@ -131,7 +134,7 @@ func Generate(hw hardware.Config, installed []models.Model, settings map[string]
 				issues = append(issues, Issue{ID: m.ID, Reason: "a model cannot be its own draft model; speculative decoding is off"})
 				s.Speculative = models.Speculative{}
 			default:
-				draftPath = modelPath(d)
+				draftPath = mountedPath(d.Pool, d.Path)
 			}
 		}
 		p := place(hw, s, selected)
@@ -159,22 +162,24 @@ func Generate(hw hardware.Config, installed []models.Model, settings map[string]
 			bin = VulkanServerBinary
 			env = []string{"LD_LIBRARY_PATH=" + VulkanLibDir}
 		}
-		cmd := command(m, s, p, selected, bin, backend, draftPath)
-		if m.Engine == models.EngineEdge0 {
+		var cmd string
+		switch m.Engine {
+		case models.EngineEdge0:
 			// The engine is built for HIP only, and it has no embedding mode.
 			if hw.Backend != hardware.BackendHIP || s.Embedding {
 				issues = append(issues, Issue{ID: m.ID, Reason: "an Edge0 model needs the hip backend, and it cannot be an embedding model", Skipped: true})
 				continue
 			}
 			cmd = edge0Command(m, s, p, selected)
-		}
-		if m.Engine == models.EngineStrata {
+		case models.EngineStrata:
 			// The engines are built for HIP only, and they have no embedding mode.
 			if hw.Backend != hardware.BackendHIP || s.Embedding {
 				issues = append(issues, Issue{ID: m.ID, Reason: "a Strata model needs the hip backend, and it cannot be an embedding model", Skipped: true})
 				continue
 			}
 			cmd = strataCommand(m, s, p, selected)
+		default:
+			cmd = command(m, s, p, selected, bin, backend, draftPath)
 		}
 		cfg.Models[m.ID] = ModelEntry{
 			Name:     m.ID,
@@ -214,11 +219,12 @@ func place(hw hardware.Config, s models.Settings, selected int) placement {
 	}
 }
 
-func modelPath(m models.Model) string {
-	if m.Pool != "" {
-		return path.Join(PoolsMount, m.Pool, strings.ReplaceAll(m.Path, "\\", "/"))
+func mountedPath(pool, rel string) string {
+	rel = strings.ReplaceAll(rel, "\\", "/")
+	if pool != "" {
+		return path.Join(PoolsMount, pool, rel)
 	}
-	return path.Join(ModelsMount, strings.ReplaceAll(m.Path, "\\", "/"))
+	return path.Join(ModelsMount, rel)
 }
 
 func command(m models.Model, s models.Settings, p placement, selected int, bin string, backend hardware.Backend, draftPath string) string {
@@ -227,7 +233,7 @@ func command(m models.Model, s models.Settings, p placement, selected int, bin s
 		bin,
 		"--host", "127.0.0.1",
 		"--port", "${PORT}",
-		"--model", modelPath(m),
+		"--model", mountedPath(m.Pool, m.Path),
 		"--n-gpu-layers", "all",
 		"--flash-attn", "on",
 		"--metrics",
@@ -236,6 +242,9 @@ func command(m models.Model, s models.Settings, p placement, selected int, bin s
 		args = append(args, "--embedding")
 	} else {
 		args = append(args, "--jinja")
+		if m.VisionEnabled(s) {
+			args = append(args, "--mmproj", mountedPath(m.Pool, m.VisionPath))
+		}
 	}
 	if s.CtxSize > 0 {
 		args = append(args, "--ctx-size", strconv.Itoa(s.CtxSize))
@@ -291,7 +300,7 @@ const Edge0Launcher = "/opt/venv/bin/python /opt/edge0/launch.py"
 func edge0Command(m models.Model, s models.Settings, p placement, selected int) string {
 	args := []string{
 		Edge0Launcher,
-		"--model-dir", modelPath(m),
+		"--model-dir", mountedPath(m.Pool, m.Path),
 		"--alias", m.ID,
 		"--gpus", gpuList(p, selected),
 		"--context", strconv.Itoa(m.Edge0Context(s.CtxSize)),
@@ -311,12 +320,15 @@ const StrataLauncher = "/opt/strata/venv/bin/python /opt/strata/launch.py"
 func strataCommand(m models.Model, s models.Settings, p placement, selected int) string {
 	args := []string{
 		StrataLauncher,
-		"--pack", modelPath(m),
+		"--pack", mountedPath(m.Pool, m.Path),
 		"--family", m.Family,
 		"--alias", m.ID,
 		"--gpus", gpuList(p, selected),
 		"--context", strconv.Itoa(models.StrataContext(s.CtxSize)),
 		"--port", "${PORT}",
+	}
+	if m.VisionEnabled(s) {
+		args = append(args, "--vision", mountedPath(m.Pool, m.VisionPath))
 	}
 	return strings.Join(args, " ")
 }
