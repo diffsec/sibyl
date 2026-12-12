@@ -83,6 +83,8 @@ def configure(family, pack, alias, gpus, context, work, root=ROOT):
             args += ["--mtp", mtp, "--spec", "2"]
     cfg = {
         "model_name": alias,
+        # llama-swap forwards Host: llama-swap:8080. Strata matches the name without the port.
+        "allowed_hosts": ["llama-swap"],
         "backend": "hip",
         "arch": fam["arch"],
         "exe": os.path.join(engine_dir, fam["exe"]),
