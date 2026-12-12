@@ -217,6 +217,7 @@ func (s *Server) memInfo(field string) int64 {
 }
 
 type downloadRequest struct {
+	ModelID  string `json:"model_id,omitempty"`
 	Repo     string `json:"repo"`
 	Revision string `json:"revision,omitempty"`
 	Variant  string `json:"variant"`
@@ -229,7 +230,41 @@ func (s *Server) addDownload(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
+	if req.ModelID != "" {
+		s.installVision(w, r, req)
+		return
+	}
 	j, err := s.Downloads.Add(r.Context(), req.Repo, req.Revision, req.Variant, req.Pool)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, j)
+}
+
+func (s *Server) installVision(w http.ResponseWriter, r *http.Request, req downloadRequest) {
+	if req.Variant != "" || req.Pool != "" {
+		writeError(w, http.StatusBadRequest, errString("model_id determines the installed variant and pool; omit variant and pool"))
+		return
+	}
+	m, err := s.findModel(req.ModelID)
+	if err != nil {
+		writeError(w, http.StatusNotFound, err)
+		return
+	}
+	settings, err := models.LoadSettings(s.Paths.settingsFile())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	if !m.CanInstallVision(settings[m.ID]) {
+		writeError(w, http.StatusUnprocessableEntity, errString("choose a llama.cpp or Strata chat model without an installed vision companion"))
+		return
+	}
+	if req.Repo == "" {
+		req.Repo = s.sourceRepo(m)
+	}
+	j, err := s.Downloads.AddVision(r.Context(), m, req.Repo, req.Revision)
 	if err != nil {
 		writeError(w, http.StatusUnprocessableEntity, err)
 		return

@@ -14,6 +14,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/diffsec/sibyl/internal/client"
+	"github.com/diffsec/sibyl/internal/download"
 	"github.com/diffsec/sibyl/internal/gpu"
 	"github.com/diffsec/sibyl/internal/hardware"
 	"github.com/diffsec/sibyl/internal/models"
@@ -38,6 +39,12 @@ type modelDeleted struct {
 	err error
 }
 
+type visionQueued struct {
+	id  string
+	job download.Job
+	err error
+}
+
 type modelsView struct {
 	rows   rowMap // the line of each list row, for clicks
 	c      *client.Client
@@ -51,12 +58,12 @@ type modelsView struct {
 	editing  string // model ID being edited or deleted
 	deleting bool
 	confirm  bool
-	// action is an optimizer form: optimize, cancel-optimize or
-	// apply-optimize. optProfile and optBackend are its answers.
+	// action is an optimizer or companion-install form.
 	action     string
 	optProfile string
 	optBackend bool
 	optAdvisor string
+	visionRepo string
 	// advisors are the router provider models that can advise the
 	// optimizer.
 	advisors []string
@@ -119,7 +126,11 @@ func (v *modelsView) help() string {
 		}
 		return formHelp(false)
 	}
-	return "↑/↓ select · enter edit · l load or unload · f find a drafter · b benchmark · o optimize · a apply · d delete"
+	help := "↑/↓ select · enter edit · l load or unload · f find a drafter · b benchmark · o optimize · a apply · d delete"
+	if m, ok := v.selected(); ok && m.CanInstallVision() {
+		help += " · v install vision"
+	}
+	return help
 }
 
 // saveable is true for the settings form, which saveKey saves.
@@ -370,9 +381,33 @@ func (v *modelsView) deleteForm(m client.Model) tea.Cmd {
 	return v.form.Init()
 }
 
+func (v *modelsView) installVisionForm(m client.Model) tea.Cmd {
+	if !m.CanInstallVision() {
+		return nil
+	}
+	v.editing, v.action = m.ID, "install-vision"
+	v.deleting, v.confirm, v.visionRepo = false, false, ""
+	v.form = huh.NewForm(huh.NewGroup(
+		huh.NewInput().Title("Hugging Face repository (optional)").Placeholder("owner/name").Value(&v.visionRepo).
+			Description("Required for a manually installed GGUF. Leave blank to use the recorded Sibyl source or official Strata family."),
+		huh.NewConfirm().Title("Install vision companion for "+m.ID+"?").
+			Description("Verify the installed model's exact weights locally, then download only its matching vision companion. Base weights are not downloaded again. Configuration applies automatically; existing model settings are kept. Follow progress and errors in Downloads.").
+			Affirmative("Install").Negative("Cancel").Value(&v.confirm),
+	)).WithShowHelp(false)
+	return v.form.Init()
+}
+
 func (v *modelsView) submit() tea.Cmd {
 	if v.flow != nil {
 		return v.submitFlow()
+	}
+	if v.action == "install-vision" {
+		id, repo := v.editing, strings.TrimSpace(v.visionRepo)
+		if !v.confirm {
+			return note(true, "vision companion installation cancelled")
+		}
+		return call(func(ctx context.Context) (download.Job, error) { return v.c.InstallVision(ctx, id, repo) },
+			func(j download.Job, err error) tea.Msg { return visionQueued{id, j, err} })
 	}
 	if v.action != "" {
 		return v.submitOptimize()
@@ -456,6 +491,10 @@ func (v *modelsView) update(msg tea.Msg) tea.Cmd {
 				if m, ok := v.selected(); ok {
 					return v.deleteForm(m)
 				}
+			case "v":
+				if m, ok := v.selected(); ok {
+					return v.installVisionForm(m)
+				}
 			case "f":
 				if m, ok := v.selected(); ok {
 					return v.findDrafters(m, false)
@@ -516,7 +555,7 @@ func (v *modelsView) update(msg tea.Msg) tea.Cmd {
 	v.form = m.(*huh.Form)
 	switch v.form.State {
 	case huh.StateCompleted:
-		settings := v.flow == nil && !v.deleting
+		settings := v.saveable()
 		v.form = nil
 		if settings {
 			if _, err := v.fields.Settings(); err != nil {
@@ -633,6 +672,9 @@ func (v *modelsView) details(m client.Model) string {
 	}
 	fmt.Fprintf(&b, "Size      %s\n", size)
 	fmt.Fprintf(&b, "Images    %s\n", modelVisionNote(m))
+	if m.CanInstallVision() {
+		b.WriteString("          " + mutedSty.Render("v installs the missing vision companion") + "\n")
+	}
 	if m.Drafter {
 		if t := drafterTarget(m, v.list); t != "" {
 			fmt.Fprintf(&b, "Drafter   for %s\n", t)

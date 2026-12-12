@@ -22,6 +22,16 @@
         <a href="/console/models/drafters?id={{.ID}}">Drafters</a>
         <form method="post" action="/console/models/bench"><input type="hidden" name="id" value="{{.ID}}">
           <button type="submit" class="link">Benchmark</button></form>{{end}}
+        {{if .CanInstallVision}}<details{{if eq $.VisionID .ID}} open{{end}}>
+          <summary aria-label="Install vision companion for {{.ID}}">Install vision companion</summary>
+          <form method="post" action="/console/models/vision" class="stack">
+            <input type="hidden" name="id" value="{{.ID}}">
+            <label>Source repository (optional) <input name="repo" placeholder="owner/name" value="{{if eq $.VisionID .ID}}{{$.VisionRepo}}{{end}}" aria-describedby="vision-help-{{.ID}}"></label>
+            <p class="muted" id="vision-help-{{.ID}}">For a manually installed GGUF, enter its original Hugging Face owner/name. Leave blank to use Sibyl’s recorded source or the official Strata repository.</p>
+            <p class="muted">Verifies the installed weights and downloads only the matching companion, not another copy of the model. Configuration applies automatically. Follow progress and errors in Downloads.</p>
+            <button type="submit" aria-label="Install companion for {{.ID}}">Install companion</button>
+          </form>
+        </details>{{end}}
         <form method="post" action="/console/models/delete"><input type="hidden" name="id" value="{{.ID}}">
           <details><summary>Delete</summary><button type="submit" class="danger">Delete {{.ID}} and its {{.SizeText}} of files</button></details></form>
       </div></td>

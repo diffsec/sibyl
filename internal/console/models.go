@@ -22,6 +22,7 @@ func (c *Console) modelRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET "+Prefix+"models/edit", c.signedIn(c.modelPage))
 	mux.HandleFunc("POST "+Prefix+"models/edit", c.signedIn(c.saveModel))
 	mux.HandleFunc("POST "+Prefix+"models/delete", c.signedIn(c.deleteModel))
+	mux.HandleFunc("POST "+Prefix+"models/vision", c.signedIn(c.installVision))
 	mux.HandleFunc("POST "+Prefix+"models/bench", c.signedIn(c.benchModel))
 	mux.HandleFunc("POST "+Prefix+"models/optimize", c.signedIn(c.optimizeModel))
 	mux.HandleFunc("POST "+Prefix+"models/optimize/cancel", c.signedIn(c.cancelOptimize))
@@ -107,6 +108,7 @@ func fitText(f *models.Fit) string {
 
 func (c *Console) modelsPage(w http.ResponseWriter, r *http.Request) {
 	data := pageData(r)
+	data["VisionID"], data["VisionRepo"] = r.URL.Query().Get("vision_id"), r.URL.Query().Get("vision_repo")
 	list, err := c.client.Models(r.Context())
 	if err != nil {
 		data["Error"] = err.Error()
@@ -267,6 +269,21 @@ func (c *Console) deleteModel(w http.ResponseWriter, r *http.Request) {
 	id := r.PostFormValue("id")
 	_, err := c.client.DeleteModel(r.Context(), id)
 	c.back(w, r, "models", "deleted "+id, err)
+}
+
+func (c *Console) installVision(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	id, repo := strings.TrimSpace(r.PostFormValue("id")), strings.TrimSpace(r.PostFormValue("repo"))
+	_, err := c.client.InstallVision(r.Context(), id, repo)
+	if err != nil {
+		page := "models?" + url.Values{"vision_id": {id}, "vision_repo": {repo}}.Encode()
+		c.back(w, r, page, "", fmt.Errorf("cannot install vision companion for %s: %w", id, err))
+		return
+	}
+	c.back(w, r, "downloads", "vision companion for "+id+" queued; follow verification, progress and errors here", nil)
 }
 
 func (c *Console) benchModel(w http.ResponseWriter, r *http.Request) {

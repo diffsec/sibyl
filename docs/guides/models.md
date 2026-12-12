@@ -41,7 +41,16 @@ The model appears on the Models screen when the download is complete. To retry a
 
 Sibyl downloads one matching image file with the model when the repository offers it. The download size includes it. Open the model's settings in the web console or the TUI and check **Image input**. Auto uses the companion when one is present. Choose Off to keep the file on disk but run text only. This frees memory for the context. Embedding models and drafters do not use image files.
 
-If you downloaded a model before image support, choose the same repository, variant and pool on the Downloads screen again. When the installed files match the repository, Sibyl downloads just the missing companion. It does not replace the installed weights. For models you copied yourself, put the matching file alongside the model and apply the configuration:
+### Add image input to an installed model
+
+1. In **Models**, choose **Install vision companion** for the model. In the TUI press `3`, select the model and press `v`.
+2. For a model Sibyl downloaded, leave the source blank to use its original repository. For a manually copied Strata pack, leave it blank for the official Inkling or Qwen4 repository. For a manually copied GGUF or a custom Strata pack, enter the Hugging Face `owner/name` that supplied the weights.
+3. Confirm, then check **Downloads**. Sibyl checks the local pack or all GGUF shards against the repository before downloading the companion. Reading a large model can take a while. A different filename, changed weights or a missing companion can prevent a match.
+4. When the job finishes, check **Image input** in Models. Sibyl applies the configuration automatically, keeping the model ID, pool and settings. If image input was explicitly off, select **Automatic (on)** and save.
+
+This needs no `sudo` and downloads no base weights. It never replaces an existing file. For older Sibyl downloads, choosing the same repository, variant and pool again on the Downloads screen also works when the recorded source still matches.
+
+If you already have a companion and manage the files yourself, put it alongside the model and apply the configuration:
 
 - **llama.cpp:** use the `mmproj` GGUF from the same model repository. Keep each model in its own folder. Quantizations of one model can share a projector, but Sibyl does not assign a generic `mmproj-F16.gguf` to unrelated models in a shared folder.
 - **Strata on AMD:** use `Inkling-2-Mini-Vision-v2.strata` (the original `Inkling-2-Mini-Vision.strata` also works) or `Qwen4-35B-A3B-Vision.strata`. The vision file is not a separate model.
