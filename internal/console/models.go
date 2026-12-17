@@ -116,21 +116,25 @@ func (c *Console) modelsPage(w http.ResponseWriter, r *http.Request) {
 	type row struct {
 		client.Model
 		SizeText, Fit, Bench string
-		// DraftFor is the model that uses this drafter, and DrafterCount
-		// the drafters on Hugging Face from the last search.
-		DraftFor     string
+		// User is the model that uses this drafter or adapter, and
+		// DrafterCount the drafters on Hugging Face from the last search.
+		User         string
 		DrafterCount int
 		// State is "loading", llama-swap's state, or "" when not loaded.
 		State string
 	}
 	run := c.loadedData(r, data)
 	var rows []row
-	for _, m := range client.OrderWithDrafters(list) {
+	for _, m := range client.OrderWithParts(list) {
 		n := 0
 		if m.Drafters != nil {
 			n = *m.Drafters
 		}
-		rows = append(rows, row{m, gib(m.InstalledBytes()), fitText(m.Fit), benchText(m.Benchmark), drafterFor(m, list), n, run.State(m.ID)})
+		size := gib(m.InstalledBytes())
+		if m.Adapter {
+			size = sizeText(m.Size)
+		}
+		rows = append(rows, row{m, size, fitText(m.Fit), benchText(m.Benchmark), client.PartUser(m, list), n, run.State(m.ID)})
 	}
 	data["Models"] = rows
 	c.render(w, r, http.StatusOK, "models", data)
@@ -166,7 +170,7 @@ func (c *Console) modelPage(w http.ResponseWriter, r *http.Request) {
 	// draft-simple, so the template puts them in a group of their own.
 	var drafts, simple [][2]string
 	for _, o := range list {
-		if o.ID == m.ID || o.Settings.Embedding {
+		if o.ID == m.ID || o.Settings.Embedding || o.Adapter {
 			continue
 		}
 		if o.Drafter {
@@ -204,13 +208,23 @@ func (c *Console) modelPage(w http.ResponseWriter, r *http.Request) {
 		head += fmt.Sprintf(" · vision companion %s · installed total %s", gib(m.VisionSize), gib(m.InstalledBytes()))
 	}
 	spec := slices.DeleteFunc(slices.Clone(models.SpecTypes), func(s string) bool { return s == "none" })
+	form := modelform.FromSettings(m.Settings)
+	type adapterRow struct {
+		ID, Size, Scale string
+		On              bool
+	}
+	var adapters []adapterRow
+	for _, a := range client.AdapterChoices(list, m) {
+		adapters = append(adapters, adapterRow{a.ID, sizeText(a.Size), form.AdapterScales[a.ID], slices.Contains(form.Adapters, a.ID)})
+	}
 	var advisors []string
 	if rc, err := c.client.Router(r.Context()); err == nil {
 		advisors = client.AdvisorChoices(rc)
 	}
 	data := pageData(r)
 	for k, v := range map[string]any{
-		"Model": m, "Head": head, "Fit": fitText(m.Fit), "Form": modelform.FromSettings(m.Settings),
+		"Model": m, "Head": head, "Fit": fitText(m.Fit), "Form": form, "Adapters": adapters,
+		"AdapterExample": models.AdapterName(m.ID, "<adapter>"),
 		"Layouts": layouts, "Backends": backends, "Drafts": drafts, "SimpleDrafts": simple, "CacheTypes": models.CacheTypes, "Presets": models.Presets,
 		"SpecTypes": spec, "MoE": moe, "Reasoning": reasoningControl(m), "Advisors": advisors,
 		"VisionMemory":  gib(m.VisionWeights(models.Settings{})),
@@ -236,7 +250,19 @@ func formFromPost(r *http.Request) modelform.Form {
 		NgramModMin: v("ngrammodmin"), NgramModMax: v("ngrammodmax"), KVTypeK: v("kvtypek"), KVTypeV: v("kvtypev"),
 		MoELayers: v("moelayers"), MoECacheMiB: v("moecachemib"), Fit: v("fit"), Preset: v("preset"), Args: v("args"),
 		ReasoningVar: v("reasoningvar"), Reasoning: v("reasoning"),
+		Adapters: r.PostForm["adapters"], AdapterScales: adapterScales(r, r.PostForm["adapters"]),
 	}
+}
+
+// adapterScales reads the scale field of each ticked adapter.
+func adapterScales(r *http.Request, ids []string) map[string]string {
+	out := map[string]string{}
+	for _, id := range ids {
+		if s := strings.TrimSpace(r.PostFormValue("scale-" + id)); s != "" {
+			out[id] = s
+		}
+	}
+	return out
 }
 
 func reasoningControl(m client.Model) *models.ReasoningControl {

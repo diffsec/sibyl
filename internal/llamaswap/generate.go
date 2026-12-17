@@ -107,8 +107,9 @@ func Generate(hw hardware.Config, installed []models.Model, settings map[string]
 
 	for _, m := range installed {
 		// A drafter runs inside its target's llama-server, through
-		// --spec-draft-model, and cannot answer requests by itself.
-		if m.Drafter {
+		// --spec-draft-model, and an adapter through --lora. Neither
+		// can answer requests by itself.
+		if m.Part() {
 			continue
 		}
 		s := settings[m.ID]
@@ -136,6 +137,11 @@ func Generate(hw hardware.Config, installed []models.Model, settings map[string]
 			default:
 				draftPath = mountedPath(d.Pool, d.Path)
 			}
+		}
+		loraPaths, err := adapterPaths(m, s, byID)
+		if err != nil {
+			issues = append(issues, Issue{ID: m.ID, Reason: err.Error() + "; the model runs without its adapters"})
+			s.LoRA, loraPaths = nil, nil
 		}
 		p := place(hw, s, selected)
 		if m.Engine == models.EngineStrata && m.Family != models.StrataInkling && p.span && selected > 1 {
@@ -179,7 +185,7 @@ func Generate(hw hardware.Config, installed []models.Model, settings map[string]
 			}
 			cmd = strataCommand(m, s, p, selected)
 		default:
-			cmd = command(m, s, p, selected, bin, backend, draftPath)
+			cmd = command(m, s, p, selected, bin, backend, draftPath, loraPaths)
 		}
 		cfg.Models[m.ID] = ModelEntry{
 			Name:     m.ID,
@@ -227,7 +233,34 @@ func mountedPath(pool, rel string) string {
 	return path.Join(ModelsMount, rel)
 }
 
-func command(m models.Model, s models.Settings, p placement, selected int, bin string, backend hardware.Backend, draftPath string) string {
+// adapterPaths returns the paths of the LoRA adapters of a model, in the
+// order of their IDs in llama-server. The router sends those IDs, so an
+// adapter that cannot load drops them all rather than shift the others.
+func adapterPaths(m models.Model, s models.Settings, byID map[string]models.Model) ([]string, error) {
+	if len(s.LoRA) == 0 {
+		return nil, nil
+	}
+	if m.Engine != "" {
+		return nil, fmt.Errorf("lora: the %s engine cannot load adapters", m.Engine)
+	}
+	out := make([]string, 0, len(s.LoRA))
+	for _, l := range s.LoRA {
+		a, ok := byID[l.Adapter]
+		switch {
+		case !ok:
+			return nil, fmt.Errorf("lora: adapter %q is not installed", l.Adapter)
+		case !a.Adapter:
+			return nil, fmt.Errorf("lora: %s is not an adapter", l.Adapter)
+		case strings.ContainsAny(a.Path, " \t\n\"'\\,"):
+			// llama-server splits the --lora value at commas.
+			return nil, fmt.Errorf("lora: the path of %s contains spaces, quotes, backslashes or commas", l.Adapter)
+		}
+		out = append(out, mountedPath(a.Pool, a.Path))
+	}
+	return out, nil
+}
+
+func command(m models.Model, s models.Settings, p placement, selected int, bin string, backend hardware.Backend, draftPath string, loraPaths []string) string {
 	devPrefix := DevicePrefix(backend)
 	args := []string{
 		bin,
@@ -284,6 +317,14 @@ func command(m models.Model, s models.Settings, p placement, selected int, bin s
 		args = append(args, s.Sampling.Flags()...)
 		args = append(args, s.Reasoning.Flags()...)
 		args = append(args, s.Speculative.Flags(draftPath)...)
+		// The adapters start at scale 0. A request turns one on with the
+		// lora field, which the router sets for <model>+<adapter>.
+		for _, p := range loraPaths {
+			args = append(args, "--lora", p)
+		}
+		if len(loraPaths) > 0 {
+			args = append(args, "--lora-init-without-apply")
+		}
 	}
 	args = append(args, s.Args...)
 	return strings.Join(args, " ")

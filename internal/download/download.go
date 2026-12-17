@@ -101,6 +101,29 @@ func DirName(variant string) string {
 	return strings.Trim(d, "-.")
 }
 
+// genericNames are file names that say nothing of the model, as many
+// LoRA repositories name their adapter file.
+var genericNames = map[string]bool{
+	"adapter": true, "adapter_model": true, "adapter-model": true, "ggml-adapter-model": true,
+	"lora": true, "lora_adapter": true, "lora-adapter": true, "model": true,
+}
+
+// namedAfterRepo gives a one-file variant with a generic name, such as
+// adapter.gguf, a folder and a file named after the repository. Two such
+// files from two repositories would otherwise get one folder and one
+// model ID.
+func namedAfterRepo(repo string, v hf.Variant) (string, []hf.File) {
+	dir := DirName(v.Name)
+	if len(v.Files) != 1 || !genericNames[strings.ToLower(dir)] {
+		return dir, v.Files
+	}
+	_, name, _ := strings.Cut(repo, "/")
+	dir = DirName(name + "-" + dir)
+	f := v.Files[0]
+	f.Dest = dir + strings.ToLower(filepath.Ext(f.Path))
+	return dir, []hf.File{f}
+}
+
 // Start loads saved jobs, requeues unfinished ones, and starts the worker.
 func (m *Manager) Start(ctx context.Context) error {
 	m.jobs = map[string]*Job{}
@@ -188,7 +211,7 @@ func (m *Manager) Add(ctx context.Context, repo, revision, variant, pool string)
 	if err != nil {
 		return Job{}, err
 	}
-	dir := DirName(v.Name)
+	dir, files := namedAfterRepo(repo, v)
 	if dir == "" {
 		return Job{}, fmt.Errorf("variant %q has no usable name", v.Name)
 	}
@@ -211,11 +234,12 @@ func (m *Manager) Add(ctx context.Context, repo, revision, variant, pool string)
 			return Job{}, fmt.Errorf("%s is already installed", dir)
 		}
 		v.Files, v.Size = []hf.File{vision}, vision.Size
+		files = v.Files
 	}
 
 	return m.enqueue(Job{
 		Repo: repo, Revision: revision, Variant: v.Name, Dir: dir,
-		Pool: pool, Files: v.Files, BytesTotal: v.Size,
+		Pool: pool, Files: files, BytesTotal: v.Size,
 		CompanionOnly: len(baseFiles) > 0, BaseFiles: baseFiles,
 	})
 }

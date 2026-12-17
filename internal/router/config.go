@@ -453,6 +453,28 @@ type LocalModel struct {
 	// Presets are the sampling of each preset, which a client picks per
 	// request with <model>:<preset>.
 	Presets map[string]models.Sampling `json:"presets,omitempty"`
+	// Adapters are the LoRA adapters that llama-server loads with the
+	// model, which a client picks per request with <model>+<adapter>.
+	Adapters []LocalAdapter `json:"adapters,omitempty"`
+}
+
+// LocalAdapter is one LoRA adapter of a local model.
+type LocalAdapter struct {
+	ID string `json:"id"`
+	// Index is the adapter's ID in llama-server: its place in the --lora
+	// flags of the model.
+	Index int     `json:"index"`
+	Scale float64 `json:"scale"`
+}
+
+// adapter returns the adapter of lm called id.
+func (lm LocalModel) adapter(id string) (LocalAdapter, bool) {
+	for _, a := range lm.Adapters {
+		if a.ID == id {
+			return a, true
+		}
+	}
+	return LocalAdapter{}, false
 }
 
 // Config is the router configuration, read from one directory.

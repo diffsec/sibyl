@@ -88,18 +88,20 @@ func (s *Server) sourceRepo(m models.Model) string {
 	return src.Repo
 }
 
-// findDrafters searches Hugging Face for drafters of model m. installed
-// lists every installed model, to mark the drafters already downloaded.
-func (s *Server) findDrafters(ctx context.Context, m models.Model, installed []models.Model) (draftersView, error) {
-	v := draftersView{Model: m.ID, Drafters: []drafterView{}, Searched: time.Now()}
+// lineage returns the repository that model m came from, and that
+// repository and its base models with the number of base_model steps to
+// each. The source is the download record, or else the file's
+// general.base_model, which is one step above the file itself.
+func (s *Server) lineage(ctx context.Context, m models.Model) (string, map[string]int) {
 	lineage := map[string]int{}
-	if v.Source = s.sourceRepo(m); v.Source != "" {
-		lineage = s.HF.Lineage(ctx, v.Source)
-	} else if meta := s.modelMeta(m); meta != nil {
-		// The file's base model is one step above the file itself.
+	if source := s.sourceRepo(m); source != "" {
+		return source, s.HF.Lineage(ctx, source)
+	}
+	source := ""
+	if meta := s.modelMeta(m); meta != nil {
 		for _, b := range meta.BaseRepos {
-			if v.Source == "" {
-				v.Source = b
+			if source == "" {
+				source = b
 			}
 			for r, d := range s.HF.Lineage(ctx, b) {
 				if old, ok := lineage[r]; !ok || d+1 < old {
@@ -108,6 +110,15 @@ func (s *Server) findDrafters(ctx context.Context, m models.Model, installed []m
 			}
 		}
 	}
+	return source, lineage
+}
+
+// findDrafters searches Hugging Face for drafters of model m. installed
+// lists every installed model, to mark the drafters already downloaded.
+func (s *Server) findDrafters(ctx context.Context, m models.Model, installed []models.Model) (draftersView, error) {
+	v := draftersView{Model: m.ID, Drafters: []drafterView{}, Searched: time.Now()}
+	var lineage map[string]int
+	v.Source, lineage = s.lineage(ctx, m)
 	v.Lineage = lineage
 	byRepo := map[string]string{}
 	for _, im := range installed {
@@ -158,8 +169,8 @@ func (s *Server) getDrafters(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, errString("model is not installed"))
 		return
 	}
-	if installed[i].Drafter {
-		writeError(w, http.StatusUnprocessableEntity, errString("the model is a drafter"))
+	if installed[i].Part() {
+		writeError(w, http.StatusUnprocessableEntity, errString("the model is a drafter or an adapter"))
 		return
 	}
 	if v, ok := s.drafters.get(id); ok && r.URL.Query().Get("refresh") != "1" {
@@ -183,7 +194,7 @@ func (s *Server) getDrafters(w http.ResponseWriter, r *http.Request) {
 func (s *Server) warmDrafters(installed []models.Model, settings map[string]models.Settings) {
 	var todo []models.Model
 	for _, m := range installed {
-		if _, ok := s.drafters.get(m.ID); !ok && !m.Drafter && !settings[m.ID].Embedding {
+		if _, ok := s.drafters.get(m.ID); !ok && !m.Part() && !settings[m.ID].Embedding {
 			todo = append(todo, m)
 		}
 	}

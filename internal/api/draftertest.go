@@ -101,8 +101,8 @@ func (s *Server) startDrafterTest(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 		writeError(w, http.StatusNotFound, errString("model is not installed"))
 		return
-	case installed[i].Drafter:
-		err = errors.New("the model is a drafter")
+	case installed[i].Part():
+		err = errors.New("the model is a drafter or an adapter")
 	case d < 0 || spec.DraftModel == id:
 		err = errors.New("draft_model: give another installed model")
 	case len(spec.Types) == 0:

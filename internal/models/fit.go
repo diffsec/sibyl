@@ -43,6 +43,9 @@ type Fit struct {
 	// Draft is the GPU memory of the draft model, which shares the GPUs:
 	// its weights and DraftOverhead.
 	Draft int64 `json:"draft_bytes,omitempty"`
+	// Adapters is the GPU memory of the model's LoRA adapters. llama.cpp
+	// puts each adapter tensor in the buffer of the tensor that it changes.
+	Adapters int64 `json:"adapter_bytes,omitempty"`
 	// Recurrent is the memory of a recurrent model's state, which does not
 	// grow with the context.
 	Recurrent int64 `json:"recurrent_bytes,omitempty"`
@@ -75,6 +78,8 @@ type FitInput struct {
 	// decoding. llama-server loads it on the same GPUs, with DraftOverhead
 	// more for its cache and compute buffers.
 	DraftWeights int64
+	// AdapterWeights are the bytes of the model's LoRA adapters.
+	AdapterWeights int64
 	// Rollback is the number of copies of the recurrent state that
 	// speculative decoding keeps for each sequence (Speculative.Rollback).
 	Rollback int
@@ -111,7 +116,7 @@ func (m Meta) FitContext(in FitInput) (f Fit) {
 	// sequences when the slots are not set.
 	recurrent := m.RecurrentBytes(in.Slots, in.Rollback)
 	f = Fit{Ctx: in.Ctx, TypeK: in.TypeK, TypeV: in.TypeV, Mode: mode, Slots: slots, Reserved: in.Reserved,
-		Draft: draft, Recurrent: recurrent}
+		Draft: draft, Adapters: in.AdapterWeights, Recurrent: recurrent}
 	defer func() {
 		if f.Ctx > 0 {
 			f.SlotCtx = f.Ctx / slots
@@ -122,7 +127,7 @@ func (m Meta) FitContext(in FitInput) (f Fit) {
 		f.Note = "the VRAM or the native context is not known"
 		return f
 	}
-	budget := int64(FitMargin*float64(in.VRAM)) - in.Reserved - in.Weights - draft - recurrent
+	budget := int64(FitMargin*float64(in.VRAM)) - in.Reserved - in.Weights - in.AdapterWeights - draft - recurrent
 	steps := [][2]string{{in.TypeK, in.TypeV}}
 	if in.TypeK == "" && in.TypeV == "" && mode == FitContext {
 		steps = nil

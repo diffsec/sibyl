@@ -138,6 +138,34 @@ A drafter is a small model that is trained to draft tokens for one model, such a
 
 The drafter's weights use GPU memory, so the automatic context of its model gets shorter when you turn it on.
 
+### LoRA adapters
+
+A LoRA adapter is a small file of weight changes that is trained for one model. For example, an adapter can teach a model the tools and the prompt format of one agent harness, such as Pi or Hermes Agent. llama-server loads each adapter with its model, and the adapter stays off until a request names it. One loaded model can then serve several harnesses, each with its own adapter, and no reload is necessary.
+
+Sibyl loads GGUF adapters only. A repository with PEFT files, such as `adapter_model.safetensors`, needs a conversion first. The GGUF-my-LoRA Space on Hugging Face (`ggml-org/gguf-my-lora`) and llama.cpp's `convert_lora_to_gguf.py` do the conversion.
+
+#### Find an adapter
+
+1. On the Models screen, select a model and press `A`. In the web console, choose Adapters on the Models page.
+2. Sibyl searches Hugging Face for GGUF repositories whose card names the model, or a model that it was made from, as the base of an adapter. "agent harness" marks a repository with the `harness-adapter` tag. An adapter "for the base model" was trained for a model further up, and it can work less well on a finetune.
+3. Choose an adapter. If it is not installed, choose a file to download. The smallest file is the default, because some repositories also hold full models with the adapter merged in. When the download finishes, open the adapter list again.
+4. Choose the installed adapter. Sibyl adds it to the model's adapters and applies the configuration.
+
+An adapter file with a general name, such as `adapter.gguf`, takes the name of its repository. For example, `adapter.gguf` from `AtomicChat/Qwen4-35B-A3B-Pi-LoRA` becomes the model ID `qwen4-35b-a3b-pi-lora-adapter`.
+
+#### Call a model with an adapter
+
+A client asks for `<model>+<adapter>`, for example `qwen4-35b-a3b+qwen4-35b-a3b-pi-lora-adapter`. A preset can follow, as in `<model>+<adapter>:coding`. A request for the model alone runs without an adapter. `GET /v1/models` and the Ollama model list name each model and adapter pair. The model list in the TUI and the web console shows the name to call under each adapter.
+
+The LoRA adapters section of the model settings form lists the installed adapters for the model's architecture. Tick an adapter to load it with the model. The scale multiplies the adapter's change. It goes from 0 to 4, and empty means 1.
+
+- Sibyl compares each adapter with the model file before it saves the settings. The architecture and the shape of every adapter tensor must match, because llama.cpp refuses to load the model with an adapter that does not match.
+- If you delete an adapter, or a new model file no longer matches it, Sibyl drops the adapter and reports an issue. The model keeps running without it.
+- A model can load 8 adapters at most.
+- llama-server does not batch requests that use different adapters together. Traffic that mixes adapters is slower than traffic for one adapter.
+- Edge0 models, Strata packs and embedding models cannot load adapters.
+- The adapters use GPU memory, so the automatic context of the model gets shorter when you add one.
+
 ### Mixture of Experts models
 
 A Mixture of Experts (MoE) model sends each token through a few of its experts, so most expert weights are idle at any time. The form shows the Mixture of Experts settings only for a MoE model, and its description gives the size of the experts that stay in system RAM.

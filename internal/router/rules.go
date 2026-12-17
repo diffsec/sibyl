@@ -46,6 +46,17 @@ type Decision struct {
 	// values, which fill the fields that the request leaves out.
 	Preset   string           `json:"preset,omitempty"`
 	Sampling *models.Sampling `json:"-"`
+	// Adapter is the LoRA adapter of <model>+<adapter>, and LoRA the
+	// lora field that turns it on in llama-server.
+	Adapter string    `json:"adapter,omitempty"`
+	LoRA    []LoRAUse `json:"-"`
+}
+
+// LoRAUse is one entry of llama-server's per-request lora field. An
+// adapter that the field leaves out runs at scale 0.
+type LoRAUse struct {
+	ID    int     `json:"id"`
+	Scale float64 `json:"scale"`
 }
 
 // Attempts returns the routes in the order that the router tries them.
@@ -121,14 +132,29 @@ func (rs resolver) decide(model string, f Features) (Decision, error) {
 			// Local model IDs have no slash, so the name must be a provider's.
 			return d, refuse(http.StatusNotFound, "no provider %q: name a local model, <provider>/<model> or auto", p)
 		}
-		// <model>:<preset> runs a local model with a sampling preset.
-		if base, preset, ok := strings.Cut(model, ":"); ok {
+		// <model>:<preset> runs a local model with a sampling preset, and
+		// <model>+<adapter> with one of its LoRA adapters. A name can
+		// have both, as <model>+<adapter>:<preset>.
+		name, preset, hasPreset := strings.Cut(model, ":")
+		base, adapter, hasAdapter := strings.Cut(name, models.AdapterSep)
+		if hasPreset || hasAdapter {
 			if lm, known := rs.cfg.localModel(base); known {
-				if ps, ok := lm.Presets[preset]; ok {
-					d.Route, d.Preset, d.Sampling = Route{Model: base}, preset, &ps
-					return d, nil
+				if hasAdapter {
+					a, ok := lm.adapter(adapter)
+					if !ok {
+						return d, refuse(http.StatusNotFound, "model %s loads no adapter %q", base, adapter)
+					}
+					d.Adapter, d.LoRA = adapter, []LoRAUse{{ID: a.Index, Scale: a.Scale}}
 				}
-				return d, refuse(http.StatusNotFound, "model %s has no preset %q", base, preset)
+				if hasPreset {
+					ps, ok := lm.Presets[preset]
+					if !ok {
+						return d, refuse(http.StatusNotFound, "model %s has no preset %q", base, preset)
+					}
+					d.Preset, d.Sampling = preset, &ps
+				}
+				d.Route = Route{Model: base}
+				return d, nil
 			}
 		}
 		d.Route = Route{Model: model}

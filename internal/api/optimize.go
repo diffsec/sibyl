@@ -196,8 +196,8 @@ func (s *Server) optimizeInput(id string, profile optimize.Profile, adv *Optimiz
 		return optimize.Input{}, nil, err
 	}
 	set := settings[id]
-	if set.Embedding || m.Drafter {
-		return optimize.Input{}, nil, errors.New("the optimizer measures chat models, not embedding models or drafters")
+	if set.Embedding || m.Part() {
+		return optimize.Input{}, nil, errors.New("the optimizer measures chat models, not embedding models, drafters or adapters")
 	}
 	hw, err := s.hardware()
 	if err != nil {
@@ -208,7 +208,7 @@ func (s *Server) optimizeInput(id string, profile optimize.Profile, adv *Optimiz
 	if err != nil {
 		return optimize.Input{}, nil, err
 	}
-	_, fits := s.effectiveAll(installed, settings, hw, gpus)
+	_, fits, _ := s.effectiveAll(installed, settings, hw, gpus)
 	used := hardware.ModelGPUs(set.Layout, false, hw, gpus)
 	if len(used) == 0 {
 		return optimize.Input{}, nil, errors.New("no selected GPU can run the model")

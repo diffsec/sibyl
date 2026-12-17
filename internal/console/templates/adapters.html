@@ -1,0 +1,30 @@
+{{define "title"}}LoRA adapters{{end}}
+{{define "content"}}
+<p><a href="/console/models">Back to the models</a></p>
+<h1>LoRA adapters for <span class="mono">{{.ID}}</span></h1>
+{{with .FlashError}}<p class="error" role="alert">{{.}}</p>{{end}}
+{{with .Error}}<p class="error" role="alert">{{.}}</p>{{end}}
+<section class="card stack">
+  <p>An adapter changes how the model answers, such as for one agent harness. It loads with the model and is off until a request names it. A client turns it on with the model name <span class="mono">{{.Example}}</span>.</p>
+  {{with .Source}}<p class="muted">Searched from <span class="mono">{{.}}</span> and its base models.</p>{{end}}
+  {{if .Base}}<p class="muted">An adapter for the base model loads only when its tensor shapes match this model. Sibyl checks them when you add it.</p>{{end}}
+  <table>
+    <thead><tr><th>Repository</th><th>Made for</th><th class="num">Downloads</th><th></th></tr></thead>
+    <tbody>
+    {{range .Adapters}}
+    <tr>
+      <td class="mono">{{.Repo}}{{if .Harness}} <span class="muted">agent harness</span>{{end}}</td>
+      <td>{{if eq .Match "model"}}this model{{else}}the base model <span class="mono">{{.Base}}</span>{{end}}</td>
+      <td class="num">{{.Downloads}}</td>
+      <td>{{if .Installed}}{{if has $.Loaded .Installed}}<span class="good">loaded as {{.Installed}}</span>{{else}}
+        <form method="post" action="/console/models/adapters/add"><input type="hidden" name="id" value="{{$.ID}}">
+          <input type="hidden" name="adapter" value="{{.Installed}}">
+          <button type="submit">Load {{.Installed}}</button></form>{{end}}
+      {{else}}<a href="/console/downloads/repo?id={{.Repo}}">Download</a>{{end}}</td>
+    </tr>
+    {{else}}<tr><td class="muted" colspan="4">Hugging Face has no GGUF LoRA adapter for this model or its base models.</td></tr>{{end}}
+    </tbody>
+  </table>
+  <p class="muted">A repository can hold the adapter and copies of the model with the adapter merged in. The adapter is the small file. A file the size of a model is listed as a model of its own. After a download, come back to this page to load the adapter. <a href="/console/models/adapters?id={{.ID}}&amp;refresh=1">Search again</a></p>
+</section>
+{{end}}
