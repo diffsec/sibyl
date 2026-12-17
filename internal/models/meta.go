@@ -67,7 +67,31 @@ type Meta struct {
 	ExpertBytes []int64 `json:"expert_layer_bytes,omitempty"`
 	// Reasoning is how the chat template sets the reasoning, if it can.
 	Reasoning *ReasoningControl `json:"reasoning,omitempty"`
+	// Type is general.type. An adapter file says "adapter". A model file
+	// says "model", or leaves the key out.
+	Type string `json:"type,omitempty"`
+	// Adapter describes an adapter file, and is nil for a model.
+	Adapter *AdapterMeta `json:"adapter,omitempty"`
+	// tensors are the dimensions of each tensor over all shards, by name.
+	// CheckLoRA compares an adapter with its model through them.
+	tensors map[string][]int64
 }
+
+// AdapterMeta is what an adapter file says about itself.
+type AdapterMeta struct {
+	// Type is adapter.type. llama.cpp loads "lora" only.
+	Type string `json:"type"`
+	// Alpha is adapter.lora.alpha, which llama.cpp divides by the rank to
+	// scale the update.
+	Alpha float64 `json:"alpha,omitempty"`
+	// ALoRA is true for an activated LoRA, which turns on only after its
+	// invocation tokens appear in the prompt.
+	ALoRA bool `json:"alora,omitempty"`
+}
+
+// IsAdapter reports an adapter file, which loads on top of a model and
+// cannot run alone.
+func (m Meta) IsAdapter() bool { return m.Type == "adapter" }
 
 // HostLayers returns the number of layers whose experts can go to system
 // RAM. For a looped model that is the layers before the loop: on the test
@@ -151,22 +175,27 @@ var hostTensors = map[string]bool{
 // the GPUs.
 var expertTensor = regexp.MustCompile(`^blk\.([0-9]+)\.ffn_(up|down|gate|gate_up)_(ch|)exps`)
 
-// gpuWeights sums the tensors that llama.cpp puts on the GPUs, over the
-// shards of the model whose first shard is path, and returns the size of
-// the expert tensors of each block. A model with no output.weight uses its
-// token embedding as the output layer, and llama.cpp puts a copy of it on
-// the GPUs.
-func gpuWeights(path string) (int64, []int64, error) {
+// readTensors lists the tensors of every shard of the model whose first
+// shard is path.
+func readTensors(path string) ([]gguf.Tensor, error) {
 	var all []gguf.Tensor
 	for _, p := range shardPaths(path) {
 		ts, err := gguf.ReadTensors(p)
 		if err != nil {
-			return 0, nil, err
+			return nil, err
 		}
 		all = append(all, ts...)
 	}
-	gpu, _, experts := SplitTensors(all)
-	return gpu, experts, nil
+	return all, nil
+}
+
+// tensorDims maps each tensor name to its dimensions.
+func tensorDims(ts []gguf.Tensor) map[string][]int64 {
+	out := make(map[string][]int64, len(ts))
+	for _, t := range ts {
+		out[t.Name] = t.Dims
+	}
+	return out
 }
 
 // SplitTensors sorts the tensors of all shards of a model by where
@@ -332,8 +361,8 @@ var archKeys = []string{
 // ReadMeta reads the GGUF header of a model file.
 func ReadMeta(path string) (Meta, error) {
 	vals, err := gguf.ReadFile(path, func(k string) bool {
-		if k == "general.architecture" || k == "general.name" || k == "tokenizer.chat_template" ||
-			strings.HasPrefix(k, "general.sampling.") || baseRepoKey.MatchString(k) {
+		if k == "general.architecture" || k == "general.name" || k == "general.type" || k == "tokenizer.chat_template" ||
+			strings.HasPrefix(k, "general.sampling.") || strings.HasPrefix(k, "adapter.") || baseRepoKey.MatchString(k) {
 			return true
 		}
 		// Architecture names have no dot, so the rest of the key follows
@@ -348,9 +377,20 @@ func ReadMeta(path string) (Meta, error) {
 	m.Name = vals["general.name"].Str
 	m.BaseRepos = baseRepos(vals)
 	m.Reasoning = DetectReasoning(vals["tokenizer.chat_template"].Str)
+	m.Type = vals["general.type"].Str
+	if m.IsAdapter() {
+		m.Adapter = &AdapterMeta{
+			Type:  vals["adapter.type"].Str,
+			Alpha: vals["adapter.lora.alpha"].Num,
+			ALoRA: len(vals["adapter.alora.invocation_tokens"].Array) > 0,
+		}
+	}
 	// Without the tensors, the fit counts the whole file as GPU weights.
-	if gw, experts, err := gpuWeights(path); err == nil {
-		m.GPUWeights, m.ExpertBytes = gw, experts
+	// A model with no output.weight uses its token embedding as the
+	// output layer, and llama.cpp puts a copy of it on the GPUs.
+	if ts, err := readTensors(path); err == nil {
+		m.GPUWeights, _, m.ExpertBytes = SplitTensors(ts)
+		m.tensors = tensorDims(ts)
 	}
 	return m, nil
 }

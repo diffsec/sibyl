@@ -428,14 +428,15 @@ func ParseRoute(s, localModel string, providers ProvidersFile) (Route, error) {
 // loading, the loaded ones first. The profile's own model wins when it is
 // in the list. Otherwise the first chat model of the list wins: an
 // embedding model stays loaded next to every chat model, so it never
-// counts, and neither does a model that models.json does not list. With
+// counts, and neither does a voice model or a model that models.json does
+// not list. With
 // no such model, the answer is the profile's own model.
 func (c *Config) preferLoaded(running []string, localModel string) string {
 	if slices.Contains(running, localModel) {
 		return localModel
 	}
 	for _, id := range running {
-		if lm, ok := c.localModel(id); ok && !lm.Embedding {
+		if lm, ok := c.localModel(id); ok && !lm.Embedding && lm.Kind == "" {
 			return id
 		}
 	}
@@ -450,9 +451,34 @@ type LocalModel struct {
 	Context   int  `json:"context,omitempty"`
 	Embedding bool `json:"embedding,omitempty"`
 	Vision    bool `json:"vision,omitempty"`
+	// Kind is "speech" or "transcription" for a voice model, which answers
+	// /v1/audio/speech or /v1/audio/transcriptions and no chat requests.
+	Kind string `json:"kind,omitempty"`
 	// Presets are the sampling of each preset, which a client picks per
 	// request with <model>:<preset>.
 	Presets map[string]models.Sampling `json:"presets,omitempty"`
+	// Adapters are the LoRA adapters that llama-server loads with the
+	// model, which a client picks per request with <model>+<adapter>.
+	Adapters []LocalAdapter `json:"adapters,omitempty"`
+}
+
+// LocalAdapter is one LoRA adapter of a local model.
+type LocalAdapter struct {
+	ID string `json:"id"`
+	// Index is the adapter's ID in llama-server: its place in the --lora
+	// flags of the model.
+	Index int     `json:"index"`
+	Scale float64 `json:"scale"`
+}
+
+// adapter returns the adapter of lm called id.
+func (lm LocalModel) adapter(id string) (LocalAdapter, bool) {
+	for _, a := range lm.Adapters {
+		if a.ID == id {
+			return a, true
+		}
+	}
+	return LocalAdapter{}, false
 }
 
 // Config is the router configuration, read from one directory.

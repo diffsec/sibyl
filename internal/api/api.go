@@ -76,8 +76,10 @@ type Server struct {
 
 	metaMu    sync.Mutex
 	metaCache map[string]cachedMeta
-	// drafters caches the drafter searches on Hugging Face.
+	// drafters caches the drafter searches on Hugging Face, and adapters
+	// the LoRA adapter searches.
 	drafters     drafterCache
+	adapters     adapterCache
 	drafterTests drafterTests
 	loads        loads
 	optimize     optimizeRuns
@@ -95,6 +97,7 @@ type cachedMeta struct {
 	size int64
 	mod  time.Time
 	meta *models.Meta
+	kind string // of a projector: models.ProjectorKind
 }
 
 // modelMeta reads the GGUF metadata of a model's first file, or returns nil
@@ -126,17 +129,49 @@ func (s *Server) modelMeta(m models.Model) *models.Meta {
 	return meta
 }
 
-// scanModels lists the installed models and marks the drafters, which
-// llama-swap, the router and the Ollama list do not serve.
+// projectorKind reads the kind of voice model that a GGUF model's projector
+// makes, or "" for a model with no projector or an image projector.
+func (s *Server) projectorKind(m models.Model) string {
+	if m.Engine != "" || m.VisionPath == "" {
+		return ""
+	}
+	path := filepath.Join(m.Root(s.Paths.Models, s.Paths.Pools), m.VisionPath)
+	fi, err := os.Stat(path)
+	if err != nil {
+		return ""
+	}
+	s.metaMu.Lock()
+	defer s.metaMu.Unlock()
+	if c, ok := s.metaCache[path]; ok && c.size == fi.Size() && c.mod.Equal(fi.ModTime()) {
+		return c.kind
+	}
+	kind, err := models.ProjectorKind(path)
+	if err != nil {
+		s.Log.Warn("read projector metadata", "model", m.ID, "err", err)
+	}
+	if s.metaCache == nil {
+		s.metaCache = map[string]cachedMeta{}
+	}
+	s.metaCache[path] = cachedMeta{size: fi.Size(), mod: fi.ModTime(), kind: kind}
+	return kind
+}
+
+// scanModels lists the installed models and marks the drafters and the
+// adapters, which llama-swap, the router and the Ollama list do not serve,
+// and the speech and transcription models.
 func (s *Server) scanModels() ([]models.Model, error) {
 	installed, err := models.ScanAll(s.Paths.Models, s.Paths.Pools)
 	if err != nil {
 		return nil, err
 	}
 	for i, m := range installed {
-		if meta := s.modelMeta(m); meta != nil && meta.DraftOnly() {
-			installed[i].Drafter = true
+		installed[i].Kind = s.projectorKind(m)
+		meta := s.modelMeta(m)
+		if meta == nil {
+			continue
 		}
+		installed[i].Drafter = meta.DraftOnly()
+		installed[i].Adapter = meta.IsAdapter()
 	}
 	return installed, nil
 }
@@ -163,6 +198,7 @@ func (s *Server) Handler() http.Handler {
 	auth.HandleFunc("DELETE /models/{id}/optimize", s.cancelOptimize)
 	auth.HandleFunc("POST /models/{id}/optimize/apply", s.applyOptimize)
 	auth.HandleFunc("GET /models/{id}/drafters", s.getDrafters)
+	auth.HandleFunc("GET /models/{id}/adapters", s.getAdapters)
 	auth.HandleFunc("POST /models/{id}/load", s.loadModel)
 	auth.HandleFunc("POST /models/{id}/unload", s.unloadModel)
 	auth.HandleFunc("GET /running", s.getRunning)
@@ -340,7 +376,7 @@ func (s *Server) getModels(w http.ResponseWriter, _ *http.Request) {
 	}
 	hw, _ := s.hardware()
 	gpus, _ := gpu.Detect(s.Paths.SysfsRoot)
-	_, fits := s.effectiveAll(installed, settings, hw, gpus)
+	_, fits, _ := s.effectiveAll(installed, settings, hw, gpus)
 	out := make([]modelView, len(installed))
 	for i, m := range installed {
 		st := settings[m.ID]
@@ -384,10 +420,18 @@ func (s *Server) setModel(id string, set models.Settings) (int, error) {
 	if err != nil {
 		return http.StatusNotFound, err
 	}
+	// An adapter loads inside the llama-server of the model that lists
+	// it, so it has no settings of its own.
+	if m.Adapter {
+		return http.StatusUnprocessableEntity, errors.New("an adapter has no settings of its own; add it to the lora list of the model that loads it")
+	}
 	// The Edge0 and Strata engines have no embedding mode, and the
 	// generator would leave the model out.
 	if m.Engine != "" && set.Embedding {
 		return http.StatusUnprocessableEntity, fmt.Errorf("embedding: a model of the %s engine cannot be an embedding model", m.Engine)
+	}
+	if m.Voice() && set.Embedding {
+		return http.StatusUnprocessableEntity, fmt.Errorf("embedding: a %s model cannot be an embedding model", m.Kind)
 	}
 	if set.Vision != nil && *set.Vision && !m.VisionEnabled(set) {
 		return http.StatusUnprocessableEntity, errors.New("vision: image input requires a chat model with a matching vision file")
@@ -411,8 +455,12 @@ func (s *Server) setModel(id string, set models.Settings) (int, error) {
 		if d == id {
 			return http.StatusUnprocessableEntity, errors.New("speculative.draft_model: a model cannot be its own draft model")
 		}
-		if _, err := s.findModel(d); err != nil {
+		dm, err := s.findModel(d)
+		if err != nil {
 			return http.StatusUnprocessableEntity, fmt.Errorf("speculative.draft_model: %w", err)
+		}
+		if dm.Adapter {
+			return http.StatusUnprocessableEntity, fmt.Errorf("speculative.draft_model: %s is a LoRA adapter, not a model; add it under lora", d)
 		}
 	}
 	hw, err := s.hardware()
@@ -424,6 +472,21 @@ func (s *Server) setModel(id string, set models.Settings) (int, error) {
 	}
 	if code, err := checkModelBackend(m, set, hw); err != nil {
 		return code, err
+	}
+	if len(set.LoRA) > 0 {
+		installed, err := s.scanModels()
+		if err != nil {
+			return http.StatusInternalServerError, err
+		}
+		byID := make(map[string]models.Model, len(installed))
+		for _, o := range installed {
+			byID[o.ID] = o
+		}
+		for _, l := range set.LoRA {
+			if err := s.loraError(m, l.Adapter, byID); err != nil {
+				return http.StatusUnprocessableEntity, fmt.Errorf("lora %s: %w", l.Adapter, err)
+			}
+		}
 	}
 	settings, err := models.LoadSettings(s.Paths.settingsFile())
 	if err != nil {
@@ -511,8 +574,9 @@ func (s *Server) Apply() (ApplyResult, error) {
 	}
 
 	gpus, _ := gpu.Detect(s.Paths.SysfsRoot)
-	eff, _ := s.effectiveAll(installed, settings, hw, gpus)
+	eff, _, loraIssues := s.effectiveAll(installed, settings, hw, gpus)
 	cfg, issues := llamaswap.Generate(hw, installed, eff)
+	issues = append(loraIssues, issues...)
 	body, err := llamaswap.Marshal(cfg)
 	if err != nil {
 		return ApplyResult{}, err
@@ -586,8 +650,15 @@ func (s *Server) respondApply(w http.ResponseWriter) {
 //
 // Embedding models stay loaded next to every chat model, so their memory is
 // reserved on their GPUs first, and a chat model fits in what is left.
+//
+// A voice model gets a small fixed context and no fit. It runs in place of
+// the chat models on its GPU, as a pinned chat model does.
+//
+// An adapter that cannot load is left out of the effective settings, and
+// the issues say why.
 func (s *Server) effectiveAll(installed []models.Model, settings map[string]models.Settings, hw hardware.Config,
-	gpus []gpu.GPU) (map[string]models.Settings, map[string]*models.Fit) {
+	gpus []gpu.GPU) (map[string]models.Settings, map[string]*models.Fit, []llamaswap.Issue) {
+	settings, issues := s.usableLoRA(installed, settings)
 	eff := make(map[string]models.Settings, len(installed))
 	fits := map[string]*models.Fit{}
 	resident := map[int]int64{} // detected GPU index -> bytes
@@ -622,7 +693,15 @@ func (s *Server) effectiveAll(installed []models.Model, settings map[string]mode
 		byID[m.ID] = m
 	}
 	for _, m := range installed {
-		if settings[m.ID].Embedding || m.Drafter {
+		if settings[m.ID].Embedding || m.Part() {
+			continue
+		}
+		if m.Voice() {
+			st := settings[m.ID]
+			if st.CtxSize == 0 {
+				st.CtxSize = models.VoiceContext(m.Kind)
+			}
+			eff[m.ID] = st
 			continue
 		}
 		var draft int64
@@ -632,20 +711,22 @@ func (s *Server) effectiveAll(installed []models.Model, settings map[string]mode
 				draft = meta.VRAMWeights(d.Size, models.MoE{})
 			}
 		}
-		st, fit := s.effective(m, settings[m.ID], hw, gpus, resident, draft)
+		adapters := s.adapterWeights(settings[m.ID].LoRA, byID)
+		st, fit := s.effective(m, settings[m.ID], hw, gpus, resident, draft, adapters)
 		eff[m.ID] = st
 		if fit != nil {
 			fits[m.ID] = fit
 		}
 	}
-	return eff, fits
+	return eff, fits, issues
 }
 
 // effective returns the settings that a chat model runs with. resident is
-// the memory that the embedding models keep on each GPU, and draft the GPU
-// weights of the model's draft model.
+// the memory that the embedding models keep on each GPU, draft the GPU
+// weights of the model's draft model, and adapters the GPU weights of its
+// LoRA adapters.
 func (s *Server) effective(m models.Model, st models.Settings, hw hardware.Config, gpus []gpu.GPU,
-	resident map[int]int64, draft int64) (models.Settings, *models.Fit) {
+	resident map[int]int64, draft, adapters int64) (models.Settings, *models.Fit) {
 	meta := s.modelMeta(m)
 	st.Sampling = st.EffectiveSampling(meta)
 	if meta == nil {
@@ -677,7 +758,7 @@ func (s *Server) effective(m models.Model, st models.Settings, hw hardware.Confi
 	fit := meta.FitContext(models.FitInput{
 		Mode: st.Fit, Weights: meta.VRAMWeights(m.Size, st.MoE) + vision, VRAM: vram, Reserved: reserved,
 		Ctx: st.CtxSize, TypeK: st.KVCache.TypeK, TypeV: st.KVCache.TypeV, Slots: st.Parallel,
-		DraftWeights: draft, Rollback: st.Speculative.Rollback(), UBatch: st.UBatch,
+		DraftWeights: draft, AdapterWeights: adapters, Rollback: st.Speculative.Rollback(), UBatch: st.UBatch,
 	})
 	fit.TensorSplit = st.TensorSplit
 	if fit.Auto {
@@ -853,13 +934,23 @@ func (s *Server) OllamaModels(context.Context) ([]ollama.ModelInfo, error) {
 	if err != nil {
 		return nil, err
 	}
+	settings, _ = s.usableLoRA(installed, settings)
+	sizes := make(map[string]int64, len(installed))
+	for _, m := range installed {
+		sizes[m.ID] = m.Size
+	}
 	out := make([]ollama.ModelInfo, 0, len(installed))
 	for _, m := range installed {
 		st := settings[m.ID]
-		if st.Hidden || m.Drafter {
+		// The Ollama API has no audio routes.
+		if st.Hidden || m.Part() || m.Voice() {
 			continue
 		}
 		out = append(out, ollama.ModelInfo{ID: m.ID, Size: m.Size + m.VisionSize, Embedding: st.Embedding, Vision: m.VisionEnabled(st)})
+		// The router turns the adapter on for <model>+<adapter>.
+		for _, l := range st.LoRA {
+			out = append(out, ollama.ModelInfo{ID: models.AdapterName(m.ID, l.Adapter), Size: m.Size + m.VisionSize + sizes[l.Adapter], Vision: m.VisionEnabled(st)})
+		}
 	}
 	return out, nil
 }

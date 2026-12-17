@@ -83,9 +83,14 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"optimize":{"status":"done","profile":"single","updated":"2026-11-08T10:00:00Z","image_tag":"sha-test","recommendation":{
 			"baseline":{"backend":"hip","gen_tps":40.5,"prompt_tps":900},"best":{"backend":"vulkan","ubatch":1024,"gen_tps":48.25,"prompt_tps":1310},
 			"backend":"vulkan","verified":true,"changes":[{"setting":"ubatch","from":"default","to":"1024"},{"setting":"backend","from":"hip","to":"vulkan"}]}}},
-			{"id":"gemma","drafters":2},{"id":"embed","settings":{"embedding":true}},{"id":"gemma-dflash","drafter":true}]`)
+			{"id":"gemma","drafters":2,"meta":{"architecture":"gemma3"}},{"id":"embed","settings":{"embedding":true}},{"id":"gemma-dflash","drafter":true},
+			{"id":"gemma-agent","adapter":true,"size_bytes":20971520,"meta":{"architecture":"gemma3","type":"adapter"}}]`)
 	case "GET /running":
 		_, _ = io.WriteString(w, `{"models":[{"id":"qwen","state":"ready"}],"loading":["gemma"],"errors":{"embed":"llama-swap /upstream/embed/health: 502 Bad Gateway"}}`)
+	case "GET /models/gemma/adapters":
+		_, _ = io.WriteString(w, `{"model":"gemma","source":"org/gemma-GGUF","adapters":[
+			{"repo":"org/gemma-Agent-LoRA","base":"org/gemma","depth":1,"downloads":40,"harness":true,"match":"model","installed":"gemma-agent"},
+			{"repo":"x/gemma-Terse-LoRA","base":"google/base","depth":2,"downloads":3,"match":"base"}]}`)
 	case "GET /models/gemma/drafters":
 		_, _ = io.WriteString(w, `{"model":"gemma","source":"org/gemma-GGUF","drafters":[
 			{"repo":"org/gemma-DFlash-GGUF","spec_type":"draft-dflash","base":"org/gemma","depth":1,"downloads":9,"match":"model","installed":"gemma-dflash"},
@@ -703,6 +708,47 @@ func TestDrafters(t *testing.T) {
 	}
 	if b := h.api.body("PUT /models/gemma"); b["speculative"].(map[string]any)["draft_model"] != "gemma-dflash" {
 		t.Errorf("enable body %v", b)
+	}
+}
+
+func TestAdapters(t *testing.T) {
+	h := newHarness(t)
+	h.login()
+	page := h.do("GET", "/console/models", nil, false).Body.String()
+	for _, want := range []string{"adapter, not used", "/console/models/adapters?id=gemma"} {
+		if !strings.Contains(page, want) {
+			t.Errorf("models page lacks %q", want)
+		}
+	}
+	if strings.Contains(page, "/console/models/adapters?id=gemma-agent") {
+		t.Error("the adapter has an adapters link of its own")
+	}
+	page = h.do("GET", "/console/models/edit?id=gemma", nil, false).Body.String()
+	for _, want := range []string{"LoRA adapters", `name="adapters" value="gemma-agent"`, "20 MiB", `name="scale-gemma-agent"`, "gemma&#43;&lt;adapter&gt;"} {
+		if !strings.Contains(page, want) {
+			t.Errorf("model page lacks %q", want)
+		}
+	}
+	h.do("POST", "/console/models/edit", url.Values{"id": {"gemma"}, "adapters": {"gemma-agent"}, "scale-gemma-agent": {"0.5"}}, true)
+	b := h.api.body("PUT /models/gemma")
+	lora, _ := json.Marshal(b["lora"])
+	if string(lora) != `[{"adapter":"gemma-agent","scale":0.5}]` {
+		t.Errorf("saved lora = %s", lora)
+	}
+
+	page = h.do("GET", "/console/models/adapters?id=gemma", nil, false).Body.String()
+	for _, want := range []string{"org/gemma-Agent-LoRA", "agent harness", "Load gemma-agent", "the base model", "/console/downloads/repo?id=x%2fgemma-Terse-LoRA"} {
+		if !strings.Contains(page, want) {
+			t.Errorf("adapters page lacks %q", want)
+		}
+	}
+	w := h.do("POST", "/console/models/adapters/add", url.Values{"id": {"gemma"}, "adapter": {"gemma-agent"}}, true)
+	if loc := w.Header().Get("Location"); !strings.Contains(loc, "clients+call+gemma%2Bgemma-agent") {
+		t.Errorf("add = %q", loc)
+	}
+	b = h.api.body("PUT /models/gemma")
+	if lora, _ := json.Marshal(b["lora"]); string(lora) != `[{"adapter":"gemma-agent"}]` {
+		t.Errorf("added lora = %s", lora)
 	}
 }
 

@@ -125,6 +125,7 @@ var typedFlags = []string{
 	"-np", "--parallel", "-ts", "--tensor-split",
 	"-cmoe", "--cpu-moe", "-ncmoe", "--n-cpu-moe", "--moe-cache-mib",
 	"-b", "--batch-size", "-ub", "--ubatch-size",
+	"--lora", "--lora-scaled", "--lora-init-without-apply",
 }
 
 func checkFloat(name string, v *float64, lo, hi float64) error {

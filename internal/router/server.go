@@ -396,6 +396,34 @@ func presetFor(d Decision, rt Route) *models.Sampling {
 	return nil
 }
 
+// loraFor returns the lora field of d when rt is its local route. A
+// fallback to another model or a provider must not get it.
+func loraFor(d Decision, rt Route) []LoRAUse {
+	if rt.Local() && rt == d.Route {
+		return d.LoRA
+	}
+	return nil
+}
+
+// withLoRA sets the lora field of a chat request, which turns on one
+// adapter of the model for this request. It replaces a lora field that
+// the client sent, because the model name already chose the adapter.
+func withLoRA(body []byte, lora []LoRAUse) ([]byte, error) {
+	if len(lora) == 0 {
+		return body, nil
+	}
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(body, &m); err != nil {
+		return nil, err
+	}
+	b, err := json.Marshal(lora)
+	if err != nil {
+		return nil, err
+	}
+	m["lora"] = b
+	return json.Marshal(m)
+}
+
 // withModel returns body with its model field set to model.
 func withModel(body []byte, model string) ([]byte, error) {
 	var m map[string]json.RawMessage
@@ -783,6 +811,9 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		if err == nil {
 			b, err = withSampling(b, presetFor(d, rt))
 		}
+		if err == nil {
+			b, err = withLoRA(b, loraFor(d, rt))
+		}
 		return b, "/chat/completions", err
 	})
 	if err != nil {
@@ -896,6 +927,9 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request) {
 		b, err := json.Marshal(req.toChat(rt.Model, rt.Local()))
 		if err == nil {
 			b, err = withSampling(b, presetFor(d, rt))
+		}
+		if err == nil {
+			b, err = withLoRA(b, loraFor(d, rt))
 		}
 		return b, "/chat/completions", err
 	})
@@ -1052,12 +1086,16 @@ func (s *Server) models(w http.ResponseWriter, r *http.Request) {
 			add("auto:"+n, "sibyl-router")
 		}
 	}
-	// <model>:<preset> for each local chat model.
+	// <model>:<preset> for each local chat model, and <model>+<adapter>
+	// for each of its LoRA adapters.
 	for _, lm := range cfg.Models {
 		for _, p := range models.Presets {
 			if _, ok := lm.Presets[p]; ok {
 				add(lm.ID+":"+p, "sibyl-preset")
 			}
+		}
+		for _, a := range lm.Adapters {
+			add(models.AdapterName(lm.ID, a.ID), "sibyl-lora")
 		}
 	}
 	if !staysLocal(c, hint(r.Header, c)) {

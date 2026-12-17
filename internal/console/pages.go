@@ -9,6 +9,7 @@ func (c *Console) routes(mux *http.ServeMux) {
 	c.routerRoutes(mux)
 	c.modelRoutes(mux)
 	c.drafterRoutes(mux)
+	c.adapterRoutes(mux)
 	c.loadedRoutes(mux)
 	c.hostRoutes(mux)
 }

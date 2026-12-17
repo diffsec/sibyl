@@ -46,7 +46,7 @@ func (s *Server) writeRouterModels(installed []models.Model, settings map[string
 		}
 		st := settings[m.ID]
 		meta := s.modelMeta(m)
-		lm := router.LocalModel{ID: m.ID, Context: st.CtxSize, Embedding: st.Embedding, Vision: m.VisionEnabled(st)}
+		lm := router.LocalModel{ID: m.ID, Context: st.CtxSize, Embedding: st.Embedding, Vision: m.VisionEnabled(st), Kind: m.Kind}
 		switch m.Engine {
 		case models.EngineEdge0:
 			lm.Context = m.Edge0Context(st.CtxSize)
@@ -63,13 +63,18 @@ func (s *Server) writeRouterModels(installed []models.Model, settings map[string
 		// The sampling of each preset, which a client picks per request
 		// with <model>:<preset>. A request that names a preset asks for it,
 		// so its values replace the model's defaults for that request.
-		if !st.Embedding {
+		if !st.Embedding && !m.Voice() {
 			lm.Presets = map[string]models.Sampling{}
 			for _, p := range models.Presets {
 				if ps, err := models.PresetSampling(p, meta); err == nil {
 					lm.Presets[p] = ps
 				}
 			}
+		}
+		// The adapters in the order of the --lora flags, which is their
+		// ID in llama-server. settings holds only the adapters that load.
+		for i, l := range st.LoRA {
+			lm.Adapters = append(lm.Adapters, router.LocalAdapter{ID: l.Adapter, Index: i, Scale: l.EffectiveScale()})
 		}
 		out = append(out, lm)
 	}

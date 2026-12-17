@@ -107,8 +107,9 @@ func Generate(hw hardware.Config, installed []models.Model, settings map[string]
 
 	for _, m := range installed {
 		// A drafter runs inside its target's llama-server, through
-		// --spec-draft-model, and cannot answer requests by itself.
-		if m.Drafter {
+		// --spec-draft-model, and an adapter through --lora. Neither
+		// can answer requests by itself.
+		if m.Part() {
 			continue
 		}
 		s := settings[m.ID]
@@ -116,11 +117,23 @@ func Generate(hw hardware.Config, installed []models.Model, settings map[string]
 			issues = append(issues, Issue{ID: m.ID, Reason: err.Error(), Skipped: true})
 			continue
 		}
-		if strings.ContainsAny(m.Path, " \t\r\n\"'\\") || (m.VisionEnabled(s) && strings.ContainsAny(m.VisionPath, " \t\r\n\"'\\")) {
+		loadsProjector := m.VisionEnabled(s) || m.Voice()
+		if strings.ContainsAny(m.Path, " \t\r\n\"'\\") || (loadsProjector && strings.ContainsAny(m.VisionPath, " \t\r\n\"'\\")) {
 			issues = append(issues, Issue{ID: m.ID, Reason: "file path contains spaces, quotes or backslashes", Skipped: true})
 			continue
 		}
-		if s.Vision != nil && *s.Vision && !m.VisionEnabled(s) {
+		if m.Voice() {
+			// A voice model answers the audio routes only, through its
+			// projector, and the chat settings do not apply to it.
+			if s.Embedding {
+				issues = append(issues, Issue{ID: m.ID, Reason: "a " + m.Kind + " model cannot be an embedding model", Skipped: true})
+				continue
+			}
+			if s.Speculative.DraftModel != "" || len(s.LoRA) > 0 {
+				issues = append(issues, Issue{ID: m.ID, Reason: "a " + m.Kind + " model runs without a draft model or adapters"})
+			}
+			s.Speculative, s.LoRA, s.Reasoning = models.Speculative{}, nil, nil
+		} else if s.Vision != nil && *s.Vision && !m.VisionEnabled(s) {
 			issues = append(issues, Issue{ID: m.ID, Reason: "image input needs a matching vision file and a chat model; running text only"})
 		}
 		draftPath := ""
@@ -137,7 +150,18 @@ func Generate(hw hardware.Config, installed []models.Model, settings map[string]
 				draftPath = mountedPath(d.Pool, d.Path)
 			}
 		}
-		p := place(hw, s, selected)
+		loraPaths, err := adapterPaths(m, s, byID)
+		if err != nil {
+			issues = append(issues, Issue{ID: m.ID, Reason: err.Error() + "; the model runs without its adapters"})
+			s.LoRA, loraPaths = nil, nil
+		}
+		p := place(hw, s, selected, m.Voice())
+		if m.Voice() && p.span {
+			if s.Layout == string(hardware.LayoutSpan) && selected > 1 {
+				issues = append(issues, Issue{ID: m.ID, Reason: fmt.Sprintf("a %s model runs on one GPU; it runs on GPU %d", m.Kind, selected-1)})
+			}
+			p = placement{gpu: selected - 1}
+		}
 		if m.Engine == models.EngineStrata && m.Family != models.StrataInkling && p.span && selected > 1 {
 			// Only strata-inkling splits a model across GPUs.
 			issues = append(issues, Issue{ID: m.ID, Reason: "this Strata engine runs on one GPU; the model runs on GPU 0"})
@@ -179,7 +203,7 @@ func Generate(hw hardware.Config, installed []models.Model, settings map[string]
 			}
 			cmd = strataCommand(m, s, p, selected)
 		default:
-			cmd = command(m, s, p, selected, bin, backend, draftPath)
+			cmd = command(m, s, p, selected, bin, backend, draftPath, loraPaths)
 		}
 		cfg.Models[m.ID] = ModelEntry{
 			Name:     m.ID,
@@ -201,16 +225,17 @@ func Generate(hw hardware.Config, installed []models.Model, settings map[string]
 	return cfg, issues
 }
 
-// place picks the placement for a model. Embedding models default to the
-// last selected GPU, so that they stay out of the way of chat models on GPU 0.
-func place(hw hardware.Config, s models.Settings, selected int) placement {
+// place picks the placement for a model. Embedding and voice models default
+// to the last selected GPU, so that they stay out of the way of chat models
+// on GPU 0.
+func place(hw hardware.Config, s models.Settings, selected int, voice bool) placement {
 	switch {
 	case s.Layout == string(hardware.LayoutSpan):
 		return placement{span: true}
 	case strings.HasPrefix(s.Layout, "gpu:"):
 		n, _ := strconv.Atoi(strings.TrimPrefix(s.Layout, "gpu:"))
 		return placement{gpu: n}
-	case s.Embedding:
+	case s.Embedding || voice:
 		return placement{gpu: selected - 1}
 	case hw.Layout == hardware.LayoutPin:
 		return placement{gpu: 0}
@@ -227,7 +252,34 @@ func mountedPath(pool, rel string) string {
 	return path.Join(ModelsMount, rel)
 }
 
-func command(m models.Model, s models.Settings, p placement, selected int, bin string, backend hardware.Backend, draftPath string) string {
+// adapterPaths returns the paths of the LoRA adapters of a model, in the
+// order of their IDs in llama-server. The router sends those IDs, so an
+// adapter that cannot load drops them all rather than shift the others.
+func adapterPaths(m models.Model, s models.Settings, byID map[string]models.Model) ([]string, error) {
+	if len(s.LoRA) == 0 {
+		return nil, nil
+	}
+	if m.Engine != "" {
+		return nil, fmt.Errorf("lora: the %s engine cannot load adapters", m.Engine)
+	}
+	out := make([]string, 0, len(s.LoRA))
+	for _, l := range s.LoRA {
+		a, ok := byID[l.Adapter]
+		switch {
+		case !ok:
+			return nil, fmt.Errorf("lora: adapter %q is not installed", l.Adapter)
+		case !a.Adapter:
+			return nil, fmt.Errorf("lora: %s is not an adapter", l.Adapter)
+		case strings.ContainsAny(a.Path, " \t\n\"'\\,"):
+			// llama-server splits the --lora value at commas.
+			return nil, fmt.Errorf("lora: the path of %s contains spaces, quotes, backslashes or commas", l.Adapter)
+		}
+		out = append(out, mountedPath(a.Pool, a.Path))
+	}
+	return out, nil
+}
+
+func command(m models.Model, s models.Settings, p placement, selected int, bin string, backend hardware.Backend, draftPath string, loraPaths []string) string {
 	devPrefix := DevicePrefix(backend)
 	args := []string{
 		bin,
@@ -238,9 +290,14 @@ func command(m models.Model, s models.Settings, p placement, selected int, bin s
 		"--flash-attn", "on",
 		"--metrics",
 	}
-	if s.Embedding {
+	switch {
+	case s.Embedding:
 		args = append(args, "--embedding")
-	} else {
+	case m.Voice():
+		// The projector holds the audio encoder or the audio generator,
+		// and a voice model has no chat template.
+		args = append(args, "--mmproj", mountedPath(m.Pool, m.VisionPath))
+	default:
 		args = append(args, "--jinja")
 		if m.VisionEnabled(s) {
 			args = append(args, "--mmproj", mountedPath(m.Pool, m.VisionPath))
@@ -284,6 +341,14 @@ func command(m models.Model, s models.Settings, p placement, selected int, bin s
 		args = append(args, s.Sampling.Flags()...)
 		args = append(args, s.Reasoning.Flags()...)
 		args = append(args, s.Speculative.Flags(draftPath)...)
+		// The adapters start at scale 0. A request turns one on with the
+		// lora field, which the router sets for <model>+<adapter>.
+		for _, p := range loraPaths {
+			args = append(args, "--lora", p)
+		}
+		if len(loraPaths) > 0 {
+			args = append(args, "--lora-init-without-apply")
+		}
 	}
 	args = append(args, s.Args...)
 	return strings.Join(args, " ")

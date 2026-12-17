@@ -73,8 +73,10 @@ type modelsView struct {
 	orig settingsForm
 	secs []settingsSection
 	bar  []zone
-	// flow is the drafter finder, while it runs.
-	flow *drafterFlow
+	// flow is the drafter finder, and aflow the adapter finder, while it
+	// runs.
+	flow  *drafterFlow
+	aflow *adapterFlow
 	// running is what llama-swap runs. The list refreshes it every 5
 	// seconds while the screen is open.
 	running client.Running
@@ -126,7 +128,7 @@ func (v *modelsView) help() string {
 		}
 		return formHelp(false)
 	}
-	help := "↑/↓ select · enter edit · l load or unload · f find a drafter · b benchmark · o optimize · a apply · d delete"
+	help := "↑/↓ select · enter edit · l load or unload · f find a drafter · A find an adapter · b benchmark · o optimize · a apply · d delete"
 	if m, ok := v.selected(); ok && m.CanInstallVision() {
 		help += " · v install vision"
 	}
@@ -135,7 +137,7 @@ func (v *modelsView) help() string {
 
 // saveable is true for the settings form, which saveKey saves.
 func (v *modelsView) saveable() bool {
-	return v.form != nil && v.flow == nil && !v.deleting && v.action == ""
+	return v.form != nil && v.flow == nil && v.aflow == nil && !v.deleting && v.action == ""
 }
 
 func (v *modelsView) selected() (client.Model, bool) {
@@ -161,7 +163,7 @@ func (v *modelsView) editFormWith(m client.Model, fields settingsForm) tea.Cmd {
 	v.editing = m.ID
 	v.deleting, v.action = false, ""
 	v.fields = copySettings(fields)
-	v.orig, v.secs = formFromSettings(m.Settings), visibleSections(m)
+	v.orig, v.secs = formFromSettings(m.Settings), visibleSections(m, v.list)
 	f := &v.fields
 
 	layouts := []huh.Option[string]{huh.NewOption("Hardware default ("+string(v.hw.Layout)+")", ""),
@@ -277,6 +279,7 @@ func (v *modelsView) editFormWith(m client.Model, fields settingsForm) tea.Cmd {
 			optionalNumber("ngram-mod n min", "1 to 64", true, &f.NgramModMin),
 			optionalNumber("ngram-mod n max", "1 to 64", true, &f.NgramModMax),
 		).Title("Speculative decoding"),
+		loraGroup(m, list, f),
 		huh.NewGroup(
 			huh.NewInput().Title("Extra llama-server arguments").
 				Description("Space separated. Flags with a setting above are rejected.").Value(&f.Args),
@@ -369,6 +372,29 @@ func reasoningGroup(m client.Model, f *settingsForm) *huh.Group {
 	return huh.NewGroup(field).Title("Reasoning")
 }
 
+// loraGroup is the adapters field: the installed adapters that suit the
+// model. It is hidden when there are none.
+func loraGroup(m client.Model, list []client.Model, f *settingsForm) *huh.Group {
+	choices := client.AdapterChoices(list, m)
+	if len(choices) == 0 {
+		return huh.NewGroup(huh.NewNote()).WithHideFunc(func() bool { return true })
+	}
+	opts := make([]huh.Option[string], len(choices))
+	for i, a := range choices {
+		label := a.ID + " · " + mib(a.Size)
+		if s := f.AdapterScales[a.ID]; s != "" {
+			label += " · scale " + s
+		}
+		opts[i] = huh.NewOption(label, a.ID)
+	}
+	return huh.NewGroup(
+		huh.NewMultiSelect[string]().Title("LoRA adapters").
+			Description("Each one loads with the model and is off until a request names it.\n"+
+				"A client turns one on with the model name "+models.AdapterName(m.ID, "<adapter>")+". A finds more on Hugging Face.").
+			Options(opts...).Value(&f.Adapters).Height(len(opts)+3),
+	).Title("LoRA adapters")
+}
+
 func (v *modelsView) deleteForm(m client.Model) tea.Cmd {
 	v.editing = m.ID
 	v.deleting, v.action = true, ""
@@ -409,6 +435,9 @@ func (v *modelsView) submit() tea.Cmd {
 		return call(func(ctx context.Context) (download.Job, error) { return v.c.InstallVision(ctx, id, repo) },
 			func(j download.Job, err error) tea.Msg { return visionQueued{id, j, err} })
 	}
+	if v.aflow != nil {
+		return v.submitAdapterFlow()
+	}
 	if v.action != "" {
 		return v.submitOptimize()
 	}
@@ -436,6 +465,9 @@ func (v *modelsView) update(msg tea.Msg) tea.Cmd {
 	if cmd, ok := v.updateFlow(msg); ok {
 		return cmd
 	}
+	if cmd, ok := v.updateAdapterFlow(msg); ok {
+		return cmd
+	}
 	switch msg := msg.(type) {
 	case runningLoaded:
 		if msg.err == nil {
@@ -452,7 +484,7 @@ func (v *modelsView) update(msg tea.Msg) tea.Cmd {
 	case modelsLoaded:
 		v.err = msg.err
 		if msg.err == nil {
-			v.list, v.hw, v.gpus, v.advisors = client.OrderWithDrafters(msg.models), msg.hw, msg.gpus, msg.advisors
+			v.list, v.hw, v.gpus, v.advisors = client.OrderWithParts(msg.models), msg.hw, msg.gpus, msg.advisors
 		}
 		if v.cursor >= len(v.list) {
 			v.cursor = max(0, len(v.list)-1)
@@ -485,6 +517,9 @@ func (v *modelsView) update(msg tea.Msg) tea.Cmd {
 				}
 			case "enter", "e":
 				if m, ok := v.selected(); ok {
+					if m.Adapter {
+						return note(false, "%s is an adapter; turn it on in the settings of the model that loads it", m.ID)
+					}
 					return v.editForm(m)
 				}
 			case "d":
@@ -498,6 +533,10 @@ func (v *modelsView) update(msg tea.Msg) tea.Cmd {
 			case "f":
 				if m, ok := v.selected(); ok {
 					return v.findDrafters(m, false)
+				}
+			case "A":
+				if m, ok := v.selected(); ok {
+					return v.findAdapters(m, false)
 				}
 			case "l":
 				// l loads a model that is not loaded, and unloads one that
@@ -529,7 +568,7 @@ func (v *modelsView) update(msg tea.Msg) tea.Cmd {
 			return nil
 		}
 		if msg.String() == "esc" {
-			v.form, v.flow, v.action = nil, nil, ""
+			v.form, v.flow, v.aflow, v.action = nil, nil, nil, ""
 			return note(false, "changes discarded")
 		}
 		if k := msg.String(); (k == "pgup" || k == "pgdown") && v.saveable() {
@@ -568,7 +607,7 @@ func (v *modelsView) update(msg tea.Msg) tea.Cmd {
 		}
 		return tea.Batch(cmd, v.submit())
 	case huh.StateAborted:
-		v.form, v.flow = nil, nil
+		v.form, v.flow, v.aflow = nil, nil, nil
 	}
 	return cmd
 }
@@ -595,6 +634,9 @@ func summary(s models.Settings) string {
 	}
 	if r := s.Reasoning; r != nil {
 		parts = append(parts, r.Var+" "+r.Value)
+	}
+	if n := len(s.LoRA); n > 0 {
+		parts = append(parts, fmt.Sprintf("%d adapter(s)", n))
 	}
 	return strings.Join(parts, " · ")
 }
@@ -629,12 +671,16 @@ func (v *modelsView) render(width int) string {
 	var list strings.Builder
 	unusedShown := false
 	for i, m := range v.list {
-		if m.Drafter && drafterTarget(m, v.list) == "" && !unusedShown {
-			list.WriteString(mutedSty.Render("Unused drafters") + "\n")
+		user := ""
+		if m.Part() {
+			user = client.PartUser(m, v.list)
+		}
+		if m.Part() && user == "" && !unusedShown {
+			list.WriteString(mutedSty.Render("Unused drafters and adapters") + "\n")
 			unusedShown = true
 		}
 		name := m.ID
-		if m.Drafter && drafterTarget(m, v.list) != "" {
+		if user != "" {
 			name = "↳ " + name
 		}
 		// The details show the whole name, so the list keeps the columns.
@@ -646,16 +692,6 @@ func (v *modelsView) render(width int) string {
 	m, _ := v.selected()
 	b.WriteString(twoPane(list.String(), v.details(m), width))
 	return b.String()
-}
-
-// drafterTarget is the model that uses drafter m, or "".
-func drafterTarget(m client.Model, list []client.Model) string {
-	for _, o := range list {
-		if o.Settings.Speculative.DraftModel == m.ID {
-			return o.ID
-		}
-	}
-	return ""
 }
 
 // details describes the selected model.
@@ -675,13 +711,21 @@ func (v *modelsView) details(m client.Model) string {
 	if m.CanInstallVision() {
 		b.WriteString("          " + mutedSty.Render("v installs the missing vision companion") + "\n")
 	}
-	if m.Drafter {
-		if t := drafterTarget(m, v.list); t != "" {
-			fmt.Fprintf(&b, "Drafter   for %s\n", t)
-		} else {
-			b.WriteString("Drafter   " + mutedSty.Render("no model uses it. d deletes it.") + "\n")
+	if m.Part() {
+		kind, text := "Drafter", "A drafter runs inside its model's llama-server, so it has no settings of its own."
+		if m.Adapter {
+			kind, text = "Adapter", "An adapter loads inside its model's llama-server, so it has no settings of its own.\n"+
+				"Tick it under LoRA adapters in the settings of a model of the same architecture."
 		}
-		b.WriteString("\n" + mutedSty.Render("A drafter runs inside its model's llama-server, so it has no settings of its own.") + "\n")
+		if t := client.PartUser(m, v.list); t != "" {
+			fmt.Fprintf(&b, "%s   for %s\n", kind, t)
+			if m.Adapter {
+				fmt.Fprintf(&b, "Request   %s\n", models.AdapterName(t, m.ID))
+			}
+		} else {
+			b.WriteString(kind + "   " + mutedSty.Render("no model uses it. d deletes it.") + "\n")
+		}
+		b.WriteString("\n" + mutedSty.Render(text) + "\n")
 		return b.String()
 	}
 	state := v.running.State(m.ID)
@@ -694,6 +738,9 @@ func (v *modelsView) details(m client.Model) string {
 	fmt.Fprintf(&b, "State     %s\n", state)
 	if m.Settings.Embedding {
 		b.WriteString("Role      embedding model\n")
+	}
+	if m.Voice() {
+		b.WriteString("Role      " + m.Kind + " model\n")
 	}
 	if f := m.Fit; f != nil {
 		ctx := fmt.Sprintf("%s tokens", thousands(f.Ctx))
@@ -723,6 +770,13 @@ func (v *modelsView) details(m client.Model) string {
 	fmt.Fprintf(&b, "Layout    %s\n", layout)
 	if sum := summary(m.Settings); sum != "" {
 		fmt.Fprintf(&b, "Settings  %s\n", sum)
+	}
+	for i, l := range m.Settings.LoRA {
+		label := "Adapters "
+		if i > 0 {
+			label = "         "
+		}
+		fmt.Fprintf(&b, "%s %s\n", label, models.AdapterName(m.ID, l.Adapter))
 	}
 	switch sp := m.Settings.Speculative; {
 	case sp.DraftModel != "":
@@ -814,7 +868,7 @@ func draftChoices(list []client.Model, target string, types []string, current st
 	out := []huh.Option[string]{huh.NewOption("None", "")}
 	simple := slices.Contains(types, "draft-simple")
 	for _, o := range list {
-		if o.ID == target || o.Settings.Embedding {
+		if o.ID == target || o.Settings.Embedding || o.Adapter {
 			continue
 		}
 		switch {

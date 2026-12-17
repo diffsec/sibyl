@@ -19,6 +19,7 @@ func TestSettingsFormRoundTrip(t *testing.T) {
 		MoE:         models.MoE{CPULayers: models.AllLayers, CacheMiB: 8192},
 		Args:        []string{"--batch-size=2048"},
 		Reasoning:   &models.Reasoning{Var: "reasoning_effort", Value: "high"},
+		LoRA:        []models.LoRA{{Adapter: "agent"}, {Adapter: "concise", Scale: 0.5}},
 	}
 	out, err := FromSettings(in).Settings()
 	if err != nil {
@@ -48,6 +49,12 @@ func TestSettingsFormEmptyAndErrors(t *testing.T) {
 	}
 	if _, err := (Form{MoELayers: "most"}).Settings(); err == nil {
 		t.Error("want an error for experts in system RAM that is not all or a number")
+	}
+	if _, err := (Form{Adapters: []string{"agent"}, AdapterScales: map[string]string{"agent": "strong"}}).Settings(); err == nil {
+		t.Error("want an error for an adapter scale that is not a number")
+	}
+	if out, err := (Form{Adapters: []string{"agent"}, AdapterScales: map[string]string{"agent": " "}}).Settings(); err != nil || out.LoRA[0].Scale != 0 {
+		t.Errorf("an empty adapter scale = %+v, %v, want 0, which means 1", out.LoRA, err)
 	}
 	// A draft model without a speculative type is dropped, and "none" is not a type.
 	out, _ = Form{SpecTypes: []string{"none"}, DraftModel: "x"}.Settings()

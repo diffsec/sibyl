@@ -64,6 +64,9 @@ func (v *modelsView) loadAction(m client.Model, load bool) tea.Cmd {
 	if m.Drafter {
 		return note(false, "%s is a drafter; it loads with the model that uses it", m.ID)
 	}
+	if m.Adapter {
+		return note(false, "%s is an adapter; it loads with the model that uses it", m.ID)
+	}
 	id := m.ID
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)

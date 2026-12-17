@@ -57,6 +57,42 @@ If you already have a companion and manage the files yourself, put it alongside 
 
 Select the local model in Open WebUI and attach a picture to a chat message. With the OpenAI-compatible API, send an `image_url` content part with a `data:image/png;base64,…` URL alongside your text. An image uses context tokens as well as memory for the image encoder. A router profile with a `has_images` rule can send pictures to a different model; use a local-only client to keep them on the host.
 
+## Speech and transcription models
+
+Sibyl serves llama.cpp voice models through the OpenAI audio routes. A speech model turns text into audio at `/v1/audio/speech`. A transcription model turns audio into text at `/v1/audio/transcriptions`. These models ran on the test host with llama.cpp `b13082`:
+
+| Model | Kind | Repository | Peak VRAM at its default context |
+|---|---|---|---|
+| VoxCPM2 | speech | `ggml-org/VoxCPM2-GGUF` | 6.8 GiB |
+| Chatterbox Turbo | speech | `ggml-org/chatterbox-turbo-GGUF` | 2.7 GiB |
+| Fish Audio S2 Pro | speech | `ggml-org/s2-pro-GGUF` | 8.8 GiB |
+| Qwen3-ASR 1.7B | transcription | `ggml-org/Qwen3-ASR-1.7B-GGUF` | 3.9 GiB |
+
+The license of Fish Audio S2 Pro does not allow commercial use.
+
+Download the model and its `mmproj` file into one folder. The `mmproj` file holds the audio weights, and Sibyl reads the kind of the model from it. The Models screen shows `speech` or `transcription` next to the model.
+
+A voice model runs on one GPU, the last selected GPU unless its layout names another. It runs in place of the chat models that are pinned to that GPU, and a model that spans the GPUs stops it. A speech model gets 4,096 tokens of context and a transcription model gets 8,192, unless its settings give a context size. Image input, drafters, adapters and reasoning do not apply to a voice model, and it cannot be an embedding model. The Ollama API does not list voice models.
+
+Make speech:
+
+```bash
+curl --cacert sibyl-ca.crt -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+  https://<address>:8443/v1/audio/speech -o reply.wav \
+  -d '{"model":"<speech model id>","input":"Hello from Sibyl."}'
+```
+
+Add `"stream_format":"audio"` to the body to get the audio as the model makes it. On the test host, the first audio arrived in 0.05 to 0.16 s.
+
+Transcribe a file:
+
+```bash
+curl --cacert sibyl-ca.crt -H "Authorization: Bearer $KEY" \
+  https://<address>:8443/v1/audio/transcriptions -F model=<transcription model id> -F file=@reply.wav
+```
+
+The first request to a voice model loads it, which took 1 to 4 s on the test host.
+
 ## Download a gated or private model
 
 A gated model needs a Hugging Face account that accepted the model's terms. A private model needs an account that can read it.
@@ -137,6 +173,34 @@ A drafter is a small model that is trained to draft tokens for one model, such a
 5. Read the result. It gives the speed without and with the drafter, and how many drafted tokens the model kept. If the drafter makes the model faster, turn it on.
 
 The drafter's weights use GPU memory, so the automatic context of its model gets shorter when you turn it on.
+
+### LoRA adapters
+
+A LoRA adapter is a small file of weight changes that is trained for one model. For example, an adapter can teach a model the tools and the prompt format of one agent harness, such as Pi or Hermes Agent. llama-server loads each adapter with its model, and the adapter stays off until a request names it. One loaded model can then serve several harnesses, each with its own adapter, and no reload is necessary.
+
+Sibyl loads GGUF adapters only. A repository with PEFT files, such as `adapter_model.safetensors`, needs a conversion first. The GGUF-my-LoRA Space on Hugging Face (`ggml-org/gguf-my-lora`) and llama.cpp's `convert_lora_to_gguf.py` do the conversion.
+
+#### Find an adapter
+
+1. On the Models screen, select a model and press `A`. In the web console, choose Adapters on the Models page.
+2. Sibyl searches Hugging Face for GGUF repositories whose card names the model, or a model that it was made from, as the base of an adapter. "agent harness" marks a repository with the `harness-adapter` tag. An adapter "for the base model" was trained for a model further up, and it can work less well on a finetune.
+3. Choose an adapter. If it is not installed, choose a file to download. The smallest file is the default, because some repositories also hold full models with the adapter merged in. When the download finishes, open the adapter list again.
+4. Choose the installed adapter. Sibyl adds it to the model's adapters and applies the configuration.
+
+An adapter file with a general name, such as `adapter.gguf`, takes the name of its repository. For example, `adapter.gguf` from `AtomicChat/Qwen4-35B-A3B-Pi-LoRA` becomes the model ID `qwen4-35b-a3b-pi-lora-adapter`.
+
+#### Call a model with an adapter
+
+A client asks for `<model>+<adapter>`, for example `qwen4-35b-a3b+qwen4-35b-a3b-pi-lora-adapter`. A preset can follow, as in `<model>+<adapter>:coding`. A request for the model alone runs without an adapter. `GET /v1/models` and the Ollama model list name each model and adapter pair. The model list in the TUI and the web console shows the name to call under each adapter.
+
+The LoRA adapters section of the model settings form lists the installed adapters for the model's architecture. Tick an adapter to load it with the model. The scale multiplies the adapter's change. It goes from 0 to 4, and empty means 1.
+
+- Sibyl compares each adapter with the model file before it saves the settings. The architecture and the shape of every adapter tensor must match, because llama.cpp refuses to load the model with an adapter that does not match.
+- If you delete an adapter, or a new model file no longer matches it, Sibyl drops the adapter and reports an issue. The model keeps running without it.
+- A model can load 8 adapters at most.
+- llama-server does not batch requests that use different adapters together. Traffic that mixes adapters is slower than traffic for one adapter.
+- Edge0 models, Strata packs and embedding models cannot load adapters.
+- The adapters use GPU memory, so the automatic context of the model gets shorter when you add one.
 
 ### Mixture of Experts models
 

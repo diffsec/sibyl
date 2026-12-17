@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -29,6 +30,7 @@ var settingsSections = []settingsSection{
 	{"Sampling defaults", []string{"Preset", "Temperature", "TopK", "TopP", "MinP", "RepeatPenalty", "PresencePenalty"}},
 	{"Reasoning", []string{"Reasoning"}},
 	{"Speculative decoding", []string{"SpecTypes", "DraftModel", "DraftMax", "DraftMin", "NgramModMin", "NgramModMax"}},
+	{"LoRA adapters", []string{"Adapters"}},
 	{"Advanced", []string{"Args"}},
 }
 
@@ -40,9 +42,10 @@ var engineSections = []settingsSection{
 }
 
 // visibleSections returns the sections that the form shows for m. The
-// form hides the experts group for a dense model, and the reasoning group
-// for a template with no reasoning control.
-func visibleSections(m client.Model) []settingsSection {
+// form hides the experts group for a dense model, the reasoning group for
+// a template with no reasoning control, and the adapters group when no
+// installed adapter suits the model. list is every installed model.
+func visibleSections(m client.Model, list []client.Model) []settingsSection {
 	if m.Engine != "" {
 		return engineSections
 	}
@@ -55,6 +58,10 @@ func visibleSections(m client.Model) []settingsSection {
 			}
 		case "Reasoning":
 			if m.Meta == nil || m.Meta.Reasoning == nil {
+				continue
+			}
+		case "LoRA adapters":
+			if len(client.AdapterChoices(list, m)) == 0 {
 				continue
 			}
 		}
@@ -155,5 +162,7 @@ func gotoSection(form *huh.Form, secs []settingsSection, target int) tea.Cmd {
 // copySettings returns a deep copy, so later edits do not change it.
 func copySettings(f settingsForm) settingsForm {
 	f.SpecTypes = slices.Clone(f.SpecTypes)
+	f.Adapters = slices.Clone(f.Adapters)
+	f.AdapterScales = maps.Clone(f.AdapterScales)
 	return f
 }

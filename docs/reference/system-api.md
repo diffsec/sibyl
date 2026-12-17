@@ -145,9 +145,10 @@ A value that does not fit the variant or the detected GPUs returns `422`.
 | `DELETE /models/{id}/optimize` | None | `202` | Cancels the run. The tool that runs on the host finishes first. |
 | `POST /models/{id}/optimize/apply` | `{"backend": true}` or `false` | The apply result | Writes the recommended settings. With `backend` true, it also switches the backend when the run found a faster one. If the running image holds that backend's build, only this model switches, through its `backend` setting. Otherwise the hardware backend changes, for every model. `409` if the settings did not load at the model's context. |
 | `GET /running` | None | The running models | The models that llama-swap runs, the loads that wait, and the last failed load of each model. `502` when llama-swap does not answer. |
-| `POST /models/{id}/load` | None | `202`, `{"status": "loading"}` | Starts the model in the background, through llama-swap. llama-swap first stops the models that cannot run with it. `409` while the model is loading, `422` for a drafter, and `422` when the host lacks the free system RAM needed for Edge0, a Strata PLE table or the Strata image reader. |
-| `POST /models/{id}/unload` | None | `{"status": "unloaded"}` | Stops the model. `422` for a drafter, which stops with its model. |
+| `POST /models/{id}/load` | None | `202`, `{"status": "loading"}` | Starts the model in the background, through llama-swap. llama-swap first stops the models that cannot run with it. `409` while the model is loading, `422` for a drafter or a LoRA adapter, and `422` when the host lacks the free system RAM needed for Edge0, a Strata PLE table or the Strata image reader. |
+| `POST /models/{id}/unload` | None | `{"status": "unloaded"}` | Stops the model. `422` for a drafter or a LoRA adapter, which stops with its model. |
 | `GET /models/{id}/drafters?refresh=1` | None | The drafter search | Searches Hugging Face for DFlash and EAGLE-3 drafters of the model. A search is cached for 6 hours. `refresh=1` skips the cache. `422` for a drafter, `502` when Hugging Face fails. |
+| `GET /models/{id}/adapters?refresh=1` | None | The adapter search | Searches Hugging Face for GGUF LoRA adapters of the model and of the models that it was made from. A search is cached for 6 hours. `refresh=1` skips the cache. `422` for a drafter, an adapter, or an Edge0 or Strata model, `502` when Hugging Face fails. |
 | `POST /models/{id}/drafter-test` | The `speculative` settings to try | `202`, `{"status": "running"}` | Measures the model without and with the drafter, then restores the model's `speculative` settings. It unloads the running models. `409` while another test runs. |
 | `GET /models/{id}/drafter-test` | None | The drafter test | The progress or the result of the last drafter test. `404` if no test ran. |
 
@@ -164,14 +165,20 @@ Each model in `GET /models` has these fields:
 | `benchmark` | The last benchmark, if one ran |
 | `drafter` | `true` for a DFlash or EAGLE-3 drafter. llama-swap, the router and the Ollama list do not serve it, and it has no `fit`. |
 | `drafters` | The number of drafters on Hugging Face, from the last search. Missing until a search finishes. `GET /models` starts the searches in the background. |
+| `kind` | `speech` or `transcription` for a voice model, which Sibyl reads from its `mmproj` file. Missing for a chat or embedding model. A voice model has no `fit`, and it reports `vision` as `false`. |
+| `adapter` | `true` for a GGUF file with `general.type` `adapter`. llama-swap, the router and the Ollama list do not serve it alone, and it has no `fit` and no settings. `meta.adapter` gives its `type`, its `alpha`, and `alora` for an activated LoRA. |
 
-The settings body of `PUT /models/{id}` has these fields: `layout`, `ctx_size`, `embedding`, `hidden`, `vision`, `sampling`, `speculative`, `kv_cache`, `moe`, `fit`, `preset`, `reasoning`, `parallel`, `tensor_split`, `batch`, `ubatch`, `split_mode`, `backend` and `args`. [Configuration](configuration.md) describes each field and its range. The route returns `404` for a model that is not installed. It returns `422` in these cases:
+The settings body of `PUT /models/{id}` has these fields: `layout`, `ctx_size`, `embedding`, `hidden`, `vision`, `sampling`, `speculative`, `kv_cache`, `moe`, `fit`, `preset`, `reasoning`, `parallel`, `tensor_split`, `batch`, `ubatch`, `split_mode`, `backend`, `lora` and `args`. [Configuration](configuration.md) describes each field and its range. The route returns `404` for a model that is not installed. It returns `422` in these cases:
 
 - A value is out of range.
-- `vision` is `true` without a matching companion, or for an embedding model or a drafter.
+- `vision` is `true` without a matching companion, or for an embedding model, a drafter or a voice model.
+- `embedding` is `true` for a voice model.
 - `moe` is set, but the model file has no experts.
 - `reasoning` does not match what the model's chat template reads.
-- `speculative.draft_model` names the model itself, or a model that is not installed.
+- `speculative.draft_model` names the model itself, a model that is not installed, or a LoRA adapter.
+- The model is a LoRA adapter. An adapter has no settings of its own.
+- A `lora` entry names an adapter that is not installed, a file that is not a LoRA adapter, or an adapter whose architecture or tensor shapes do not match the model. The error names the entry, as in `lora qwen-pi: ...`.
+- `lora` is set on an Edge0 or Strata model, a drafter, or an embedding model.
 - An extra argument in `args` does not match `^[A-Za-z0-9_.,:=/+-]+$`, or sets a flag that Sibyl sets, such as `--model`, `--port` or `--device`.
 
 The benchmark state has these fields:
@@ -196,6 +203,8 @@ The drafter search has these fields:
 | `searched` | The time of the search |
 
 `match` is `model` when the drafter's card names the source or the repository one step above it, and `base` for a model further up. `installed` is the ID of the installed model that came from the drafter's repository.
+
+The adapter search has the fields `model`, `source`, `lineage` and `searched` of the drafter search. `adapters` lists each repository: `repo`, `base`, `depth`, `downloads`, `likes`, `harness`, `match` and `installed`. `harness` is `true` for a repository with the `harness-adapter` tag. `match` and `installed` have the same meaning as in the drafter search.
 
 The drafter test has these fields: `status` (`running`, `done` or `failed`), `updated`, `speculative`, `without` and `with`, `speedup` and `error`. `without` and `with` each have `tokens_per_second`, `tokens`, `drafted` and `accepted`. `speedup` is `with` over `without`.
 

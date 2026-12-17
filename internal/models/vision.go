@@ -22,14 +22,16 @@ func StrataVisionFiles(family string) []string {
 // CanInstallVision excludes models that cannot accept images and models
 // that already have a companion, even when the operator switched it off.
 func (m Model) CanInstallVision(s Settings) bool {
-	return m.VisionPath == "" && !m.Drafter && !s.Embedding &&
+	return m.VisionPath == "" && !m.Drafter && !m.Voice() && !s.Embedding &&
 		(m.Engine == "" || m.Engine == EngineStrata && len(StrataVisionFiles(m.Family)) > 0)
 }
 
 // VisionEnabled reports whether the local server will load the image weights.
-// Without a setting, finding a matching companion enables image input.
+// Without a setting, finding a matching companion enables image input. The
+// projector of a voice model holds its audio weights, not image weights, and
+// the model always loads it.
 func (m Model) VisionEnabled(s Settings) bool {
-	return m.VisionPath != "" && !m.Drafter && !s.Embedding && (s.Vision == nil || *s.Vision)
+	return m.VisionPath != "" && !m.Drafter && !m.Voice() && !s.Embedding && (s.Vision == nil || *s.Vision)
 }
 
 // VisionWeights is the extra GPU weight budget, separate from the language

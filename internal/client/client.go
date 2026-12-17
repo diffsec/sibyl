@@ -138,7 +138,7 @@ type Model struct {
 
 // VisionAvailable reports whether this chat model has a matching companion.
 func (m Model) VisionAvailable() bool {
-	return m.VisionPath != "" && !m.Drafter && !m.Settings.Embedding &&
+	return m.VisionPath != "" && !m.Part() && !m.Voice() && !m.Settings.Embedding &&
 		(m.Engine == "" || m.Engine == models.EngineStrata)
 }
 
@@ -155,6 +155,10 @@ func (m Model) VisionStatus() string {
 		return "Image input unavailable for embedding models"
 	case m.Drafter:
 		return "Image input unavailable for drafters"
+	case m.Adapter:
+		return "Image input follows the model that loads the adapter"
+	case m.Voice():
+		return "Image input unavailable for " + m.Kind + " models"
 	case !m.VisionAvailable():
 		return "Image input unavailable: no matching companion"
 	case m.VisionEnabled(m.Settings):
@@ -167,21 +171,25 @@ func (m Model) VisionStatus() string {
 	}
 }
 
-// OrderWithDrafters puts each drafter right after the first model that
-// uses it, and the unused drafters last.
-func OrderWithDrafters(list []Model) []Model {
-	used := map[string]string{} // drafter ID -> target ID
+// OrderWithParts puts each drafter and each adapter right after the first
+// model that uses it, and the unused ones last.
+func OrderWithParts(list []Model) []Model {
+	used := map[string]string{} // part ID -> target ID
+	use := func(part, target string) {
+		if _, ok := used[part]; !ok && part != "" {
+			used[part] = target
+		}
+	}
 	for _, m := range list {
-		if d := m.Settings.Speculative.DraftModel; d != "" {
-			if _, ok := used[d]; !ok {
-				used[d] = m.ID
-			}
+		use(m.Settings.Speculative.DraftModel, m.ID)
+		for _, l := range m.Settings.LoRA {
+			use(l.Adapter, m.ID)
 		}
 	}
 	byTarget := map[string][]Model{}
 	var out, unused []Model
 	for _, m := range list {
-		if !m.Drafter {
+		if !m.Part() {
 			continue
 		}
 		if t := used[m.ID]; t != "" {
@@ -191,12 +199,44 @@ func OrderWithDrafters(list []Model) []Model {
 		}
 	}
 	for _, m := range list {
-		if !m.Drafter {
+		if !m.Part() {
 			out = append(out, m)
 			out = append(out, byTarget[m.ID]...)
 		}
 	}
 	return append(out, unused...)
+}
+
+// PartUser is the first model that uses the drafter or the adapter part,
+// or "".
+func PartUser(part Model, list []Model) string {
+	for _, o := range list {
+		if part.Drafter && o.Settings.Speculative.DraftModel == part.ID {
+			return o.ID
+		}
+		if part.Adapter && slices.ContainsFunc(o.Settings.LoRA, func(l models.LoRA) bool { return l.Adapter == part.ID }) {
+			return o.ID
+		}
+	}
+	return ""
+}
+
+// AdapterChoices are the installed adapters that model m can load: those
+// for the architecture of its file, and those that it lists already. The
+// System API checks the tensors when the settings are saved.
+func AdapterChoices(list []Model, m Model) []Model {
+	var out []Model
+	for _, o := range list {
+		if !o.Adapter {
+			continue
+		}
+		listed := slices.ContainsFunc(m.Settings.LoRA, func(l models.LoRA) bool { return l.Adapter == o.ID })
+		sameArch := m.Meta != nil && o.Meta != nil && m.Meta.Architecture == o.Meta.Architecture
+		if listed || (sameArch && m.Engine == "") {
+			out = append(out, o)
+		}
+	}
+	return out
 }
 
 // Drafter is one drafter that the finder offers for a model. Match is
@@ -213,6 +253,22 @@ type Drafters struct {
 	Model    string    `json:"model"`
 	Source   string    `json:"source,omitempty"`
 	Drafters []Drafter `json:"drafters"`
+}
+
+// Adapter is one LoRA adapter repository that the finder offers for a
+// model. Match is "model" for an adapter made for the model, and "base"
+// for one made for a model further up its base_model line.
+type Adapter struct {
+	hf.Adapter
+	Match     string `json:"match"`
+	Installed string `json:"installed,omitempty"`
+}
+
+// Adapters is the adapter search for one model.
+type Adapters struct {
+	Model    string    `json:"model"`
+	Source   string    `json:"source,omitempty"`
+	Adapters []Adapter `json:"adapters"`
 }
 
 // SpeedSample is one side of a drafter test.
@@ -415,6 +471,16 @@ func (c *Client) FindDrafters(ctx context.Context, id string, refresh bool) (Dra
 		p += "?refresh=1"
 	}
 	return d, c.do(ctx, http.MethodGet, p, nil, &d)
+}
+
+// FindAdapters searches Hugging Face for LoRA adapters of a model.
+func (c *Client) FindAdapters(ctx context.Context, id string, refresh bool) (Adapters, error) {
+	var a Adapters
+	p := "/models/" + url.PathEscape(id) + "/adapters"
+	if refresh {
+		p += "?refresh=1"
+	}
+	return a, c.do(ctx, http.MethodGet, p, nil, &a)
 }
 
 // StartDrafterTest measures a model without and with the drafter in spec.

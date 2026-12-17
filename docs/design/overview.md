@@ -369,6 +369,7 @@ Each model has typed settings in `models.yaml`. The System API checks every valu
 | `tensor_split` | `--tensor-split` | The share of the layers on each GPU of a spanning model |
 | `backend` | The `llama-server` build | `hip` or `vulkan` on the HIP image. Empty uses the hardware backend. |
 | `reasoning` | `--chat-template-kwargs` | A value of the variable that the model's chat template reads |
+| `lora` | `--lora`, then `--lora-init-without-apply` | Up to 8 installed LoRA adapters, each with a scale from 0 to 4. See [LoRA adapters](#lora-adapters). |
 
 The flag names and the `--spec-type` values come from llama.cpp b11889, and llama.cpp b13082 still takes each of them. A llama.cpp upgrade must recheck them, because llama.cpp renames speculative flags between releases.
 
@@ -403,6 +404,20 @@ The drafter shares the target's GPUs. The fit takes its GPU weights and `DraftOv
 A hybrid model such as qwen35 keeps a recurrent state for each sequence in its recurrent layers, as well as a KV cache in its attention layers. The state does not grow with the context. Each recurrent layer keeps (`ssm.conv_kernel` - 1) x (`ssm.inner_size` + 2 x `ssm.group_count` x `ssm.state_size`) f32 elements of convolution state and `ssm.state_size` x `ssm.inner_size` of SSM state (`Meta.RecurrentElems`). llama-server runs 4 sequences when `--parallel` is not set. The draft types `draft-mtp`, `draft-eagle3`, `draft-dflash` and `draft-dspark` keep `draft_max` more copies of each state, so that a rejected draft can be undone (`need_n_rs_seq` in llama.cpp `common/common.h`, 3 by default). The fit takes the state off the budget and reports it as `recurrent_bytes`.
 
 On Qwen3.8-27B (48 recurrent layers), the state is 598 MiB with 4 sequences, and 4,788 MiB with DFlash at `draft_max` 7. llama-server logged "R (f32): 180.00 MiB, S (f32): 4608.00 MiB" for the second case. Before the fit counted the state and the drafter's overhead, it gave the model 217,088 tokens with the drafter, and the load failed with `cudaMalloc failed: out of memory`. It now gives 131,072 tokens and a split of 20644,20007. With the embedding model also loaded, the GPUs then had 1,768 and 1,166 MiB free, and generation ran at 91.8 tokens per second.
+
+### LoRA adapters
+
+A LoRA adapter is a GGUF file with `general.type` `adapter` and `adapter.type` `lora`. It holds a pair of small matrices, `<tensor>.lora_a` and `<tensor>.lora_b`, for each base tensor that it changes. The System API marks such a file as an adapter (`Model.Adapter`). Like a drafter, it is a part of another model, so llama-swap, the router and the Ollama list do not serve it alone.
+
+A model's `lora` settings list its adapters. The generator gives llama-server one `--lora <path>` for each adapter, in the order of the list, and then `--lora-init-without-apply`, so every adapter starts at scale 0. llama-server in b13082 reads a request's `lora` field, `[{"id": N, "scale": S}]`, and runs each adapter that the field leaves out at 0. The System API writes each adapter's position and scale to the router's `models.json`. The router turns a request for `<model>+<adapter>` into that field. One loaded model can therefore serve each agent harness with its own adapter, and no reload is necessary. llama-server does not batch together requests with different adapters.
+
+`--lora` splits its value at commas, and a quote or a space breaks the llama-swap command line. The generator drops all the adapters of a model if one path has such a character, if one adapter is missing, or if the model runs on an engine other than llama.cpp. It drops all of them so that a position in `models.json` never points at the wrong adapter.
+
+llama.cpp refuses to load a model with an adapter that does not match it (`llama_adapter_lora_init_impl` in `src/llama-adapter.cpp`), and a failed load takes the whole model down. `Meta.CheckLoRA` (`internal/models/lora.go`) runs the same checks from the file headers before a save. The architectures must be equal. Each tensor name must end in `.lora_a` or `.lora_b`, and each pair must be complete. The shapes must match the base tensor, with `token_embd` the other way round. `PUT /models/{id}` refuses an adapter that fails a check with `422`. The configuration drops an adapter that fails later, for example after the model file changes, and reports an issue.
+
+The finder (`GET /models/{id}/adapters`, `internal/api/lora.go`) follows the model's lineage like the drafter finder. For each repository, it asks Hugging Face for GGUF repositories with `base_model:adapter:<repo>`, most downloaded first. Hugging Face takes this relation from the card's `base_model_relation`, which the author sets. Some of these repositories also hold full models with the adapter merged in, so `general.type` in the downloaded file decides. A repository with the `harness-adapter` tag holds an adapter that was trained inside an agent harness, such as Pi or Hermes Agent.
+
+The adapters share the model's GPUs. The fit takes their GPU weights off the budget and reports the sum as `adapter_bytes`.
 
 ### Context size and memory estimate
 
