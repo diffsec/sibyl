@@ -17,6 +17,10 @@ func contextNote(m client.Model, f *settingsForm, hw hardware.Config, gpus []gpu
 	if m.Engine != "" {
 		return engineContextNote(m, f)
 	}
+	if m.Voice() {
+		return fmt.Sprintf("Tokens. Empty uses %s tokens. A %s model gets no automatic fit, because a larger context costs memory and gives it nothing.",
+			thousands(models.VoiceContext(m.Kind)), m.Kind)
+	}
 	if m.Meta == nil || m.Meta.ContextLength == 0 {
 		return "Tokens. The model file gives no native context, so the memory cost is unknown."
 	}

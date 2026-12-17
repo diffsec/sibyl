@@ -41,6 +41,7 @@ These pages are for contributors. They explain how Sibyl works and why.
 | [Web console](design/web-console.md) | The web console, its sign-in and its security |
 | [Inference optimizer](design/optimizer.md) | The measured search for faster llama.cpp settings, and the optional LLM advisor |
 | [Diagnostics](design/diagnostics.md) | The watchdog, metrics, incidents, opt-in upload and the fleet service plan |
+| [Model stacks](design/model-stacks.md) | Voice models next to a chat model, loaded and fitted as one stack under one name |
 | [Development](development.md) | Building, testing, CI, releases and testing on hardware |
 
 ## Legal

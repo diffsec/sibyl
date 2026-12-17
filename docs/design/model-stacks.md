@@ -1,0 +1,239 @@
+# Model stacks design
+
+This document is the plan for model stacks: named sets of models that stay loaded together, such as a chat model with its voice models. It was written on 2026-12-17. Nothing in it is built yet.
+
+Every setting in this document is configurable from the TUI Models screen and from the web console. Both of them change the configuration through the System API, so the two front ends cannot drift apart.
+
+## Purpose and limits
+
+Today Sibyl keeps one kind of companion next to a chat model: the embedding models. The llama-swap matrix allows one chat model per GPU, or one spanning model, and every embedding model with either (`matrix` in `internal/llamaswap/generate.go`). The fit reserves the memory of the embedding models first, and gives the chat model the rest as context (`effectiveAll` in `internal/api/api.go`).
+
+A voice model does not fit this shape. If a client asks for speech, llama-swap evicts the chat model, because no set holds both. The fit also leaves no free VRAM, because it fills the free memory with context. For example, `qwen4-35b-a3b-q8_0` gets 176,128 tokens, and the two cards are then full.
+
+An agent such as Hermes needs a chat model, a speech model and a transcription model at the same time. A spoken reply that first evicts the chat model takes tens of seconds, and the next chat turn reloads the chat model.
+
+Goals:
+
+- One name for a set of models, such as `hermes`. A client sends chat, speech and transcription requests to that name.
+- Every member of a stack stays loaded while the stack is in use. A request to one member never evicts another member.
+- The fit reserves the memory of the voice models first, and the chat model gets the rest as context.
+- A stack can hold more than one speech model, for example a voice-design model and an expressive model.
+- A stack can use a Strata chat model, with a fit from a measurement.
+
+Limits:
+
+- A stack reserves its memory while it is loaded. Another chat model that needs the same GPUs evicts the whole stack.
+- The voice models run in llama.cpp. A voice model that llama.cpp cannot run, such as Caramel-2, is out of scope.
+- The fit of a voice model comes from a measurement on the host. Until the measurement runs, the System API uses an estimate, which can be wrong for the audio decoders.
+
+## Voice models in llama.cpp
+
+The llama.cpp build that Sibyl pins, `b13082` (`containers/llama-swap/Containerfile.hip`), serves speech and transcription. `llama-server` registers `/v1/audio/speech`, `/tts` and `/v1/audio/transcriptions` (`tools/server/server.cpp`, lines 201 to 205 at `b13082`). llama-swap v266 proxies `/v1/audio/speech`, `/v1/audio/transcriptions` and `/v1/audio/voices` by the `model` field (its README at `v266`). The router already passes every other `/v1/` request to llama-swap unchanged (`s.passthrough` in `internal/router/server.go`).
+
+A voice model is a GGUF file with a projector, like a vision model. The same image, the same llama-swap entries and the same HIP and Vulkan builds run it. Sibyl needs no new engine and no new container.
+
+### Speech models
+
+The sizes are the `Q8_0` files of the `ggml-org` repositories on Hugging Face, with the projector in the type that the repository ships. The licenses are those of the source models.
+
+| Model | Weights and projector | License | Voices | Expressive control |
+|---|---|---|---|---|
+| VoxCPM2 (2B) | 1.56 GB + 2.00 GB | Apache 2.0 | A voice designed from a description, such as `(A calm male narrator)`, or cloned from a clip with no transcript | Tone, emotion and pace through the description. 48 kHz output |
+| Chatterbox Turbo (350M) | 0.48 GB + 0.55 GB | MIT | One built-in voice, or cloned from a clip | Tags such as `[laugh]`, `[cough]` and `[chuckle]`, per its model card. English only |
+| Fish Audio S2 Pro (4B) | 4.29 GB + 2.04 GB | Fish Audio Research License, non-commercial only | Speaker tags `<\|speaker:0\|>`, `<\|speaker:1\|>`, and cloning | Inline `[laughing]`, `[whisper]` and `[pause]` |
+| ZONOS3 Mini (800M, 100M active) | 0.85 GB + 1.14 GB | Apache 2.0 | Predefined voices, or cloned from a clip | Speaking rate and loudness |
+| Qwen3-TTS 1.7B Base | 1.84 GB + 0.44 GB | Apache 2.0 | Cloned from a clip, with or without its transcript | None in llama.cpp |
+
+The parameters of each model are in `docs/multimodal/tts.md` of llama.cpp.
+
+Caramel-2 has six tones, pauses, hesitations, laughs and two voices. Of the models above, Fish Audio S2 Pro has the nearest set of controls, but its license allows non-commercial use only. Chatterbox Turbo has the laugh tags with an MIT license, in English only. VoxCPM2 has no inline tags, but it designs a voice and its tone from a description, with an Apache 2.0 license.
+
+Caramel-2 itself runs only in MLX on Apple Silicon. Its model card says that nobody has tested it on other hardware, and that a port means rewriting the MLX parts in PyTorch. A port to llama.cpp, or a PyTorch engine with ROCm, is a separate project.
+
+Three more Apache 2.0 models have inline emotion tags, but llama.cpp does not list them. They are Dia2 (1B and 2B, dialogue), Maya1 (3B, more than 20 emotion tags) and Orpheus (3B). Each one needs an engine of its own.
+
+### Transcription models
+
+| Model | Weights and projector | License | Route |
+|---|---|---|---|
+| Qwen3-ASR 0.6B | 0.80 GB + 0.21 GB | Apache 2.0 | `/v1/audio/transcriptions`, and realtime transcription on `/v1/realtime` |
+| Qwen3-ASR 1.7B | 2.16 GB + 0.35 GB | Apache 2.0 | The same |
+
+The first stack for Hermes is VoxCPM2 and Fish Audio S2 Pro for speech, and Qwen3-ASR 1.7B for transcription. On HIP they take 19.5 GiB at their peaks (see [Measurements](#measurements)). Chatterbox Turbo in place of S2 Pro takes 13.4 GiB.
+
+### Measurements
+
+These figures come from the test host on 2026-12-17: two RX 7900 XTX cards, the image `sibyl-llama-swap:sha-0e3012d-hip`, and llama.cpp `b13082` (commit `5c28615`). Each model ran alone on one card in `llama-server`, with `--n-gpu-layers all` and the `Q8_0` files above. The VRAM is the peak of `mem_info_vram_used` in sysfs while the model generated, minus the idle card. The test script is `voice-test.sh`, outside the repository.
+
+| Model | Backend | Peak VRAM at `-c 4096` | Peak VRAM at the default context | One clip of 5 to 8 s took | First audio, streamed, at the default context |
+|---|---|---|---|---|---|
+| VoxCPM2 | HIP | 6.8 GiB | 7.5 GiB | 1.31 s (0.25 of real time) | 0.07 s |
+| VoxCPM2 | Vulkan | 7.9 GiB | 8.7 GiB | 1.82 s (0.36) | 0.09 s |
+| Chatterbox Turbo | HIP | 2.7 GiB | 3.1 GiB | 1.26 s (0.16) | 0.15 s |
+| Chatterbox Turbo | Vulkan | 2.4 GiB | 2.8 GiB | 0.96 s (0.15) | 0.16 s |
+| Fish Audio S2 Pro | HIP | 8.8 GiB | 12.8 GiB | 3.68 s (0.54) | 0.05 s |
+| Fish Audio S2 Pro | Vulkan | 9.3 GiB | 13.3 GiB | 3.50 s (0.53) | 0.06 s |
+| Qwen3-ASR 1.7B, `-c 8192` | HIP | 3.9 GiB | Not measured | Not measured | Not applicable |
+
+- Every model loaded in 4 s or less, on both backends.
+- Qwen3-ASR transcribed every clip with the right words. It wrote "Sybil" for "Sibyl" in the VoxCPM2 and Chatterbox clips.
+- Chatterbox spoke the "um" in the prompt on HIP. The `[chuckle]` and `[laughing]` tags were not spoken as words, but nobody listened to the clips yet.
+- The default context costs 4 GiB more for S2 Pro. A stack must set a small context for each voice member.
+
+## Stacks
+
+A stack has a name, one chat model, and its voice members. Each member is an installed model.
+
+```yaml
+# /var/lib/sibyl/config/stacks.yaml
+stacks:
+  hermes:
+    chat: inkling-2-mini-strata--inkling-2-mini-sq-20
+    min_ctx: 64000          # the apply fails when the fit gives less
+    speech:
+      default: voxcpm2-q8_0
+      expressive: chatterbox-turbo-q8_0
+    transcription: qwen3-asr-1.7b-q8_0
+    voice_cloning: false    # see Security
+```
+
+- `chat` is required. A stack has one chat model.
+- `speech` maps a voice name to a speech model. The first name is the default.
+- `transcription` is optional.
+- `min_ctx` is optional. Hermes refuses a model with less than 64,000 tokens of context (`MINIMUM_CONTEXT_LENGTH` in `agent/model_metadata.py` of Hermes), so the Hermes stack sets it.
+- `speaker` on a speech member names a reference clip in `/var/lib/sibyl/voices/`. The member then always speaks with that voice, through `--tts-speaker-file`.
+
+A stack name must not be the ID of an installed model, `auto`, or `auto:<profile>`. The System API refuses such a name.
+
+### Model kinds
+
+The scanner lists a voice model like any GGUF model, and finds its projector as it finds a vision projector. The System API then marks the model as `speech` or `transcription` from the projector (`ProjectorKind` in `internal/models/voice.go`). A projector with `clip.has_gen_audio_encoder` makes a speech model. A projector with `clip.has_audio_encoder` and no image encoder makes a transcription model. The architecture of the model file cannot tell, because Chatterbox Turbo is `gpt2` and Fish Audio S2 Pro is `qwen3`.
+
+A speech model has no chat template and no context fit of its own. Its context is the smallest that the model card allows, and the fit treats it as a fixed reservation. A transcription model can also answer chat requests, but a stack uses it for `/v1/audio/transcriptions` only.
+
+### Fit
+
+The fit of a stack runs in three steps:
+
+1. It reserves the embedding models on their GPUs, as today.
+2. It reserves each voice member on its GPU. A voice member is pinned to one GPU, never spanned. The System API puts each one on the GPU with the most free memory after step 1.
+3. It fits the chat model in the memory that is left, with the existing per-GPU split (`effective` in `internal/api/api.go`).
+
+The reservation of a voice member is its measured memory when a measurement exists (see [Measurement](#measurement)). Otherwise it is the weights, the projector and the context, which the estimate gives as for a vision model.
+
+If the chat model gets less than `min_ctx`, the apply fails. The error names the stack, the context that fits, and the members that take the most memory.
+
+A chat model can be in more than one stack, and it can also run alone. Each use gets its own fit, because each one reserves different companions.
+
+### Measurement
+
+Strata packs have no `meta` and no `fit` (`docs/reference/system-api.md`). The audio decoders of the voice models allocate compute buffers that the estimate does not see. A measurement gives both of them a figure.
+
+`POST /models/{id}/measure` asks the host agent to load the model alone and read the VRAM in use on each GPU from sysfs. The model is loaded twice for a chat model, at two context sizes, and once for a voice model. The result is stored in `models.yaml` with the model's settings:
+
+```yaml
+inkling-2-mini-strata--inkling-2-mini-sq-20:
+  measured:
+    image_tag: sha-0e3012d
+    base_bytes: [8100000000, 13900000000]   # per GPU, at the smaller context
+    bytes_per_token: 61000                  # across all GPUs
+```
+
+The numbers above show the shape only. They are not measured values.
+
+A measurement is valid for one image tag, because a new engine build can change the memory. After an update, the fit uses the old figure with a warning until the owner runs the measurement again. A stack with a Strata chat model and no measurement cannot be applied.
+
+The measurement stops the models that llama-swap runs, like the benchmark. The TUI and the console say so before it starts.
+
+### llama-swap entries
+
+For each stack, the System API writes one llama-swap entry for each member, under an ID of the stack:
+
+| Entry | Model | Settings |
+|---|---|---|
+| `hermes.chat` | The chat model | The context from the stack fit |
+| `hermes.speech.default` | VoxCPM2 | Pinned to its GPU, with its `speaker` if set |
+| `hermes.speech.expressive` | Chatterbox Turbo | Pinned to its GPU |
+| `hermes.transcription` | Qwen3-ASR 1.7B | Pinned to its GPU |
+
+The matrix gets one set for each stack: every member entry, and every embedding model. The members of a stack get the same high evict cost as the embedding models. llama-swap then evicts a member only when another set needs its GPU.
+
+The plain entries of the same models stay, so a client can still name a model directly. A plain entry and a stack entry of the same file never run together, because no set holds both.
+
+### Loading
+
+The matrix router loads a model when a request names it. A stack must load all of its members, so that the first spoken reply does not wait for a load.
+
+- `POST /stacks/{name}/load` loads every member, through the same llama-swap path as `POST /models/{id}/load`.
+- A request can reach a stack member that is not loaded. The router then also asks llama-swap to load the other members in the background. The request does not wait for them.
+
+## Router
+
+The router resolves a stack name to a member entry by the path of the request:
+
+| Path | `model` in the request | Entry |
+|---|---|---|
+| `/v1/chat/completions`, `/v1/messages` | `hermes` | `hermes.chat` |
+| `/v1/audio/speech` | `hermes` | `hermes.speech.default` |
+| `/v1/audio/speech` | `hermes:expressive` | `hermes.speech.expressive` |
+| `/v1/audio/transcriptions` | `hermes` | `hermes.transcription` |
+| `/v1/audio/voices` | `hermes` | The voice names of the stack |
+
+A speech request has `model` in a JSON body. A transcription request has it as a field of a multipart form. The router rewrites the field in both, and passes the rest of the request unchanged.
+
+A stack is local by nature. The rules and the providers do not apply to a stack name, and the router records the decision as `stack`.
+
+`GET /v1/models` lists each stack that the client can use, with its voice names.
+
+## Clients
+
+- Hermes: the `hermes` stack becomes `model.default` in the Hermes configuration, with the router as its base URL. Hermes's `openai` speech provider takes a custom base URL (`config_defaults.py` of Hermes). Its transcription provider is an open item.
+- Open WebUI: the System API already sets Open WebUI's embedding configuration through its admin API. The same path can set its speech and transcription engine to the router, with a stack name.
+
+## Security
+
+`/v1/audio/speech` takes the `/tts` options of `llama-server`, which include a reference clip in `speaker_ref_b64`. Any client with a key can then clone a voice from any clip. Voice cloning makes convincing impersonation easy, so it is off by default:
+
+- `voice_cloning` on a stack, and on a router client, default `false`. The router refuses a speech request with a reference clip unless both allow it.
+- A `speaker` clip that the owner sets on a member is not a per-request clone. It is allowed with `voice_cloning: false`.
+- The reference clips in `/var/lib/sibyl/voices/` are readable by the `sibyl` user only. The System API takes a clip through `PUT /voices/{name}` and checks that it is a WAV or MP3 file of at most 60 seconds.
+- `/tts` is outside `/v1/`, so the router and Caddy never expose it.
+
+The reference implementation of Chatterbox adds Resemble AI's PerTh watermark to its audio. The llama.cpp port is not known to do the same.
+
+## System API routes
+
+| Route | Body | Response | Description |
+|---|---|---|---|
+| `GET /stacks` | None | The stacks with their fits | Each stack with its members, their GPUs and reservations, and the chat context |
+| `PUT /stacks/{name}` | The stack | The apply result | Checks the name and the members, runs the fit, and applies |
+| `DELETE /stacks/{name}` | None | The apply result | Removes the stack and its entries |
+| `POST /stacks/{name}/load` | None | `202` | Loads every member |
+| `POST /models/{id}/measure` | None | `202` | Starts a measurement |
+| `GET /models/{id}/measure` | None | The measurement job | Status and result |
+| `GET /voices`, `PUT /voices/{name}`, `DELETE /voices/{name}` | A clip for `PUT` | The clips | Reference clips for `speaker` |
+
+## TUI and web console
+
+The Models screen gets a Stacks tab. It lists each stack with a bar per GPU for the embedding models, the voice members and the chat model. It also shows the context that the chat model gets. Editing a member shows the new fit before the apply. A stack that fails `min_ctx` shows the shortfall in place of the apply button.
+
+The model list shows `speech` and `transcription` models, and a Measure action for Strata packs and voice models.
+
+## Delivery
+
+1. Make sure that `b13082` runs the voice models on HIP and on Vulkan on the test host, and record their VRAM. Done on 2026-12-17, see [Measurements](#measurements).
+2. Mark speech and transcription models in the scan, and serve each one alone through llama-swap and the router. Done on 2026-12-17. A voice model runs on one GPU in place of the chat models pinned there, with a context of 4,096 or 8,192 tokens.
+3. Add the measurement job, for Strata packs and voice models.
+4. Add `stacks.yaml`, the stack fit, the llama-swap entries and sets, and the System API routes.
+5. Add stack names, the audio rewrite, the cloning policy and the background load to the router.
+6. Add the Stacks tab to the TUI and the web console.
+7. Point Hermes at the `hermes` stack, in the `sibyl-agent` repository. Set Open WebUI's audio engine through the System API.
+
+## Open items
+
+- The quality of each voice, and whether the expressive tags work, by listening.
+- The VRAM of Qwen3-ASR with long audio, and of each speech model with a reference clip for cloning.
+- Whether streamed speech (`stream_format: audio`) passes through the router without buffering.
+- Whether Hermes's transcription provider takes a custom base URL.
+- How the Strata engines report their memory, and whether one measurement at two contexts predicts a third.
+- Whether the llama.cpp port of Chatterbox keeps the watermark.

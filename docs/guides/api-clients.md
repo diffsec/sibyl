@@ -79,7 +79,7 @@ curl --cacert sibyl-ca.crt -H "Authorization: Bearer $KEY" -H "Content-Type: app
   -d '{"model":"<model id>","messages":[{"role":"user","content":"Hello"}]}'
 ```
 
-The router serves `/v1/chat/completions`, `/v1/embeddings` and `/v1/models`. It sends any other `/v1` request to the local models.
+The router serves `/v1/chat/completions`, `/v1/embeddings` and `/v1/models`. It sends any other `/v1` request to the local models, such as `/v1/audio/speech` and `/v1/audio/transcriptions` (see [Speech and transcription models](models.md#speech-and-transcription-models)).
 
 The first request to a model loads it into GPU memory. That takes from a few seconds to a few minutes for a large model.
 

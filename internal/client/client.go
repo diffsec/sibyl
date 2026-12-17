@@ -138,7 +138,7 @@ type Model struct {
 
 // VisionAvailable reports whether this chat model has a matching companion.
 func (m Model) VisionAvailable() bool {
-	return m.VisionPath != "" && !m.Part() && !m.Settings.Embedding &&
+	return m.VisionPath != "" && !m.Part() && !m.Voice() && !m.Settings.Embedding &&
 		(m.Engine == "" || m.Engine == models.EngineStrata)
 }
 
@@ -157,6 +157,8 @@ func (m Model) VisionStatus() string {
 		return "Image input unavailable for drafters"
 	case m.Adapter:
 		return "Image input follows the model that loads the adapter"
+	case m.Voice():
+		return "Image input unavailable for " + m.Kind + " models"
 	case !m.VisionAvailable():
 		return "Image input unavailable: no matching companion"
 	case m.VisionEnabled(m.Settings):

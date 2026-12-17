@@ -10,7 +10,7 @@
     <tbody>
     {{range .Models}}{{$row := .}}
     <tr>
-      <td class="mono">{{if and .Part .User}}↳ {{end}}{{.ID}}{{if .Settings.Embedding}} <span class="muted">embedding</span>{{end}}{{if .Settings.Hidden}} <span class="muted">hidden</span>{{end}}{{with .State}} <span class="{{if eq . "ready"}}good{{else}}muted{{end}}">{{if eq . "ready"}}loaded{{else}}{{.}}{{end}}</span>{{end}}
+      <td class="mono">{{if and .Part .User}}↳ {{end}}{{.ID}}{{if .Settings.Embedding}} <span class="muted">embedding</span>{{end}}{{with .Kind}} <span class="muted">{{.}}</span>{{end}}{{if .Settings.Hidden}} <span class="muted">hidden</span>{{end}}{{with .State}} <span class="{{if eq . "ready"}}good{{else}}muted{{end}}">{{if eq . "ready"}}loaded{{else}}{{.}}{{end}}</span>{{end}}
         {{if .Drafter}}<br><span class="muted">{{with .User}}drafter for {{.}}{{else}}drafter, not used{{end}}</span>{{end}}
         {{if .Adapter}}<br><span class="muted">{{with .User}}adapter for {{.}}, called as {{.}}+{{$row.ID}}{{else}}adapter, not used{{end}}</span>{{end}}
         {{range .Settings.LoRA}}<br><span class="muted">adapter, called as {{$row.ID}}+{{.Adapter}}</span>{{end}}</td>

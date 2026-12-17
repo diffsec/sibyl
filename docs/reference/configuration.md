@@ -46,7 +46,7 @@ qwen3-32b-q4_k_m:
 | Field | Type | Allowed values | llama-server flag | Meaning |
 |---|---|---|---|---|
 | `layout` | string | `span`, or `gpu:N` | `--split-mode`, `--device` | `span` spreads the model across the selected GPUs. `gpu:N` pins it to one GPU. N is a position in the selected GPU list, so it must be less than the number of selected GPUs. Empty uses the default layout in `hardware.yaml`. |
-| `ctx_size` | integer | 0 or more | `--ctx-size` | The context size in tokens. 0 or empty lets Sibyl fit it to the GPUs. |
+| `ctx_size` | integer | 0 or more | `--ctx-size` | The context size in tokens. 0 or empty lets Sibyl fit it to the GPUs. A speech model gets 4,096 tokens and a transcription model gets 8,192. |
 | `fit` | string | `quality` (default), `context` | `--ctx-size`, `--cache-type-k`, `--cache-type-v` | What an automatic context gives up when VRAM is short. `quality` keeps the KV cache types and shortens the context. `context` tries f16, then `q8_0`, then `q4_0` to keep the native context. |
 | `embedding` | boolean | `true`, `false` | `--embedding` | Marks an embedding model. An embedding model with no `ctx_size` gets 8,192 tokens. |
 | `hidden` | boolean | `true`, `false` | none | Leaves the model out of the model lists. |
@@ -312,7 +312,8 @@ The System API writes `models.json` when it applies the configuration. Do not ed
 | `id` | string | The model ID. |
 | `context` | integer | The context size that llama-server runs the model with. With `parallel` set, it is the context of one request. |
 | `embedding` | boolean | The model is an embedding model. |
-| `presets` | map of preset to sampling | The sampling of each preset, for `<model>:<preset>` requests. Embedding models have none. |
+| `kind` | string | `speech` or `transcription` for a voice model. The router does not pick a voice model for a chat request. |
+| `presets` | map of preset to sampling | The sampling of each preset, for `<model>:<preset>` requests. Embedding and voice models have none. |
 | `adapters` | list | The LoRA adapters that the model loads: `id`, `index` (its position in the `--lora` flags) and `scale`. The router turns a `<model>+<id>` request into llama-server's `lora` field, `[{"id": index, "scale": scale}]`. |
 
 ## Environment variables

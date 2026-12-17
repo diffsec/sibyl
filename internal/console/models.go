@@ -204,7 +204,10 @@ func (c *Console) modelPage(w http.ResponseWriter, r *http.Request) {
 		head += fmt.Sprintf(" · %s · native context %d tokens", m.Meta.Architecture, m.Meta.ContextLength)
 		moe = m.Meta.ExpertCount > 0
 	}
-	if m.VisionPath != "" {
+	switch {
+	case m.Voice():
+		head += fmt.Sprintf(" · %s model · audio projector %s · installed total %s", m.Kind, gib(m.VisionSize), gib(m.InstalledBytes()))
+	case m.VisionPath != "":
 		head += fmt.Sprintf(" · vision companion %s · installed total %s", gib(m.VisionSize), gib(m.InstalledBytes()))
 	}
 	spec := slices.DeleteFunc(slices.Clone(models.SpecTypes), func(s string) bool { return s == "none" })
