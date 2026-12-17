@@ -5,7 +5,9 @@
 # too.
 #
 # Quay deletes old fedora-bootc manifests within days of the tag moving, so
-# the container images are checked daily.
+# the container images are checked daily. The Fedora pins also move every
+# day through .github/workflows/base-image.yml, because Dependabot opened no
+# pull request for their digests after 2026-11-21.
 version: 2
 updates:
   - package-ecosystem: docker
