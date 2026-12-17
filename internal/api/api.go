@@ -97,6 +97,7 @@ type cachedMeta struct {
 	size int64
 	mod  time.Time
 	meta *models.Meta
+	kind string // of a projector: models.ProjectorKind
 }
 
 // modelMeta reads the GGUF metadata of a model's first file, or returns nil
@@ -128,14 +129,43 @@ func (s *Server) modelMeta(m models.Model) *models.Meta {
 	return meta
 }
 
+// projectorKind reads the kind of voice model that a GGUF model's projector
+// makes, or "" for a model with no projector or an image projector.
+func (s *Server) projectorKind(m models.Model) string {
+	if m.Engine != "" || m.VisionPath == "" {
+		return ""
+	}
+	path := filepath.Join(m.Root(s.Paths.Models, s.Paths.Pools), m.VisionPath)
+	fi, err := os.Stat(path)
+	if err != nil {
+		return ""
+	}
+	s.metaMu.Lock()
+	defer s.metaMu.Unlock()
+	if c, ok := s.metaCache[path]; ok && c.size == fi.Size() && c.mod.Equal(fi.ModTime()) {
+		return c.kind
+	}
+	kind, err := models.ProjectorKind(path)
+	if err != nil {
+		s.Log.Warn("read projector metadata", "model", m.ID, "err", err)
+	}
+	if s.metaCache == nil {
+		s.metaCache = map[string]cachedMeta{}
+	}
+	s.metaCache[path] = cachedMeta{size: fi.Size(), mod: fi.ModTime(), kind: kind}
+	return kind
+}
+
 // scanModels lists the installed models and marks the drafters and the
-// adapters, which llama-swap, the router and the Ollama list do not serve.
+// adapters, which llama-swap, the router and the Ollama list do not serve,
+// and the speech and transcription models.
 func (s *Server) scanModels() ([]models.Model, error) {
 	installed, err := models.ScanAll(s.Paths.Models, s.Paths.Pools)
 	if err != nil {
 		return nil, err
 	}
 	for i, m := range installed {
+		installed[i].Kind = s.projectorKind(m)
 		meta := s.modelMeta(m)
 		if meta == nil {
 			continue
@@ -400,6 +430,9 @@ func (s *Server) setModel(id string, set models.Settings) (int, error) {
 	if m.Engine != "" && set.Embedding {
 		return http.StatusUnprocessableEntity, fmt.Errorf("embedding: a model of the %s engine cannot be an embedding model", m.Engine)
 	}
+	if m.Voice() && set.Embedding {
+		return http.StatusUnprocessableEntity, fmt.Errorf("embedding: a %s model cannot be an embedding model", m.Kind)
+	}
 	if set.Vision != nil && *set.Vision && !m.VisionEnabled(set) {
 		return http.StatusUnprocessableEntity, errors.New("vision: image input requires a chat model with a matching vision file")
 	}
@@ -618,6 +651,9 @@ func (s *Server) respondApply(w http.ResponseWriter) {
 // Embedding models stay loaded next to every chat model, so their memory is
 // reserved on their GPUs first, and a chat model fits in what is left.
 //
+// A voice model gets a small fixed context and no fit. It runs in place of
+// the chat models on its GPU, as a pinned chat model does.
+//
 // An adapter that cannot load is left out of the effective settings, and
 // the issues say why.
 func (s *Server) effectiveAll(installed []models.Model, settings map[string]models.Settings, hw hardware.Config,
@@ -658,6 +694,14 @@ func (s *Server) effectiveAll(installed []models.Model, settings map[string]mode
 	}
 	for _, m := range installed {
 		if settings[m.ID].Embedding || m.Part() {
+			continue
+		}
+		if m.Voice() {
+			st := settings[m.ID]
+			if st.CtxSize == 0 {
+				st.CtxSize = models.VoiceContext(m.Kind)
+			}
+			eff[m.ID] = st
 			continue
 		}
 		var draft int64
@@ -898,7 +942,8 @@ func (s *Server) OllamaModels(context.Context) ([]ollama.ModelInfo, error) {
 	out := make([]ollama.ModelInfo, 0, len(installed))
 	for _, m := range installed {
 		st := settings[m.ID]
-		if st.Hidden || m.Part() {
+		// The Ollama API has no audio routes.
+		if st.Hidden || m.Part() || m.Voice() {
 			continue
 		}
 		out = append(out, ollama.ModelInfo{ID: m.ID, Size: m.Size + m.VisionSize, Embedding: st.Embedding, Vision: m.VisionEnabled(st)})

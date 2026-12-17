@@ -474,3 +474,49 @@ func TestDropInHIPVulkanDevices(t *testing.T) {
 		}
 	}
 }
+
+// TestGenerateVoice checks that a voice model loads its projector without a
+// chat template, runs on one GPU, and replaces the chat models of that GPU.
+func TestGenerateVoice(t *testing.T) {
+	ms := []models.Model{
+		{ID: "chat", Path: "chat.gguf"},
+		{ID: "voxcpm2", Path: "VoxCPM2/VoxCPM2-Q8_0.gguf", VisionPath: "VoxCPM2/mmproj-VoxCPM2-BF16.gguf", Kind: models.KindSpeech},
+		{ID: "asr", Path: "asr/Qwen3-ASR-1.7B-Q8_0.gguf", VisionPath: "asr/mmproj-Qwen3-ASR-1.7B-Q8_0.gguf", Kind: models.KindTranscription},
+	}
+	cfg, issues := Generate(twoGPUs(hardware.LayoutSpan), ms, map[string]models.Settings{
+		"chat":    {Layout: "gpu:1"},
+		"voxcpm2": {Layout: "span", CtxSize: 4096, LoRA: []models.LoRA{{Adapter: "chat"}}},
+	})
+	if len(issues) != 2 || !strings.Contains(issues[0].Reason+issues[1].Reason, "runs on one GPU") ||
+		!strings.Contains(issues[0].Reason+issues[1].Reason, "without a draft model") {
+		t.Errorf("issues = %+v", issues)
+	}
+	vox := cfg.Models["voxcpm2"].Cmd
+	for _, want := range []string{"--mmproj /models/VoxCPM2/mmproj-VoxCPM2-BF16.gguf", "--split-mode none --device ROCm1", "--ctx-size 4096"} {
+		if !strings.Contains(vox, want) {
+			t.Errorf("speech cmd lacks %q: %q", want, vox)
+		}
+	}
+	if strings.Contains(vox, "--jinja") || strings.Contains(vox, "--lora") {
+		t.Errorf("speech cmd has chat flags: %q", vox)
+	}
+	if asr := cfg.Models["asr"].Cmd; !strings.Contains(asr, "--mmproj /models/asr/mmproj-Qwen3-ASR-1.7B-Q8_0.gguf") || !strings.Contains(asr, "--device ROCm1") {
+		t.Errorf("transcription cmd = %q", asr)
+	}
+	m := cfg.Routing.Router.Settings.Matrix
+	fields := strings.Fields(strings.NewReplacer("(", "( ", ")", " )").Replace(m.Sets["pinned"]))
+	for i, v := range fields {
+		if id, ok := m.Vars[v]; ok {
+			fields[i] = id
+		}
+	}
+	set := strings.NewReplacer("( ", "(", " )", ")").Replace(strings.Join(fields, " "))
+	if set != "(chat | voxcpm2 | asr)" {
+		t.Errorf("pinned set = %q, want the voice models in place of the chat model on GPU 1", set)
+	}
+
+	_, issues = Generate(twoGPUs(hardware.LayoutSpan), ms[1:2], map[string]models.Settings{"voxcpm2": {Embedding: true}})
+	if len(issues) != 1 || !issues[0].Skipped {
+		t.Errorf("an embedding speech model: issues = %+v", issues)
+	}
+}

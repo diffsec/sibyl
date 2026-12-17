@@ -117,11 +117,23 @@ func Generate(hw hardware.Config, installed []models.Model, settings map[string]
 			issues = append(issues, Issue{ID: m.ID, Reason: err.Error(), Skipped: true})
 			continue
 		}
-		if strings.ContainsAny(m.Path, " \t\r\n\"'\\") || (m.VisionEnabled(s) && strings.ContainsAny(m.VisionPath, " \t\r\n\"'\\")) {
+		loadsProjector := m.VisionEnabled(s) || m.Voice()
+		if strings.ContainsAny(m.Path, " \t\r\n\"'\\") || (loadsProjector && strings.ContainsAny(m.VisionPath, " \t\r\n\"'\\")) {
 			issues = append(issues, Issue{ID: m.ID, Reason: "file path contains spaces, quotes or backslashes", Skipped: true})
 			continue
 		}
-		if s.Vision != nil && *s.Vision && !m.VisionEnabled(s) {
+		if m.Voice() {
+			// A voice model answers the audio routes only, through its
+			// projector, and the chat settings do not apply to it.
+			if s.Embedding {
+				issues = append(issues, Issue{ID: m.ID, Reason: "a " + m.Kind + " model cannot be an embedding model", Skipped: true})
+				continue
+			}
+			if s.Speculative.DraftModel != "" || len(s.LoRA) > 0 {
+				issues = append(issues, Issue{ID: m.ID, Reason: "a " + m.Kind + " model runs without a draft model or adapters"})
+			}
+			s.Speculative, s.LoRA, s.Reasoning = models.Speculative{}, nil, nil
+		} else if s.Vision != nil && *s.Vision && !m.VisionEnabled(s) {
 			issues = append(issues, Issue{ID: m.ID, Reason: "image input needs a matching vision file and a chat model; running text only"})
 		}
 		draftPath := ""
@@ -143,7 +155,13 @@ func Generate(hw hardware.Config, installed []models.Model, settings map[string]
 			issues = append(issues, Issue{ID: m.ID, Reason: err.Error() + "; the model runs without its adapters"})
 			s.LoRA, loraPaths = nil, nil
 		}
-		p := place(hw, s, selected)
+		p := place(hw, s, selected, m.Voice())
+		if m.Voice() && p.span {
+			if s.Layout == string(hardware.LayoutSpan) && selected > 1 {
+				issues = append(issues, Issue{ID: m.ID, Reason: fmt.Sprintf("a %s model runs on one GPU; it runs on GPU %d", m.Kind, selected-1)})
+			}
+			p = placement{gpu: selected - 1}
+		}
 		if m.Engine == models.EngineStrata && m.Family != models.StrataInkling && p.span && selected > 1 {
 			// Only strata-inkling splits a model across GPUs.
 			issues = append(issues, Issue{ID: m.ID, Reason: "this Strata engine runs on one GPU; the model runs on GPU 0"})
@@ -207,16 +225,17 @@ func Generate(hw hardware.Config, installed []models.Model, settings map[string]
 	return cfg, issues
 }
 
-// place picks the placement for a model. Embedding models default to the
-// last selected GPU, so that they stay out of the way of chat models on GPU 0.
-func place(hw hardware.Config, s models.Settings, selected int) placement {
+// place picks the placement for a model. Embedding and voice models default
+// to the last selected GPU, so that they stay out of the way of chat models
+// on GPU 0.
+func place(hw hardware.Config, s models.Settings, selected int, voice bool) placement {
 	switch {
 	case s.Layout == string(hardware.LayoutSpan):
 		return placement{span: true}
 	case strings.HasPrefix(s.Layout, "gpu:"):
 		n, _ := strconv.Atoi(strings.TrimPrefix(s.Layout, "gpu:"))
 		return placement{gpu: n}
-	case s.Embedding:
+	case s.Embedding || voice:
 		return placement{gpu: selected - 1}
 	case hw.Layout == hardware.LayoutPin:
 		return placement{gpu: 0}
@@ -271,9 +290,14 @@ func command(m models.Model, s models.Settings, p placement, selected int, bin s
 		"--flash-attn", "on",
 		"--metrics",
 	}
-	if s.Embedding {
+	switch {
+	case s.Embedding:
 		args = append(args, "--embedding")
-	} else {
+	case m.Voice():
+		// The projector holds the audio encoder or the audio generator,
+		// and a voice model has no chat template.
+		args = append(args, "--mmproj", mountedPath(m.Pool, m.VisionPath))
+	default:
 		args = append(args, "--jinja")
 		if m.VisionEnabled(s) {
 			args = append(args, "--mmproj", mountedPath(m.Pool, m.VisionPath))

@@ -739,6 +739,9 @@ func (v *modelsView) details(m client.Model) string {
 	if m.Settings.Embedding {
 		b.WriteString("Role      embedding model\n")
 	}
+	if m.Voice() {
+		b.WriteString("Role      " + m.Kind + " model\n")
+	}
 	if f := m.Fit; f != nil {
 		ctx := fmt.Sprintf("%s tokens", thousands(f.Ctx))
 		if f.Auto {

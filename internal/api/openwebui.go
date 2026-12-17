@@ -171,7 +171,7 @@ func (s *Server) openWebUIVision() (map[string]bool, error) {
 	}
 	companion := map[string]bool{}
 	for _, m := range installed {
-		if m.VisionPath != "" {
+		if m.VisionPath != "" && !m.Voice() {
 			companion[m.ID] = true
 		}
 	}

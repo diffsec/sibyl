@@ -165,12 +165,14 @@ Each model in `GET /models` has these fields:
 | `benchmark` | The last benchmark, if one ran |
 | `drafter` | `true` for a DFlash or EAGLE-3 drafter. llama-swap, the router and the Ollama list do not serve it, and it has no `fit`. |
 | `drafters` | The number of drafters on Hugging Face, from the last search. Missing until a search finishes. `GET /models` starts the searches in the background. |
+| `kind` | `speech` or `transcription` for a voice model, which Sibyl reads from its `mmproj` file. Missing for a chat or embedding model. A voice model has no `fit`, and it reports `vision` as `false`. |
 | `adapter` | `true` for a GGUF file with `general.type` `adapter`. llama-swap, the router and the Ollama list do not serve it alone, and it has no `fit` and no settings. `meta.adapter` gives its `type`, its `alpha`, and `alora` for an activated LoRA. |
 
 The settings body of `PUT /models/{id}` has these fields: `layout`, `ctx_size`, `embedding`, `hidden`, `vision`, `sampling`, `speculative`, `kv_cache`, `moe`, `fit`, `preset`, `reasoning`, `parallel`, `tensor_split`, `batch`, `ubatch`, `split_mode`, `backend`, `lora` and `args`. [Configuration](configuration.md) describes each field and its range. The route returns `404` for a model that is not installed. It returns `422` in these cases:
 
 - A value is out of range.
-- `vision` is `true` without a matching companion, or for an embedding model or a drafter.
+- `vision` is `true` without a matching companion, or for an embedding model, a drafter or a voice model.
+- `embedding` is `true` for a voice model.
 - `moe` is set, but the model file has no experts.
 - `reasoning` does not match what the model's chat template reads.
 - `speculative.draft_model` names the model itself, a model that is not installed, or a LoRA adapter.

@@ -57,6 +57,42 @@ If you already have a companion and manage the files yourself, put it alongside 
 
 Select the local model in Open WebUI and attach a picture to a chat message. With the OpenAI-compatible API, send an `image_url` content part with a `data:image/png;base64,…` URL alongside your text. An image uses context tokens as well as memory for the image encoder. A router profile with a `has_images` rule can send pictures to a different model; use a local-only client to keep them on the host.
 
+## Speech and transcription models
+
+Sibyl serves llama.cpp voice models through the OpenAI audio routes. A speech model turns text into audio at `/v1/audio/speech`. A transcription model turns audio into text at `/v1/audio/transcriptions`. These models ran on the test host with llama.cpp `b13082`:
+
+| Model | Kind | Repository | Peak VRAM at its default context |
+|---|---|---|---|
+| VoxCPM2 | speech | `ggml-org/VoxCPM2-GGUF` | 6.8 GiB |
+| Chatterbox Turbo | speech | `ggml-org/chatterbox-turbo-GGUF` | 2.7 GiB |
+| Fish Audio S2 Pro | speech | `ggml-org/s2-pro-GGUF` | 8.8 GiB |
+| Qwen3-ASR 1.7B | transcription | `ggml-org/Qwen3-ASR-1.7B-GGUF` | 3.9 GiB |
+
+The license of Fish Audio S2 Pro does not allow commercial use.
+
+Download the model and its `mmproj` file into one folder. The `mmproj` file holds the audio weights, and Sibyl reads the kind of the model from it. The Models screen shows `speech` or `transcription` next to the model.
+
+A voice model runs on one GPU, the last selected GPU unless its layout names another. It runs in place of the chat models that are pinned to that GPU, and a model that spans the GPUs stops it. A speech model gets 4,096 tokens of context and a transcription model gets 8,192, unless its settings give a context size. Image input, drafters, adapters and reasoning do not apply to a voice model, and it cannot be an embedding model. The Ollama API does not list voice models.
+
+Make speech:
+
+```bash
+curl --cacert sibyl-ca.crt -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+  https://<address>:8443/v1/audio/speech -o reply.wav \
+  -d '{"model":"<speech model id>","input":"Hello from Sibyl."}'
+```
+
+Add `"stream_format":"audio"` to the body to get the audio as the model makes it. On the test host, the first audio arrived in 0.05 to 0.16 s.
+
+Transcribe a file:
+
+```bash
+curl --cacert sibyl-ca.crt -H "Authorization: Bearer $KEY" \
+  https://<address>:8443/v1/audio/transcriptions -F model=<transcription model id> -F file=@reply.wav
+```
+
+The first request to a voice model loads it, which took 1 to 4 s on the test host.
+
 ## Download a gated or private model
 
 A gated model needs a Hugging Face account that accepted the model's terms. A private model needs an account that can read it.

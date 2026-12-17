@@ -118,6 +118,10 @@ type Model struct {
 	// Adapter is true for a LoRA adapter, which loads on top of a model.
 	// The System API reads it from the file's general.type.
 	Adapter bool `json:"adapter,omitempty"`
+	// Kind is KindSpeech or KindTranscription for a voice model, and empty
+	// for a chat or embedding model. The scan does not set it: the System
+	// API reads it from the projector at VisionPath.
+	Kind string `json:"kind,omitempty"`
 }
 
 // Part reports a file that runs inside another model's llama-server: a
