@@ -1,0 +1,53 @@
+name: base images
+
+# Quay deletes an old fedora and fedora-bootc manifest a few days after the
+# 45 tag moves. A stale pin fails the os-image and pxe-image builds, and with
+# them every pull request, so no Dependabot pull request can merge. Dependabot
+# opened no pull request for a new digest of the 45 tags after 2026-11-21.
+#
+# This workflow moves both pins every day with scripts/bump-base-image.sh.
+# A new digest of the same tag goes straight to main, and the workflow then
+# starts the image build on main. A push from the workflow's token starts no
+# workflow, but workflow_dispatch is the exception to that rule. If the build
+# fails, main publishes no images, and hosts stay on the last good build.
+#
+# A new Fedora release is not moved here. Move it by hand, with
+# scripts/bump-base-image.sh <release> and an install test.
+
+on:
+  schedule:
+    - cron: '23 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: base-images
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Move the pins to the current digests
+        run: scripts/bump-base-image.sh
+
+      - name: Commit to main and start the image build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          if git diff --quiet; then
+            echo "The pins are current."
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -am 'Pin the Fedora base images to their current digests'
+          git push origin HEAD:main
+          gh workflow run bootc.yml --repo "$REPO" --ref main

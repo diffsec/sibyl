@@ -305,8 +305,8 @@ gh workflow run cleanup.yml -f dry_run=true
 
 Quay deletes old `fedora-bootc` manifests after the tag moves, so the digest in `os/Containerfile` goes stale within days. On 2026-10-30 the pinned digest was gone and the OS build failed.
 
-- Dependabot checks the `fedora-bootc` digest daily and opens a pull request when it changes. The pull request builds every image, and it merges when every build passes.
-- If the host build fails with `not found` on the base image, run `scripts/bump-base-image.sh`.
+- The `base images` workflow (`.github/workflows/base-image.yml`) runs `scripts/bump-base-image.sh` at 04:23 UTC every day. It commits a new digest of the `fedora-bootc` and `fedora` tags to `main`, and starts `bootc.yml` on `main`. Dependabot opened no pull request for these digests after 2026-11-21, and a stale pin fails every pull request, Dependabot's included.
+- If the host build fails with `not found` on the base image, start the `base images` workflow, or run `scripts/bump-base-image.sh`.
 - Dependabot leaves a new Fedora release alone. A pull request for a new release is a major update, which does not merge by itself, and while it is open Dependabot opens no pull request for the digest of the current release. On 2026-11-21 the digest was gone again for this reason. To move to a new release, run `scripts/bump-base-image.sh <release>`, and start `bootc.yml` with the `iso` input to test an install.
 
 ### Pin updates
