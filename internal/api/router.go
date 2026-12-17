@@ -71,6 +71,11 @@ func (s *Server) writeRouterModels(installed []models.Model, settings map[string
 				}
 			}
 		}
+		// The adapters in the order of the --lora flags, which is their
+		// ID in llama-server. settings holds only the adapters that load.
+		for i, l := range st.LoRA {
+			lm.Adapters = append(lm.Adapters, router.LocalAdapter{ID: l.Adapter, Index: i, Scale: l.EffectiveScale()})
+		}
 		out = append(out, lm)
 	}
 	body, err := json.MarshalIndent(out, "", "  ")

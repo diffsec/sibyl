@@ -11,7 +11,7 @@ import (
 func TestModelDetails(t *testing.T) {
 	two := 2
 	v := newModelsView(nil)
-	v.list = client.OrderWithDrafters([]client.Model{
+	v.list = client.OrderWithParts([]client.Model{
 		{Model: models.Model{ID: "big", Size: 1 << 30, Shards: 1}, Drafters: &two},
 		{Model: models.Model{ID: "spare", Drafter: true}},
 		{Model: models.Model{ID: "dflash", Drafter: true}},

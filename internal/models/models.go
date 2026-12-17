@@ -115,7 +115,15 @@ type Model struct {
 	// itself, such as a DFlash or EAGLE-3 drafter. The scan does not set
 	// it: the System API reads it from the file's architecture.
 	Drafter bool `json:"drafter,omitempty"`
+	// Adapter is true for a LoRA adapter, which loads on top of a model.
+	// The System API reads it from the file's general.type.
+	Adapter bool `json:"adapter,omitempty"`
 }
+
+// Part reports a file that runs inside another model's llama-server: a
+// drafter or an adapter. llama-swap, the router and the Ollama list do not
+// serve it alone, and it has no fit, benchmark or settings of its own.
+func (m Model) Part() bool { return m.Drafter || m.Adapter }
 
 // Edge0DefaultContext is the context that an Edge0 model runs with when its
 // settings name none. It is the value that the model's own launch
@@ -527,6 +535,9 @@ type Settings struct {
 	// hardware choice, where the image holds that build
 	// (hardware.ModelBackends). Empty uses the hardware choice.
 	Backend string `yaml:"backend,omitempty" json:"backend,omitempty"`
+	// LoRA are the adapters that llama-server loads with the model, in
+	// the order of their adapter IDs in llama-server.
+	LoRA []LoRA `yaml:"lora,omitempty" json:"lora,omitempty"`
 	// Args are extra llama-server flags for anything the typed fields do not cover.
 	Args []string `yaml:"args,omitempty" json:"args,omitempty"`
 }
@@ -618,6 +629,12 @@ func (s Settings) Validate(selected int) error {
 	}
 	if err := s.MoE.Validate(); err != nil {
 		return err
+	}
+	if err := validateLoRA(s.LoRA); err != nil {
+		return err
+	}
+	if s.Embedding && len(s.LoRA) > 0 {
+		return errors.New("lora: an embedding model cannot load adapters")
 	}
 	if s.Fit != "" && s.Fit != FitQuality && s.Fit != FitContext {
 		return fmt.Errorf("fit %q: must be %s or %s", s.Fit, FitQuality, FitContext)

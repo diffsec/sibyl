@@ -107,6 +107,16 @@
     <label>ngram-mod n max <input name="ngrammodmax" inputmode="numeric" value="{{$f.NgramModMax}}"></label>
   </div>
 </section>
+{{if .Adapters}}
+<section class="card stack">
+  <h2>LoRA adapters</h2>
+  <p class="muted">Each ticked adapter loads with the model and is off until a request names it. A client turns one on with the model name <span class="mono">{{.AdapterExample}}</span>. The scale multiplies the adapter's change, and empty means 1. <a href="/console/models/adapters?id={{.Model.ID}}">Find adapters on Hugging Face</a></p>
+  {{range .Adapters}}<div class="row">
+    <label class="check"><input type="checkbox" name="adapters" value="{{.ID}}"{{if .On}} checked{{end}}> <span class="mono">{{.ID}}</span> <span class="muted">{{.Size}}</span></label>
+    <label>Scale <input name="scale-{{.ID}}" inputmode="decimal" placeholder="1" value="{{.Scale}}"></label>
+  </div>{{end}}
+</section>
+{{end}}
 <section class="card stack">
   <h2>Advanced</h2>
   <label>Extra llama-server arguments, separated by spaces <input name="args" class="mono" value="{{$f.Args}}"></label>

@@ -17,8 +17,9 @@ func Encode(kv map[string]any) ([]byte, error) {
 	return EncodeTensors(kv, nil)
 }
 
-// EncodeTensors writes a GGUF file with the tensors, each an int8 vector of
-// its Size, followed by zeroed data at the default alignment.
+// EncodeTensors writes a GGUF file with the tensors, each int8 data of its
+// Size, followed by zeroed data at the default alignment. A tensor with no
+// Dims is a vector of Size elements.
 func EncodeTensors(kv map[string]any, tensors []Tensor) ([]byte, error) {
 	var b bytes.Buffer
 	b.WriteString("GGUF")
@@ -88,8 +89,14 @@ func EncodeTensors(kv map[string]any, tensors []Tensor) ([]byte, error) {
 	var off int64
 	for _, t := range tensors {
 		str(t.Name)
-		le(uint32(1))
-		le(uint64(t.Size))
+		dims := t.Dims
+		if len(dims) == 0 {
+			dims = []int64{t.Size}
+		}
+		le(uint32(len(dims)))
+		for _, n := range dims {
+			le(uint64(n))
+		}
 		le(uint32(typeI8))
 		le(uint64(off))
 		off = align(off + t.Size)

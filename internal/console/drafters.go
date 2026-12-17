@@ -21,16 +21,6 @@ func (c *Console) drafterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST "+Prefix+"models/drafters/enable", c.signedIn(c.enableDrafter))
 }
 
-// drafterFor returns the model that uses m as its draft model, if any.
-func drafterFor(m client.Model, list []client.Model) string {
-	for _, o := range list {
-		if o.Settings.Speculative.DraftModel == m.ID {
-			return o.ID
-		}
-	}
-	return ""
-}
-
 // testData adds the model's last drafter test to data.
 func (c *Console) testData(r *http.Request, id string, data map[string]any) {
 	data["ID"] = id

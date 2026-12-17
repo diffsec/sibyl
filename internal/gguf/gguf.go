@@ -85,10 +85,12 @@ func Read(r io.Reader, want func(key string) bool) (map[string]Value, error) {
 }
 
 // Tensor is one tensor of a model file. Size is its share of the data
-// section, alignment padding included.
+// section, alignment padding included. Dims are the dimensions in ggml
+// order, the first one the row length.
 type Tensor struct {
 	Name string
 	Size int64
+	Dims []int64
 }
 
 // ReadTensors lists the tensors of path.
@@ -128,23 +130,28 @@ func Tensors(r io.Reader, fileSize int64) ([]Tensor, error) {
 	type info struct {
 		name   string
 		offset uint64
+		dims   []int64
 	}
 	infos := make([]info, 0, count)
 	for i := uint64(0); i < count; i++ {
 		name := d.str()
 		dims := d.u32()
-		if d.err == nil && dims > maxDims {
+		if d.err != nil {
+			return nil, d.err
+		}
+		if dims > maxDims {
 			return nil, fmt.Errorf("tensor %q has %d dimensions", name, dims)
 		}
+		shape := make([]int64, 0, dims)
 		for j := uint32(0); j < dims; j++ {
-			_ = d.u64()
+			shape = append(shape, int64(d.u64()))
 		}
 		_ = d.u32() // type
 		off := d.u64()
 		if d.err != nil {
 			return nil, d.err
 		}
-		infos = append(infos, info{name, off})
+		infos = append(infos, info{name, off, shape})
 	}
 	start := (d.pos + align - 1) / align * align
 	if fileSize < 0 || start > uint64(fileSize) {
@@ -165,7 +172,7 @@ func Tensors(r io.Reader, fileSize int64) ([]Tensor, error) {
 		if infos[i].offset > next {
 			return nil, fmt.Errorf("tensor %q starts after the end of the file", infos[i].name)
 		}
-		out[i] = Tensor{Name: infos[i].name, Size: int64(next - infos[i].offset)}
+		out[i] = Tensor{Name: infos[i].name, Size: int64(next - infos[i].offset), Dims: infos[i].dims}
 	}
 	return out, nil
 }

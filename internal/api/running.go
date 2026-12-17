@@ -147,6 +147,9 @@ func (s *Server) servedModel(w http.ResponseWriter, id string) bool {
 	case installed[i].Drafter:
 		writeError(w, http.StatusUnprocessableEntity, errString("a drafter loads with the model that uses it"))
 		return false
+	case installed[i].Adapter:
+		writeError(w, http.StatusUnprocessableEntity, errString("an adapter loads with the model that uses it"))
+		return false
 	}
 	return true
 }

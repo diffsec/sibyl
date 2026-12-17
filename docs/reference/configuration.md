@@ -76,6 +76,9 @@ qwen3-32b-q4_k_m:
 | `speculative.ngram_mod_max` | integer | 1 to 64 | `--spec-ngram-mod-n-max` | For `ngram-mod`. |
 | `moe.cpu_layers` | integer | -1 (all layers), 0 (off), or 1 to 4096 | `--n-cpu-moe`, or `--cpu-moe` for -1 | Keeps the expert weights of the first N layers in system RAM. A looped model, such as Inkling 2 Mini, takes only the layers before its loop, and not -1. |
 | `moe.cache_mib` | integer | 0 (off) to 1,048,576 | `--moe-cache-mib` | A GPU cache, in MiB, for the experts in system RAM. Needs `moe.cpu_layers`. |
+| `lora` | list | at most 8 entries | `--lora`, `--lora-init-without-apply` | The LoRA adapters that load with the model. Each starts at scale 0, and a request for `<model>+<adapter>` turns one on. Not allowed on an embedding model, an Edge0 model or a Strata pack. |
+| `lora[].adapter` | string | the ID of an installed LoRA adapter for the model's architecture | `--lora` | The adapter. Each ID can appear once. |
+| `lora[].scale` | number | 0 to 4 | the request's `lora` field | The adapter's scale when a request turns it on. 0 or empty means 1. |
 | `args` | list of strings | letters, digits and `_ . , : = / + -` | as given | Extra llama-server flags for anything that the typed fields do not cover. |
 
 The System API also makes these checks:
@@ -310,6 +313,7 @@ The System API writes `models.json` when it applies the configuration. Do not ed
 | `context` | integer | The context size that llama-server runs the model with. With `parallel` set, it is the context of one request. |
 | `embedding` | boolean | The model is an embedding model. |
 | `presets` | map of preset to sampling | The sampling of each preset, for `<model>:<preset>` requests. Embedding models have none. |
+| `adapters` | list | The LoRA adapters that the model loads: `id`, `index` (its position in the `--lora` flags) and `scale`. The router turns a `<model>+<id>` request into llama-server's `lora` field, `[{"id": index, "scale": scale}]`. |
 
 ## Environment variables
 

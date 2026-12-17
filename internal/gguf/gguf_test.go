@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -77,7 +78,7 @@ func TestReadRefusesBadInput(t *testing.T) {
 }
 
 func TestTensorsSizesFromOffsets(t *testing.T) {
-	want := []Tensor{{"token_embd.weight", 100}, {"blk.0.ffn_up.weight", 64}, {"output.weight", 7}}
+	want := []Tensor{{Name: "token_embd.weight", Size: 100}, {Name: "blk.0.ffn_up.weight", Size: 64}, {Name: "output.weight", Size: 7}}
 	data, err := EncodeTensors(map[string]any{"general.architecture": "llama", "llama.kv": []int{1, 2}}, want)
 	if err != nil {
 		t.Fatal(err)
@@ -96,6 +97,28 @@ func TestTensorsSizesFromOffsets(t *testing.T) {
 
 	if _, err := Tensors(bytes.NewReader(data), int64(len(data))-8); err == nil {
 		t.Error("a tensor past the end of the file was accepted")
+	}
+}
+
+func TestTensorsKeepDims(t *testing.T) {
+	want := []Tensor{
+		{Name: "blk.0.attn_q.weight.lora_a", Size: 64, Dims: []int64{16, 4}},
+		{Name: "blk.0.attn_q.weight.lora_b", Size: 96, Dims: []int64{4, 24}},
+		{Name: "output_norm.weight", Size: 16},
+	}
+	data, err := EncodeTensors(map[string]any{"general.architecture": "llama"}, want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := Tensors(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantDims := [][]int64{{16, 4}, {4, 24}, {16}}
+	for i, g := range got {
+		if !slices.Equal(g.Dims, wantDims[i]) {
+			t.Errorf("tensor %s dims = %v, want %v", g.Name, g.Dims, wantDims[i])
+		}
 	}
 }
 

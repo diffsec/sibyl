@@ -50,7 +50,11 @@ type Form struct {
 	// ReasoningVar. Empty leaves the template's default.
 	Reasoning    string
 	ReasoningVar string
-	Args         string // space separated
+	// Adapters are the IDs of the LoRA adapters that the model loads, in
+	// order. AdapterScales holds the scale of each, empty for 1.
+	Adapters      []string
+	AdapterScales map[string]string
+	Args          string // space separated
 }
 
 func FmtFloat(v *float64) string {
@@ -102,6 +106,15 @@ func FromSettings(s models.Settings) Form {
 	}
 	if s.Reasoning != nil {
 		f.Reasoning = s.Reasoning.Var + "=" + s.Reasoning.Value
+	}
+	for _, l := range s.LoRA {
+		f.Adapters = append(f.Adapters, l.Adapter)
+		if l.Scale != 0 {
+			if f.AdapterScales == nil {
+				f.AdapterScales = map[string]string{}
+			}
+			f.AdapterScales[l.Adapter] = strconv.FormatFloat(l.Scale, 'f', -1, 64)
+		}
 	}
 	if s.Parallel > 0 {
 		f.Parallel = strconv.Itoa(s.Parallel)
@@ -279,6 +292,17 @@ func (f Form) Settings() (models.Settings, error) {
 		if t != "none" {
 			s.Speculative.Types = append(s.Speculative.Types, t)
 		}
+	}
+	for _, id := range f.Adapters {
+		l := models.LoRA{Adapter: id}
+		scale, err := ParseFloat("scale of "+id, f.AdapterScales[id])
+		if err != nil {
+			return s, err
+		}
+		if scale != nil {
+			l.Scale = *scale
+		}
+		s.LoRA = append(s.LoRA, l)
 	}
 	// A draft model with no type that loads it did nothing, and the form
 	// used to drop it without a word.

@@ -76,6 +76,10 @@ func (s *Server) startBenchmark(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnprocessableEntity, errLlamaOnly)
 		return
 	}
+	if m.Adapter {
+		writeError(w, http.StatusUnprocessableEntity, errString("an adapter cannot run alone; benchmark the model that loads it"))
+		return
+	}
 	hw, err := s.hardware()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
