@@ -118,10 +118,13 @@ func (s *Server) startDrafterTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.measures.mu.Lock()
+	measuring := s.measures.busy
+	s.measures.mu.Unlock()
 	s.drafterTests.mu.Lock()
-	if s.drafterTests.busy {
+	if s.drafterTests.busy || measuring {
 		s.drafterTests.mu.Unlock()
-		writeError(w, http.StatusConflict, errString("a drafter test is running"))
+		writeError(w, http.StatusConflict, errString("a drafter test or a measurement is running"))
 		return
 	}
 	s.drafterTests.busy = true

@@ -81,6 +81,7 @@ type Server struct {
 	drafters     drafterCache
 	adapters     adapterCache
 	drafterTests drafterTests
+	measures     measureJobs
 	loads        loads
 	optimize     optimizeRuns
 	// tunePoll is how often the optimizer reads the host agent's status.
@@ -204,6 +205,8 @@ func (s *Server) Handler() http.Handler {
 	auth.HandleFunc("GET /running", s.getRunning)
 	auth.HandleFunc("POST /models/{id}/drafter-test", s.startDrafterTest)
 	auth.HandleFunc("GET /models/{id}/drafter-test", s.getDrafterTest)
+	auth.HandleFunc("POST /models/{id}/measure", s.startMeasure)
+	auth.HandleFunc("GET /models/{id}/measure", s.getMeasure)
 	auth.HandleFunc("POST /apply", s.postApply)
 	auth.HandleFunc("GET /services", s.getServices)
 	auth.HandleFunc("GET /integrations/open-webui", s.getOpenWebUI)
@@ -361,6 +364,8 @@ type modelView struct {
 	// Meta is what the model file says about its context, for the context
 	// size and memory estimate. It is missing when the header is unreadable.
 	Meta *models.Meta `json:"meta,omitempty"`
+	// Measured is the last measurement of the model's VRAM, if one ran.
+	Measured *Measurement `json:"measured,omitempty"`
 }
 
 func (s *Server) getModels(w http.ResponseWriter, _ *http.Request) {
@@ -380,7 +385,7 @@ func (s *Server) getModels(w http.ResponseWriter, _ *http.Request) {
 	out := make([]modelView, len(installed))
 	for i, m := range installed {
 		st := settings[m.ID]
-		out[i] = modelView{Model: m, Settings: st, Vision: m.VisionEnabled(st), Meta: s.modelMeta(m), Fit: fits[m.ID]}
+		out[i] = modelView{Model: m, Settings: st, Vision: m.VisionEnabled(st), Meta: s.modelMeta(m), Fit: fits[m.ID], Measured: s.readMeasurement(m.ID)}
 		if b, ok := s.readBenchmark(m.ID); ok {
 			out[i].Benchmark = &b
 		}

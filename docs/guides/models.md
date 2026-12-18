@@ -305,6 +305,16 @@ On the test host, at temperature 0 with reasoning off:
 
 The benchmark on the same host gave Vulkan 3,278 prompt and 87.7 generated tokens per second, and HIP 2,332 and 64.9. On the AMD variant, set the model's Backend to `vulkan` to run the `Q8_0` file on the Vulkan build. The Strata models stay on HIP.
 
+## Measure a model's memory
+
+Sibyl estimates the GPU memory of a GGUF model from its file. It cannot estimate a Strata pack, or the audio buffers of a voice model. A measurement gives a figure for both.
+
+1. On the Models screen, select the model and press `m`. In the web console, choose Measure memory on the Models page.
+2. Wait. Sibyl unloads the running models and loads this model alone. A chat model loads twice, at 4,096 and 16,384 tokens of context. A voice model loads once.
+3. Read the result on the `Measured` line of the model's details, or at the top of its settings page in the web console.
+
+The result names the image that ran the model. After an update, the line says to measure again. Stop other GPU programs, such as ComfyUI, before you measure, because their memory counts too.
+
 ## Benchmark the backends
 
 A backend is the GPU library that llama.cpp uses: `hip` (ROCm), `cuda` or `vulkan`. The benchmark tells you which backend of your image is faster on one model.

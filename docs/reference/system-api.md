@@ -151,6 +151,8 @@ A value that does not fit the variant or the detected GPUs returns `422`.
 | `GET /models/{id}/adapters?refresh=1` | None | The adapter search | Searches Hugging Face for GGUF LoRA adapters of the model and of the models that it was made from. A search is cached for 6 hours. `refresh=1` skips the cache. `422` for a drafter, an adapter, or an Edge0 or Strata model, `502` when Hugging Face fails. |
 | `POST /models/{id}/drafter-test` | The `speculative` settings to try | `202`, `{"status": "running"}` | Measures the model without and with the drafter, then restores the model's `speculative` settings. It unloads the running models. `409` while another test runs. |
 | `GET /models/{id}/drafter-test` | None | The drafter test | The progress or the result of the last drafter test. `404` if no test ran. |
+| `POST /models/{id}/measure` | None | `202`, `{"status": "running", "contexts": [...]}` | Loads the model alone through llama-swap at each context in `contexts`, and records the peak VRAM on each GPU while it answers one request. A chat model runs at 4,096 and 16,384 tokens, or at its native context when that is smaller. A voice model runs once at its own context. It unloads the running models, and it restores the model's `ctx_size`. `422` for a drafter, an adapter or an embedding model. `409` while a measurement or a drafter test runs. |
+| `GET /models/{id}/measure` | None | The measurement | `status` is `running` (with `step`), `failed` (with `error`) or `done` (with `measurement`). `404` if no measurement ran. |
 
 Each model in `GET /models` has these fields:
 
@@ -163,6 +165,7 @@ Each model in `GET /models` has these fields:
 | `fit` | The context size and KV cache types that the model runs with, where Sibyl chooses them |
 | `meta` | What the model file says about its context, and `base_repos`, the Hugging Face repositories in its `general.base_model.*` keys. Missing if the file header cannot be read. |
 | `benchmark` | The last benchmark, if one ran |
+| `measured` | The last measurement, if one ran: `image_tag`, `contexts`, `bytes` (the VRAM on each detected GPU at each context) and `bytes_per_token` for a chat model. `stale` is `true` when the running image differs from `image_tag`. |
 | `drafter` | `true` for a DFlash or EAGLE-3 drafter. llama-swap, the router and the Ollama list do not serve it, and it has no `fit`. |
 | `drafters` | The number of drafters on Hugging Face, from the last search. Missing until a search finishes. `GET /models` starts the searches in the background. |
 | `kind` | `speech` or `transcription` for a voice model, which Sibyl reads from its `mmproj` file. Missing for a chat or embedding model. A voice model has no `fit`, and it reports `vision` as `false`. |

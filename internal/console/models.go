@@ -24,6 +24,7 @@ func (c *Console) modelRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST "+Prefix+"models/delete", c.signedIn(c.deleteModel))
 	mux.HandleFunc("POST "+Prefix+"models/vision", c.signedIn(c.installVision))
 	mux.HandleFunc("POST "+Prefix+"models/bench", c.signedIn(c.benchModel))
+	mux.HandleFunc("POST "+Prefix+"models/measure", c.signedIn(c.measureModel))
 	mux.HandleFunc("POST "+Prefix+"models/optimize", c.signedIn(c.optimizeModel))
 	mux.HandleFunc("POST "+Prefix+"models/optimize/cancel", c.signedIn(c.cancelOptimize))
 	mux.HandleFunc("POST "+Prefix+"models/optimize/apply", c.signedIn(c.applyOptimize))
@@ -210,6 +211,9 @@ func (c *Console) modelPage(w http.ResponseWriter, r *http.Request) {
 	case m.VisionPath != "":
 		head += fmt.Sprintf(" · vision companion %s · installed total %s", gib(m.VisionSize), gib(m.InstalledBytes()))
 	}
+	if line := m.Measured.Line(); line != "" {
+		head += " · measured " + line
+	}
 	spec := slices.DeleteFunc(slices.Clone(models.SpecTypes), func(s string) bool { return s == "none" })
 	form := modelform.FromSettings(m.Settings)
 	type adapterRow struct {
@@ -313,6 +317,12 @@ func (c *Console) installVision(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c.back(w, r, "downloads", "vision companion for "+id+" queued; follow verification, progress and errors here", nil)
+}
+
+func (c *Console) measureModel(w http.ResponseWriter, r *http.Request) {
+	id := r.PostFormValue("id")
+	err := c.client.StartMeasure(r.Context(), id)
+	c.back(w, r, "models", "measuring "+id+"; it unloads the running models, and the model's settings page shows the result", err)
 }
 
 func (c *Console) benchModel(w http.ResponseWriter, r *http.Request) {

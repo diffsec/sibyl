@@ -101,7 +101,7 @@ stacks:
 - `speech` maps a voice name to a speech model. The first name is the default.
 - `transcription` is optional.
 - `min_ctx` is optional. Hermes refuses a model with less than 64,000 tokens of context (`MINIMUM_CONTEXT_LENGTH` in `agent/model_metadata.py` of Hermes), so the Hermes stack sets it.
-- `speaker` on a speech member names a reference clip in `/var/lib/sibyl/voices/`. The member then always speaks with that voice, through `--tts-speaker-file`.
+- `speaker` on a speech member names a reference clip in `/var/lib/sibyl/voices/`. The member then always speaks with that voice. The router adds the clip to each speech request as `speaker_ref_b64`, because `llama-server` does not read `--tts-speaker-file`. In llama.cpp `b13082`, only `llama-tts` reads that flag (`set_examples({LLAMA_EXAMPLE_TTS})` in `common/arg.cpp`).
 
 A stack name must not be the ID of an installed model, `auto`, or `auto:<profile>`. The System API refuses such a name.
 
@@ -129,21 +129,32 @@ A chat model can be in more than one stack, and it can also run alone. Each use 
 
 Strata packs have no `meta` and no `fit` (`docs/reference/system-api.md`). The audio decoders of the voice models allocate compute buffers that the estimate does not see. A measurement gives both of them a figure.
 
-`POST /models/{id}/measure` asks the host agent to load the model alone and read the VRAM in use on each GPU from sysfs. The model is loaded twice for a chat model, at two context sizes, and once for a voice model. The result is stored in `models.yaml` with the model's settings:
+`POST /models/{id}/measure` (`internal/api/measure.go`) runs the model through llama-swap, as the drafter test does, so the measurement uses the same command line as production. The host agent is not involved. For each context, the System API does these steps:
 
-```yaml
-inkling-2-mini-strata--inkling-2-mini-sq-20:
-  measured:
-    image_tag: sha-0e3012d
-    base_bytes: [8100000000, 13900000000]   # per GPU, at the smaller context
-    bytes_per_token: 61000                  # across all GPUs
+1. It sets the model's `ctx_size` and applies the configuration.
+2. It unloads llama-swap's models, and reads `mem_info_vram_used` of each GPU from sysfs until the value stops falling.
+3. It sends one request of the model's kind and samples the VRAM every 100 ms: a short chat completion, a speech request of about 7 s of audio, or a transcription of a 2 s tone.
+4. It records the peak less the first reading, for each GPU.
+
+A chat model runs at 4,096 and 16,384 tokens, or at its native context when that is smaller. A voice model runs once, at its own context. Afterwards the model's `ctx_size` setting comes back, and llama-swap unloads the model.
+
+The result is `/var/lib/sibyl/config/measurements/<id>.json`, not `models.yaml`, because `PUT /models/{id}` replaces the whole settings entry of a model:
+
+```json
+{
+  "model": "inkling-2-mini-strata--inkling-2-mini-sq-20",
+  "image_tag": "sha-0e3012d",
+  "contexts": [4096, 16384],
+  "bytes": [[8100000000, 13900000000], [8500000000, 14200000000]],
+  "bytes_per_token": 56000
+}
 ```
 
-The numbers above show the shape only. They are not measured values.
+The numbers above show the shape only. They are not measured values. `bytes[i][g]` is the VRAM on detected GPU `g` at `contexts[i]`, and `bytes_per_token` is the growth over all GPUs. Other processes that use a GPU during the measurement, such as ComfyUI, add to the figure.
 
 A measurement is valid for one image tag, because a new engine build can change the memory. After an update, the fit uses the old figure with a warning until the owner runs the measurement again. A stack with a Strata chat model and no measurement cannot be applied.
 
-The measurement stops the models that llama-swap runs, like the benchmark. The TUI and the console say so before it starts.
+The measurement stops the models that llama-swap runs, like the benchmark. The TUI (`m`) and the console (Measure memory) start it, and the console says so on the Models page. One measurement or drafter test runs at a time.
 
 ### llama-swap entries
 
@@ -195,7 +206,7 @@ A stack is local by nature. The rules and the providers do not apply to a stack 
 `/v1/audio/speech` takes the `/tts` options of `llama-server`, which include a reference clip in `speaker_ref_b64`. Any client with a key can then clone a voice from any clip. Voice cloning makes convincing impersonation easy, so it is off by default:
 
 - `voice_cloning` on a stack, and on a router client, default `false`. The router refuses a speech request with a reference clip unless both allow it.
-- A `speaker` clip that the owner sets on a member is not a per-request clone. It is allowed with `voice_cloning: false`.
+- A `speaker` clip that the owner sets on a member is not a per-request clone. It is allowed with `voice_cloning: false`. The router adds it after the refusal check, so a client cannot replace it.
 - The reference clips in `/var/lib/sibyl/voices/` are readable by the `sibyl` user only. The System API takes a clip through `PUT /voices/{name}` and checks that it is a WAV or MP3 file of at most 60 seconds.
 - `/tts` is outside `/v1/`, so the router and Caddy never expose it.
 
@@ -223,7 +234,7 @@ The model list shows `speech` and `transcription` models, and a Measure action f
 
 1. Make sure that `b13082` runs the voice models on HIP and on Vulkan on the test host, and record their VRAM. Done on 2026-12-17, see [Measurements](#measurements).
 2. Mark speech and transcription models in the scan, and serve each one alone through llama-swap and the router. Done on 2026-12-17. A voice model runs on one GPU in place of the chat models pinned there, with a context of 4,096 or 8,192 tokens.
-3. Add the measurement job, for Strata packs and voice models.
+3. Add the measurement job, for Strata packs and voice models. Done on 2026-12-18.
 4. Add `stacks.yaml`, the stack fit, the llama-swap entries and sets, and the System API routes.
 5. Add stack names, the audio rewrite, the cloning policy and the background load to the router.
 6. Add the Stacks tab to the TUI and the web console.
