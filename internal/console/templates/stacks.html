@@ -1,0 +1,38 @@
+{{define "title"}}Stacks{{end}}
+{{define "content"}}
+<h1>Stacks</h1>
+{{with .FlashError}}<p class="error" role="alert">{{.}}</p>{{end}}
+{{with .Error}}<p class="error" role="alert">{{.}}</p>{{end}}
+<p class="muted">A stack runs a chat model and its voice models together under one name. A client sends the stack name as the model. The bars show <span class="key-e">embedding</span>, <span class="key-v">voice</span> and <span class="key-c">chat</span> memory on each GPU.</p>
+<p><a href="/console/stacks/edit">New stack</a></p>
+{{range .Stacks}}
+<section class="card">
+  <h2 class="mono">{{.Name}}</h2>
+  {{template "fit" .}}
+  <div class="actions">
+    <a href="/console/stacks/edit?name={{.Name}}">Edit</a>
+    <form method="post" action="/console/stacks/load"><input type="hidden" name="name" value="{{.Name}}"><button type="submit" class="link">Load</button></form>
+    <form method="post" action="/console/stacks/delete"><input type="hidden" name="name" value="{{.Name}}">
+      <details><summary>Delete</summary><button type="submit" class="danger">Delete the stack {{.Name}}. The models stay installed.</button></details></form>
+  </div>
+</section>
+{{else}}
+<section class="card"><p class="muted">No stacks yet.</p></section>
+{{end}}
+<section class="card">
+  <h2>Reference clips</h2>
+  <p class="muted">A voice with a speaker always speaks with that clip. Use 10 to 30 seconds of one person, as WAV or MP3. The limit is 60 seconds.</p>
+  {{if .Voices}}<table>
+    <thead><tr><th>Clip</th><th>Format</th><th class="num">Length</th><th>Used by</th><th></th></tr></thead>
+    <tbody>
+    {{range .Voices}}<tr><td class="mono">{{.Name}}</td><td>{{.Format}}</td><td class="num">{{printf "%.1f" .Seconds}} s</td><td>{{join .UsedBy ", "}}</td>
+      <td>{{if not .UsedBy}}<form method="post" action="/console/stacks/voice/delete"><input type="hidden" name="name" value="{{.Name}}"><button type="submit" class="link">Delete</button></form>{{end}}</td></tr>{{end}}
+    </tbody>
+  </table>{{end}}
+  <form method="post" action="/console/stacks/voice" enctype="multipart/form-data" class="stack">
+    <label>Name <input name="name" required pattern="[a-z0-9][a-z0-9\-]{0,31}" placeholder="shadow"></label>
+    <label>File <input type="file" name="clip" accept=".wav,.mp3,audio/wav,audio/mpeg" required></label>
+    <button type="submit">Upload clip</button>
+  </form>
+</section>
+{{end}}

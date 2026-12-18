@@ -50,6 +50,9 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Body != nil {
 		b, _ := io.ReadAll(r.Body)
 		_ = json.Unmarshal(b, &body)
+		if strings.HasPrefix(key, "PUT /voices/") {
+			body = map[string]any{"bytes": len(b), "head": string(b[:min(len(b), 4)])}
+		}
 		if key == "PUT /router/profiles" {
 			f.profiles = router.ProfilesFile{}
 			_ = json.Unmarshal(b, &f.profiles)
@@ -134,6 +137,25 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, `{"ok":false,"error":"refused by hostd"}`)
 	case "POST /router/clients":
 		_, _ = io.WriteString(w, `{"name":"phone","policy":"hybrid","key":"sib-secret-key"}`)
+	case "GET /stacks":
+		_, _ = io.WriteString(w, `[{"name":"hermes","stack":{"chat":"qwen","min_ctx":64000,"speech":[{"name":"default","model":"vox","speaker":"shadow"}]},
+			"members":[{"entry":"hermes.chat","model":"qwen","role":"chat","gpus":[0,1],"bytes":19799572992,"measured":true},
+			{"entry":"hermes.speech.default","model":"vox","role":"speech","voice":"default","speaker":"shadow","gpus":[0],"bytes":7251845120}],
+			"gpus":[{"index":0,"total_bytes":25753026560,"voice_bytes":7251845120,"chat_bytes":8240060672}],"chat_ctx":64000,"fits":true,
+			"notes":["vox has no measurement; the fit uses an estimate"]}]`)
+	case "GET /voices":
+		_, _ = io.WriteString(w, `[{"name":"shadow","format":"mp3","bytes":207724,"seconds":12.98,"used_by":["hermes"]},{"name":"spare","format":"wav","seconds":3}]`)
+	case "POST /stacks/new1/fit":
+		minCtx, _ := body["min_ctx"].(float64)
+		out := map[string]any{"name": "new1", "stack": body, "fits": minCtx <= 64000, "chat_ctx": 64000,
+			"members": []map[string]any{{"entry": "new1.chat", "model": "qwen", "role": "chat", "gpus": []int{0}, "bytes": 1 << 30, "measured": true}},
+			"gpus":    []map[string]any{{"index": 0, "total_bytes": 25753026560, "chat_bytes": 1 << 30}}}
+		if minCtx > 64000 {
+			out["error"] = "stack new1: the chat model gets 64000 tokens, less than min_ctx 90000 <b>"
+		}
+		_ = json.NewEncoder(w).Encode(out)
+	case "PUT /voices/shadow":
+		_, _ = io.WriteString(w, `{"name":"shadow","format":"wav","bytes":44,"seconds":2}`)
 	case "DELETE /router/calibration":
 		_, _ = io.WriteString(w, `{"deleted":2}`)
 	default:

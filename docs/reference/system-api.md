@@ -223,6 +223,7 @@ A stack is a chat model and its voice models, which run together under one name.
 | `GET /stacks` | None | A list of stack fits | Each stack with its members, their GPUs and memory, and the context of the chat model. |
 | `PUT /stacks/{name}` | The stack | The apply result | Checks the stack and its fit, saves it in `stacks.yaml`, and applies. `422` when a check or the fit fails, with the reason. A failed `PUT` leaves `stacks.yaml` as it was. |
 | `DELETE /stacks/{name}` | None | The apply result | Removes the stack and its llama-swap entries. `404` if it does not exist. |
+| `POST /stacks/{name}/fit` | The stack | A stack fit | Runs the checks and the fit of the stack, and saves nothing. A stack that fails a check comes back with `fits: false` and the reason, not `422`. The TUI and the console show it before the save. |
 | `POST /stacks/{name}/load` | None | `202`, `{"status": "loading", "members"}` | Loads every member, one after another. The first load stops the models that cannot run with the stack. `409` while the stack loads. |
 | `GET /voices` | None | A list of clips | Each reference clip: `name`, `format`, `bytes`, `seconds` and `used_by` (the stacks that speak with it). |
 | `PUT /voices/{name}` | The WAV or MP3 file | The clip | Stores a reference clip. `422` for a file that is not WAV or MP3, or that is shorter than 1 second or longer than 60 seconds. The body is at most 16 MiB. |

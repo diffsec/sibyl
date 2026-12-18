@@ -108,7 +108,7 @@ A stack runs a chat model and its voice models together under one name. A voice 
      --data-binary @shadow.mp3 https://<address>:8443/system/voices/shadow
    ```
 
-4. Save the stack. The first voice is the default:
+4. Save the stack on the TUI Stacks screen (`7`), on the console Stacks page, or with the API. The TUI and the console show the fit before they save. The first voice is the default:
 
    ```bash
    curl --cacert sibyl-ca.crt -H "Authorization: Bearer $API_KEY" -X PUT \
@@ -138,6 +138,8 @@ A client then sends the stack name as `model`:
 A voice with a `speaker` always speaks with that clip. The router adds the clip to the request and drops the `voice` field, which `llama-server` refuses next to a clip. A client cannot send its own clip unless both the client and the stack have `voice_cloning: true`.
 
 The plain model IDs still work, but a plain entry and a stack entry of one model never run together. `GET /system/stacks` shows where each member runs and the context that the chat model gets.
+
+`GET /v1/models` lists the stack with `context_length`, its voices, and the image input of its chat model. A client such as Hermes reads the context from there.
 
 ## Download a gated or private model
 

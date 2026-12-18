@@ -212,6 +212,7 @@ func (s *Server) Handler() http.Handler {
 	auth.HandleFunc("PUT /stacks/{name}", s.putStack)
 	auth.HandleFunc("DELETE /stacks/{name}", s.deleteStack)
 	auth.HandleFunc("POST /stacks/{name}/load", s.loadStack)
+	auth.HandleFunc("POST /stacks/{name}/fit", s.fitStackPreview)
 	auth.HandleFunc("GET /voices", s.getVoices)
 	auth.HandleFunc("PUT /voices/{name}", s.putVoice)
 	auth.HandleFunc("DELETE /voices/{name}", s.deleteVoice)

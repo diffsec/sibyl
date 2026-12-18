@@ -8,7 +8,7 @@ Status on 2026-10-30: steps 7.1 to 7.4 are built, including the host update cont
 
 The web console is a browser view of the `sibyl` TUI. It lets the owner manage the box from a laptop or a phone without SSH. It uses the System API, and it adds no new powers.
 
-- The console does what the six TUI screens do: Status, Hardware, Models, Downloads, Host and Router (`internal/tui/app.go`). A change made in one shows in the other.
+- The console does what the seven TUI screens do: Status, Hardware, Models, Downloads, Host, Router and Stacks (`internal/tui/app.go`). A change made in one shows in the other.
 - The console calls the same System API routes as the TUI, through the same handlers. It adds no route that the TUI cannot use. A security check that the System API makes, such as the refusals in `internal/hostd`, holds for both.
 - The console works on the LAN only, on the ports that Sibyl already opens. It adds no new firewall rule.
 - The console does not replace Open WebUI for chat. It links to Open WebUI on port 443.
@@ -84,7 +84,7 @@ The unit `sibyl-hostd-auth.service` has no network, a read-only system and four 
 
 ### Pages
 
-The console has the pages Router, Models, Downloads, Hardware, Host, Status and Setup.
+The console has the pages Router, Models, Stacks, Downloads, Hardware, Host, Status and Setup.
 
 | Page | Shows | Controls |
 |---|---|---|
@@ -96,7 +96,10 @@ The console has the pages Router, Models, Downloads, Hardware, Host, Status and 
 | Downloads | Hugging Face search, the queue with progress | Search, pick a file, start, cancel, retry, set the Hugging Face token |
 | Host | Hostname, network, Tailscale, users, SSH keys, model pools | Change each, with the same checks as `sibyl-hostd` |
 | Router | Clients, providers, profiles and rules, calibration, last decisions | Every control of the TUI Router screen, including `m`, `r`, `c`, `s`, `a` and `C` |
+| Stacks | Each model stack: a bar of the embedding, voice and chat memory on each GPU, the members, the chat context and the notes. The reference clips. | New stack, edit, check the fit (`POST /stacks/{name}/fit`), save and apply, load, delete. Upload a clip, delete a clip that no stack uses |
 | Setup | The steps of `sibyl setup` | A link to the page of each step |
+
+The Stacks page draws each GPU bar as an SVG, because the CSP has no `style-src 'unsafe-inline'` for a width in a `style` attribute. The edit page shows the Save button only after a fit check that passes. `PUT /stacks/{name}` checks the fit again, so a change after the check cannot save a stack that does not fit.
 
 The Router page shows the calibration cells per local model as a table. The rules move with up and down buttons, which need no script.
 

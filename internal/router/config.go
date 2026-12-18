@@ -474,6 +474,9 @@ type LocalStack struct {
 	// context that it runs with.
 	Chat    string `json:"chat"`
 	Context int    `json:"context,omitempty"`
+	// ChatModel is the model ID of the chat member, for its capabilities
+	// in the model list.
+	ChatModel string `json:"chat_model,omitempty"`
 	// Speech lists the speech members. The first is the default voice.
 	Speech []LocalVoice `json:"speech,omitempty"`
 	// Transcription is the entry of the transcription model, if any.

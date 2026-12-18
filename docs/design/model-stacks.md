@@ -229,6 +229,7 @@ The reference implementation of Chatterbox adds Resemble AI's PerTh watermark to
 | `GET /stacks` | None | The stacks with their fits | Each stack with its members, their GPUs and reservations, and the chat context |
 | `PUT /stacks/{name}` | The stack | The apply result | Checks the name and the members, runs the fit, and applies |
 | `DELETE /stacks/{name}` | None | The apply result | Removes the stack and its entries |
+| `POST /stacks/{name}/fit` | The stack | The fit | The fit of an edit, saved nowhere |
 | `POST /stacks/{name}/load` | None | `202` | Loads every member |
 | `POST /models/{id}/measure` | None | `202` | Starts a measurement |
 | `GET /models/{id}/measure` | None | The measurement job | Status and result |
@@ -247,7 +248,7 @@ The model list shows `speech` and `transcription` models, and a Measure action f
 3. Add the measurement job, for Strata packs and voice models. Done on 2026-12-18.
 4. Add `stacks.yaml`, the stack fit, the llama-swap entries and sets, and the System API routes. Done on 2026-12-18.
 5. Add stack names, the audio rewrite, the cloning policy and the background load to the router. Done on 2026-12-18.
-6. Add the Stacks tab to the TUI and the web console.
+6. Add the Stacks tab to the TUI and the web console. Done on 2026-12-18. The TUI has a seventh screen, Stacks, and the console a Stacks page, because a stack spans models. `POST /stacks/{name}/fit` gives the fit of an edit before the save.
 7. Point Hermes at the `hermes` stack, in the `sibyl-agent` repository. Set Open WebUI's audio engine through the System API.
 
 ## Open items

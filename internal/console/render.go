@@ -88,9 +88,10 @@ var funcs = template.FuncMap{
 }
 
 // parsePages parses each page with the layout. A page file defines
-// "title" and "content", and may define partials that htmx asks for.
+// "title" and "content", and may define partials that htmx asks for. A
+// file whose name starts with an underscore holds partials for every page.
 func parsePages() map[string]*template.Template {
-	layout := template.Must(template.New("layout.html").Funcs(funcs).ParseFS(templateFS, "templates/layout.html"))
+	layout := template.Must(template.New("layout.html").Funcs(funcs).ParseFS(templateFS, "templates/layout.html", "templates/_*.html"))
 	pages := map[string]*template.Template{}
 	names, err := fs.Glob(templateFS, "templates/*.html")
 	if err != nil {
@@ -98,7 +99,7 @@ func parsePages() map[string]*template.Template {
 	}
 	for _, n := range names {
 		name := strings.TrimSuffix(strings.TrimPrefix(n, "templates/"), ".html")
-		if name == "layout" {
+		if name == "layout" || strings.HasPrefix(name, "_") {
 			continue
 		}
 		pages[name] = template.Must(template.Must(layout.Clone()).ParseFS(templateFS, n))
