@@ -24,7 +24,9 @@
         <a href="/console/models/drafters?id={{.ID}}">Drafters</a>
         {{if not .Engine}}<a href="/console/models/adapters?id={{.ID}}">Adapters</a>{{end}}
         <form method="post" action="/console/models/bench"><input type="hidden" name="id" value="{{.ID}}">
-          <button type="submit" class="link">Benchmark</button></form>{{end}}
+          <button type="submit" class="link">Benchmark</button></form>
+        {{if not .Settings.Embedding}}<form method="post" action="/console/models/measure"><input type="hidden" name="id" value="{{.ID}}">
+          <button type="submit" class="link">Measure memory</button></form>{{end}}{{end}}
         {{if .CanInstallVision}}<details{{if eq $.VisionID .ID}} open{{end}}>
           <summary aria-label="Install vision companion for {{.ID}}">Install vision companion</summary>
           <form method="post" action="/console/models/vision" class="stack">
@@ -42,6 +44,6 @@
     {{end}}
     </tbody>
   </table>
-  <p class="muted">Load stops the models that cannot run with the chosen one: a model that spans the GPUs runs alone, with the embedding models. A benchmark unloads the running models and takes a few minutes.</p>
+  <p class="muted">Load stops the models that cannot run with the chosen one: a model that spans the GPUs runs alone, with the embedding models. A benchmark unloads the running models and takes a few minutes. Measure memory unloads them too, and loads the model alone, once for a voice model and twice for a chat model, to read the GPU memory that it uses.</p>
 </section>
 {{end}}

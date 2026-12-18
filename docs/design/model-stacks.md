@@ -129,21 +129,32 @@ A chat model can be in more than one stack, and it can also run alone. Each use 
 
 Strata packs have no `meta` and no `fit` (`docs/reference/system-api.md`). The audio decoders of the voice models allocate compute buffers that the estimate does not see. A measurement gives both of them a figure.
 
-`POST /models/{id}/measure` asks the host agent to load the model alone and read the VRAM in use on each GPU from sysfs. The model is loaded twice for a chat model, at two context sizes, and once for a voice model. The result is stored in `models.yaml` with the model's settings:
+`POST /models/{id}/measure` (`internal/api/measure.go`) runs the model through llama-swap, as the drafter test does, so the measurement uses the same command line as production. The host agent is not involved. For each context, the System API does these steps:
 
-```yaml
-inkling-2-mini-strata--inkling-2-mini-sq-20:
-  measured:
-    image_tag: sha-0e3012d
-    base_bytes: [8100000000, 13900000000]   # per GPU, at the smaller context
-    bytes_per_token: 61000                  # across all GPUs
+1. It sets the model's `ctx_size` and applies the configuration.
+2. It unloads llama-swap's models, and reads `mem_info_vram_used` of each GPU from sysfs until the value stops falling.
+3. It sends one request of the model's kind and samples the VRAM every 100 ms: a short chat completion, a speech request of about 7 s of audio, or a transcription of a 2 s tone.
+4. It records the peak less the first reading, for each GPU.
+
+A chat model runs at 4,096 and 16,384 tokens, or at its native context when that is smaller. A voice model runs once, at its own context. Afterwards the model's `ctx_size` setting comes back, and llama-swap unloads the model.
+
+The result is `/var/lib/sibyl/config/measurements/<id>.json`, not `models.yaml`, because `PUT /models/{id}` replaces the whole settings entry of a model:
+
+```json
+{
+  "model": "inkling-2-mini-strata--inkling-2-mini-sq-20",
+  "image_tag": "sha-0e3012d",
+  "contexts": [4096, 16384],
+  "bytes": [[8100000000, 13900000000], [8500000000, 14200000000]],
+  "bytes_per_token": 56000
+}
 ```
 
-The numbers above show the shape only. They are not measured values.
+The numbers above show the shape only. They are not measured values. `bytes[i][g]` is the VRAM on detected GPU `g` at `contexts[i]`, and `bytes_per_token` is the growth over all GPUs. Other processes that use a GPU during the measurement, such as ComfyUI, add to the figure.
 
 A measurement is valid for one image tag, because a new engine build can change the memory. After an update, the fit uses the old figure with a warning until the owner runs the measurement again. A stack with a Strata chat model and no measurement cannot be applied.
 
-The measurement stops the models that llama-swap runs, like the benchmark. The TUI and the console say so before it starts.
+The measurement stops the models that llama-swap runs, like the benchmark. The TUI (`m`) and the console (Measure memory) start it, and the console says so on the Models page. One measurement or drafter test runs at a time.
 
 ### llama-swap entries
 
@@ -223,7 +234,7 @@ The model list shows `speech` and `transcription` models, and a Measure action f
 
 1. Make sure that `b13082` runs the voice models on HIP and on Vulkan on the test host, and record their VRAM. Done on 2026-12-17, see [Measurements](#measurements).
 2. Mark speech and transcription models in the scan, and serve each one alone through llama-swap and the router. Done on 2026-12-17. A voice model runs on one GPU in place of the chat models pinned there, with a context of 4,096 or 8,192 tokens.
-3. Add the measurement job, for Strata packs and voice models.
+3. Add the measurement job, for Strata packs and voice models. Done on 2026-12-18.
 4. Add `stacks.yaml`, the stack fit, the llama-swap entries and sets, and the System API routes.
 5. Add stack names, the audio rewrite, the cloning policy and the background load to the router.
 6. Add the Stacks tab to the TUI and the web console.

@@ -134,6 +134,42 @@ type Model struct {
 	// Drafters is the number of drafters on Hugging Face, from the last
 	// search. It is nil until a search finishes.
 	Drafters *int `json:"drafters,omitempty"`
+	// Measured is the last measurement of the model's VRAM, if one ran.
+	Measured *Measurement `json:"measured,omitempty"`
+}
+
+// Measurement is the VRAM that a model used on each GPU at each measured
+// context (POST /models/{id}/measure).
+type Measurement struct {
+	ImageTag      string    `json:"image_tag"`
+	Contexts      []int     `json:"contexts"`
+	Bytes         [][]int64 `json:"bytes"`
+	BytesPerToken int64     `json:"bytes_per_token,omitempty"`
+	Stale         bool      `json:"stale,omitempty"`
+}
+
+// Line sums up a measurement: the VRAM at each context, and the growth per
+// 1,000 tokens of a chat model.
+func (m *Measurement) Line() string {
+	if m == nil || len(m.Contexts) == 0 || len(m.Bytes) != len(m.Contexts) {
+		return ""
+	}
+	parts := make([]string, len(m.Contexts))
+	for i, c := range m.Contexts {
+		var total int64
+		for _, b := range m.Bytes[i] {
+			total += b
+		}
+		parts[i] = fmt.Sprintf("%.1f GiB at %d tokens", float64(total)/(1<<30), c)
+	}
+	s := strings.Join(parts, ", ")
+	if m.BytesPerToken > 0 {
+		s += fmt.Sprintf(", %.0f MiB per 1,000 tokens", float64(m.BytesPerToken*1000)/(1<<20))
+	}
+	if m.Stale {
+		s += ", measured with image " + m.ImageTag + " (measure again)"
+	}
+	return s
 }
 
 // VisionAvailable reports whether this chat model has a matching companion.
@@ -379,6 +415,12 @@ func (c *Client) DeleteModel(ctx context.Context, id string) (ApplyResult, error
 
 func (c *Client) StartBenchmark(ctx context.Context, id string) error {
 	return c.do(ctx, http.MethodPost, "/models/"+url.PathEscape(id)+"/benchmark", nil, nil)
+}
+
+// StartMeasure measures the VRAM that a model uses. It unloads the running
+// models.
+func (c *Client) StartMeasure(ctx context.Context, id string) error {
+	return c.do(ctx, http.MethodPost, "/models/"+url.PathEscape(id)+"/measure", nil, nil)
 }
 
 // StartOptimize starts the optimizer for a model. advisor is a router

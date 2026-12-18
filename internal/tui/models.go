@@ -128,7 +128,7 @@ func (v *modelsView) help() string {
 		}
 		return formHelp(false)
 	}
-	help := "↑/↓ select · enter edit · l load or unload · f find a drafter · A find an adapter · b benchmark · o optimize · a apply · d delete"
+	help := "↑/↓ select · enter edit · l load or unload · f find a drafter · A find an adapter · b benchmark · m measure memory · o optimize · a apply · d delete"
 	if m, ok := v.selected(); ok && m.CanInstallVision() {
 		help += " · v install vision"
 	}
@@ -564,6 +564,18 @@ func (v *modelsView) update(msg tea.Msg) tea.Cmd {
 						return noteMsg{"benchmark of " + id + " queued; it unloads running models and takes a few minutes", true}
 					}
 				}
+			case "m":
+				if m, ok := v.selected(); ok {
+					id := m.ID
+					return func() tea.Msg {
+						ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+						defer cancel()
+						if err := v.c.StartMeasure(ctx, id); err != nil {
+							return noteMsg{"measure " + id + ": " + err.Error(), false}
+						}
+						return noteMsg{"measuring " + id + "; it unloads running models and loads this one alone, once or twice", true}
+					}
+				}
 			}
 			return nil
 		}
@@ -783,6 +795,9 @@ func (v *modelsView) details(m client.Model) string {
 		fmt.Fprintf(&b, "Drafter   %s\n", sp.DraftModel)
 	case m.Drafters != nil && *m.Drafters > 0:
 		fmt.Fprintf(&b, "Drafter   %s\n", mutedSty.Render(fmt.Sprintf("none · %d on Hugging Face · f finds them", *m.Drafters)))
+	}
+	if line := m.Measured.Line(); line != "" {
+		fmt.Fprintf(&b, "Measured  %s\n", line)
 	}
 	if bench := benchLine(m.Benchmark); bench != "" {
 		b.WriteString("\n" + bench + "\n")
