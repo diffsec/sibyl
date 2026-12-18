@@ -26,7 +26,7 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/sibyl-hostd ./cmd/
 FROM scratch AS variants
 COPY os/variants/ /
 
-FROM quay.io/fedora/fedora-bootc:45@sha256:7801f7580f8bbd44c2bddfd4c00cc7d3e69302318190135291c394cf026e99d4
+FROM quay.io/fedora/fedora-bootc:45@sha256:764079a45f3d014ff08d9b42dc7a1d1ad257a2600b6b3cd9c3f2d208c4e54151
 
 ARG GPU_VARIANT=amd
 ARG SIBYL_VERSION=dev
