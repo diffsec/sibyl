@@ -65,6 +65,9 @@ type Client struct {
 	// AllowHint lets the client ask for a provider with the X-Sibyl-Route
 	// request header.
 	AllowHint bool `yaml:"allow_hint,omitempty" json:"allow_hint,omitempty"`
+	// VoiceCloning lets the client send its own reference clip in a
+	// speech request. A stack must also allow it.
+	VoiceCloning bool `yaml:"voice_cloning,omitempty" json:"voice_cloning,omitempty"`
 	// Budget limits the client's provider spend. Nil means no limit.
 	Budget *Budget `yaml:"budget,omitempty" json:"budget,omitempty"`
 	// Calibrate lets the router keep a sample of the client's requests and
@@ -462,6 +465,36 @@ type LocalModel struct {
 	Adapters []LocalAdapter `json:"adapters,omitempty"`
 }
 
+// LocalStack is one model stack: a chat model and its voice models, which
+// llama-swap runs together. A client names the stack, and the router
+// sends each request to the member for its path.
+type LocalStack struct {
+	Name string `json:"name"`
+	// Chat is the llama-swap entry of the chat model, and Context the
+	// context that it runs with.
+	Chat    string `json:"chat"`
+	Context int    `json:"context,omitempty"`
+	// Speech lists the speech members. The first is the default voice.
+	Speech []LocalVoice `json:"speech,omitempty"`
+	// Transcription is the entry of the transcription model, if any.
+	Transcription string `json:"transcription,omitempty"`
+	// Members are every entry of the stack, which the router loads
+	// together.
+	Members []string `json:"members"`
+	// VoiceCloning lets a client send its own reference clip, when the
+	// client also allows it.
+	VoiceCloning bool `json:"voice_cloning,omitempty"`
+}
+
+// LocalVoice is one speech member of a stack.
+type LocalVoice struct {
+	Name  string `json:"name"`
+	Entry string `json:"entry"`
+	// Speaker is the base64 of the owner's reference clip, which the
+	// router adds to each speech request as speaker_ref_b64.
+	Speaker string `json:"speaker,omitempty"`
+}
+
 // LocalAdapter is one LoRA adapter of a local model.
 type LocalAdapter struct {
 	ID string `json:"id"`
@@ -487,6 +520,8 @@ type Config struct {
 	Providers ProvidersFile
 	Profiles  ProfilesFile
 	Models    []LocalModel
+	// Stacks are the model stacks that llama-swap runs, from stacks.json.
+	Stacks []LocalStack
 	// Keys are the provider keys by provider name.
 	Keys map[string]string
 	// Catalog is the models.dev index that the System API keeps.
@@ -503,6 +538,7 @@ const (
 	ProvidersName = "providers.yaml"
 	ProfilesName  = "profiles.yaml"
 	ModelsName    = "models.json"
+	StacksName    = "stacks.json"
 	CatalogName   = catalog.FileName
 	KeysDir       = "keys"
 )
@@ -541,6 +577,13 @@ func LoadConfig(dir string) (*Config, error) {
 	if b, err := os.ReadFile(filepath.Join(dir, ModelsName)); err == nil {
 		if err := json.Unmarshal(b, &c.Models); err != nil {
 			return nil, fmt.Errorf("%s: %w", ModelsName, err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, StacksName)); err == nil {
+		if err := json.Unmarshal(b, &c.Stacks); err != nil {
+			return nil, fmt.Errorf("%s: %w", StacksName, err)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err

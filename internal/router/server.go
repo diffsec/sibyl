@@ -61,6 +61,8 @@ type Server struct {
 	localInflight atomic.Int64
 	// regen spots a client that sends the same conversation again.
 	regen regenTracker
+	// stackLoads tracks the background loads of stack members.
+	stackLoads stackLoads
 
 	mu    sync.RWMutex
 	cfg   *Config
@@ -92,7 +94,7 @@ func (s *Server) config() *Config {
 // change shows without reading them.
 func stampOf(dir string) string {
 	var b strings.Builder
-	names := []string{ClientsName, ProvidersName, ProfilesName, ModelsName, CatalogName, ExamplesName}
+	names := []string{ClientsName, ProvidersName, ProfilesName, ModelsName, StacksName, CatalogName, ExamplesName}
 	if es, err := os.ReadDir(filepath.Join(dir, KeysDir)); err == nil {
 		for _, e := range es {
 			names = append(names, filepath.Join(KeysDir, e.Name()))
@@ -174,6 +176,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/messages", s.authedMsg(s.messages))
 	mux.HandleFunc("POST /v1/messages/count_tokens", s.authedMsg(s.countTokens))
 	mux.HandleFunc("POST /v1/embeddings", s.authed(s.embeddings))
+	mux.HandleFunc("POST /v1/audio/speech", s.authed(s.speech))
+	mux.HandleFunc("POST /v1/audio/transcriptions", s.authed(s.transcription))
+	mux.HandleFunc("GET /v1/audio/voices", s.authed(s.audioVoices))
 	mux.HandleFunc("/v1/", s.authed(s.passthrough))
 	mux.HandleFunc("POST /sibyl/explain", s.explain)
 	mux.HandleFunc("POST /sibyl/classify", s.classifyText)
@@ -803,6 +808,9 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	e = entryFor(c, "chat", d)
+	if st, ok := s.stackOf(d); ok {
+		s.warmStack(st, st.Chat)
+	}
 	conv, _ := json.Marshal(req.Messages)
 	rkey := regenKey(c.Name, conv)
 	e.Regenerates = s.regen.earlier(rkey, start)
@@ -912,6 +920,9 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	e = entryFor(c, "messages", d)
+	if st, ok := s.stackOf(d); ok {
+		s.warmStack(st, st.Chat)
+	}
 	conv, _ := json.Marshal([]any{req.System, req.Messages})
 	rkey := regenKey(c.Name, conv)
 	e.Regenerates = s.regen.earlier(rkey, start)
@@ -1074,6 +1085,7 @@ func (s *Server) models(w http.ResponseWriter, r *http.Request) {
 		}
 		data = append(data, b)
 	}
+	data = append(data, stackModels(cfg)...)
 	names := make([]string, 0, len(cfg.Profiles.Profiles))
 	for n := range cfg.Profiles.Profiles {
 		names = append(names, n)

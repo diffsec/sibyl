@@ -93,6 +93,50 @@ curl --cacert sibyl-ca.crt -H "Authorization: Bearer $KEY" \
 
 The first request to a voice model loads it, which took 1 to 4 s on the test host.
 
+## Run a model stack
+
+A stack runs a chat model and its voice models together under one name. A voice model alone runs in place of the chat models on its GPU. In a stack, every member stays loaded, so a spoken reply does not wait for a load. The System API places each member and checks that they fit before it applies the stack.
+
+1. Install the chat model and the voice models.
+2. Measure each model that the stack uses. A Strata chat model needs a measurement. A voice model without one gets an estimate of twice its files and 1 GiB. See [Measure a model's memory](#measure-a-models-memory).
+3. If a voice must always speak with one person's voice, store a reference clip of 10 to 30 seconds of that voice:
+
+   ```bash
+   curl --cacert sibyl-ca.crt -H "Authorization: Bearer $API_KEY" -X PUT \
+     --data-binary @shadow.mp3 https://<address>:8443/system/voices/shadow
+   ```
+
+4. Save the stack. The first voice is the default:
+
+   ```bash
+   curl --cacert sibyl-ca.crt -H "Authorization: Bearer $API_KEY" -X PUT \
+     https://<address>:8443/system/stacks/hermes -d '{
+       "chat": "inkling-2-mini-sq-20-abliterated",
+       "min_ctx": 64000,
+       "speech": [
+         {"name": "default", "model": "voxcpm2-q8_0", "speaker": "shadow"},
+         {"name": "expressive", "model": "chatterbox-turbo-q8_0", "speaker": "shadow"}
+       ]
+     }'
+   ```
+
+   If the members do not fit, the System API returns `422` with the reason, and keeps the old stack.
+
+5. Load the stack with `POST /system/stacks/hermes/load`. A request to a member that is not loaded also loads the other members in the background.
+
+A client then sends the stack name as `model`:
+
+| Request | `model` | Goes to |
+|---|---|---|
+| `/v1/chat/completions`, `/v1/messages` | `hermes` | The chat model |
+| `/v1/audio/speech` | `hermes` | The default voice, or the voice that the `voice` field names |
+| `/v1/audio/speech` | `hermes:expressive` | The `expressive` voice |
+| `/v1/audio/transcriptions` | `hermes` | The transcription model |
+
+A voice with a `speaker` always speaks with that clip. The router adds the clip to the request and drops the `voice` field, which `llama-server` refuses next to a clip. A client cannot send its own clip unless both the client and the stack have `voice_cloning: true`.
+
+The plain model IDs still work, but a plain entry and a stack entry of one model never run together. `GET /system/stacks` shows where each member runs and the context that the chat model gets.
+
 ## Download a gated or private model
 
 A gated model needs a Hugging Face account that accepted the model's terms. A private model needs an account that can read it.

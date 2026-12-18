@@ -78,14 +78,20 @@ func (s *Server) writeRouterModels(installed []models.Model, settings map[string
 		}
 		out = append(out, lm)
 	}
-	body, err := json.MarshalIndent(out, "", "  ")
+	return s.writeRouterJSON(router.ModelsName, out)
+}
+
+// writeRouterJSON writes v as the router file called name, when it
+// changed. The router reloads a file whose size or time changes.
+func (s *Server) writeRouterJSON(name string, v any) error {
+	body, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return err
 	}
 	if err := os.MkdirAll(s.Paths.routerDir(), 0o750); err != nil {
 		return err
 	}
-	path := s.Paths.routerFile(router.ModelsName)
+	path := s.Paths.routerFile(name)
 	if cur, err := os.ReadFile(path); err == nil && bytes.Equal(cur, body) {
 		return nil
 	}
@@ -135,12 +141,13 @@ func (s *Server) saveYAML(name string, v any) error {
 }
 
 type routerClientView struct {
-	Name      string         `json:"name"`
-	Policy    router.Policy  `json:"policy"`
-	AllowHint bool           `json:"allow_hint"`
-	Builtin   bool           `json:"builtin"`
-	Budget    *router.Budget `json:"budget,omitempty"`
-	Calibrate bool           `json:"calibrate,omitempty"`
+	Name         string         `json:"name"`
+	Policy       router.Policy  `json:"policy"`
+	AllowHint    bool           `json:"allow_hint"`
+	Builtin      bool           `json:"builtin"`
+	Budget       *router.Budget `json:"budget,omitempty"`
+	Calibrate    bool           `json:"calibrate,omitempty"`
+	VoiceCloning bool           `json:"voice_cloning,omitempty"`
 }
 
 type routerProviderView struct {
@@ -164,6 +171,7 @@ func clientList(f router.ClientsFile) []routerClientView {
 		for _, c := range f.Clients {
 			if c.Name == name {
 				v.Policy, v.AllowHint, v.Budget, v.Calibrate = c.Policy, c.AllowHint, c.Budget, c.Calibrate
+				v.VoiceCloning = c.VoiceCloning
 			}
 		}
 		out = append(out, v)
@@ -171,7 +179,7 @@ func clientList(f router.ClientsFile) []routerClientView {
 	for _, c := range f.Clients {
 		if !router.Builtin(c.Name) {
 			out = append(out, routerClientView{Name: c.Name, Policy: c.Policy, AllowHint: c.AllowHint,
-				Budget: c.Budget, Calibrate: c.Calibrate})
+				Budget: c.Budget, Calibrate: c.Calibrate, VoiceCloning: c.VoiceCloning})
 		}
 	}
 	return out
@@ -198,6 +206,8 @@ type clientRequest struct {
 	Budget    *router.Budget `json:"budget,omitempty"`
 	// Calibrate lets the router keep samples of the client's requests.
 	Calibrate bool `json:"calibrate,omitempty"`
+	// VoiceCloning lets the client send its own reference clip.
+	VoiceCloning bool `json:"voice_cloning,omitempty"`
 }
 
 // postRouterClient creates a client and returns its key. The key is shown
@@ -236,7 +246,7 @@ func (s *Server) postRouterClient(w http.ResponseWriter, r *http.Request) {
 	}
 	c.Clients.Clients = append(c.Clients.Clients, router.Client{
 		Name: req.Name, KeySHA256: hash, Policy: req.Policy, AllowHint: req.AllowHint,
-		Budget: req.Budget, Calibrate: req.Calibrate,
+		Budget: req.Budget, Calibrate: req.Calibrate, VoiceCloning: req.VoiceCloning,
 	})
 	if err := s.saveClients(c.Clients); err != nil {
 		writeError(w, http.StatusUnprocessableEntity, err)
@@ -319,9 +329,10 @@ func (s *Server) putRouterClient(w http.ResponseWriter, r *http.Request) {
 	case i >= 0:
 		cl := &c.Clients.Clients[i]
 		cl.Policy, cl.AllowHint, cl.Budget, cl.Calibrate = req.Policy, req.AllowHint, req.Budget, req.Calibrate
+		cl.VoiceCloning = req.VoiceCloning
 	case router.Builtin(name):
 		c.Clients.Clients = append(c.Clients.Clients, router.Client{Name: name, Policy: req.Policy,
-			AllowHint: req.AllowHint, Budget: req.Budget, Calibrate: req.Calibrate})
+			AllowHint: req.AllowHint, Budget: req.Budget, Calibrate: req.Calibrate, VoiceCloning: req.VoiceCloning})
 	default:
 		writeError(w, http.StatusNotFound, fmt.Errorf("no client %q", name))
 		return

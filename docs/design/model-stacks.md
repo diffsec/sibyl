@@ -88,22 +88,22 @@ A stack has a name, one chat model, and its voice members. Each member is an ins
 # /var/lib/sibyl/config/stacks.yaml
 stacks:
   hermes:
-    chat: inkling-2-mini-strata--inkling-2-mini-sq-20
+    chat: inkling-2-mini-sq-20-abliterated
     min_ctx: 64000          # the apply fails when the fit gives less
     speech:
-      default: voxcpm2-q8_0
-      expressive: chatterbox-turbo-q8_0
+      - {name: default, model: voxcpm2-q8_0, speaker: shadow}
+      - {name: expressive, model: chatterbox-turbo-q8_0, speaker: shadow}
     transcription: qwen3-asr-1.7b-q8_0
     voice_cloning: false    # see Security
 ```
 
 - `chat` is required. A stack has one chat model.
-- `speech` maps a voice name to a speech model. The first name is the default.
+- `speech` lists the voices: a name, a speech model and an optional `speaker`. It is a list, so that the first voice is the default. A YAML map has no order.
 - `transcription` is optional.
 - `min_ctx` is optional. Hermes refuses a model with less than 64,000 tokens of context (`MINIMUM_CONTEXT_LENGTH` in `agent/model_metadata.py` of Hermes), so the Hermes stack sets it.
-- `speaker` on a speech member names a reference clip in `/var/lib/sibyl/voices/`. The member then always speaks with that voice. The router adds the clip to each speech request as `speaker_ref_b64`, because `llama-server` does not read `--tts-speaker-file`. In llama.cpp `b13082`, only `llama-tts` reads that flag (`set_examples({LLAMA_EXAMPLE_TTS})` in `common/arg.cpp`).
+- `speaker` on a speech member names a reference clip in `/var/lib/sibyl/config/voices/`. The member then always speaks with that voice. The System API puts the clip, as base64, in the router's `stacks.json`, and the router adds it to each speech request as `speaker_ref_b64`. `llama-server` does not read `--tts-speaker-file`: in llama.cpp `b13082`, only `llama-tts` reads that flag (`set_examples({LLAMA_EXAMPLE_TTS})` in `common/arg.cpp`). The router container then needs no new mount.
 
-A stack name must not be the ID of an installed model, `auto`, or `auto:<profile>`. The System API refuses such a name.
+A stack name must not be the ID of an installed model, `auto`, or the name of a routing profile. The System API refuses such a name.
 
 ### Model kinds
 
@@ -119,7 +119,11 @@ The fit of a stack runs in three steps:
 2. It reserves each voice member on its GPU. A voice member is pinned to one GPU, never spanned. The System API puts each one on the GPU with the most free memory after step 1.
 3. It fits the chat model in the memory that is left, with the existing per-GPU split (`effective` in `internal/api/api.go`).
 
-The reservation of a voice member is its measured memory when a measurement exists (see [Measurement](#measurement)). Otherwise it is the weights, the projector and the context, which the estimate gives as for a vision model.
+The reservation of a voice member is its measured memory when a measurement exists (see [Measurement](#measurement)). Otherwise it is twice the size of its files, and 1 GiB (`voiceEstimate` in `internal/api/stacks.go`). The file sizes miss the compute buffers of the audio decoders: VoxCPM2 used 2.1 times its files at 4,096 tokens, Chatterbox Turbo 2.8 times, and Fish Audio S2 Pro 1.5 times.
+
+A GGUF chat model gets the context fit of `effective` with the voice members held on their GPUs. A Strata or Edge0 chat model has no estimate, so its measurement decides. Its context is its `ctx_size`, or else the larger of 32,768 tokens and `min_ctx`. The context beyond the measured one adds `bytes_per_token`, shared by the GPUs that the measurement used. The fit leaves 512 MiB free on each GPU.
+
+On Sibyl on 2026-12-18, `inkling-2-mini-sq-20-abliterated` measured 7.7 GiB on GPU 0 and 10.8 GiB on GPU 1, at both 4,096 and 16,384 tokens. Its context costs 93 bytes per token, so the Strata engine allocates its cache when it starts.
 
 If the chat model gets less than `min_ctx`, the apply fails. The error names the stack, the context that fits, and the members that take the most memory.
 
@@ -169,7 +173,9 @@ For each stack, the System API writes one llama-swap entry for each member, unde
 
 The matrix gets one set for each stack: every member entry, and every embedding model. The members of a stack get the same high evict cost as the embedding models. llama-swap then evicts a member only when another set needs its GPU.
 
-The plain entries of the same models stay, so a client can still name a model directly. A plain entry and a stack entry of the same file never run together, because no set holds both.
+The plain entries of the same models stay, so a client can still name a model directly. A plain entry and a stack entry of the same file never run together, because no set holds both. The stack entries are unlisted in llama-swap, and the router lists the stack name instead.
+
+A stack whose fit fails, or that loses a member, gets no entries and no set. The apply reports it as an issue, and the other models still run.
 
 ### Loading
 
@@ -185,12 +191,14 @@ The router resolves a stack name to a member entry by the path of the request:
 | Path | `model` in the request | Entry |
 |---|---|---|
 | `/v1/chat/completions`, `/v1/messages` | `hermes` | `hermes.chat` |
-| `/v1/audio/speech` | `hermes` | `hermes.speech.default` |
+| `/v1/audio/speech` | `hermes` | `hermes.speech.default`, or the voice that the `voice` field names |
 | `/v1/audio/speech` | `hermes:expressive` | `hermes.speech.expressive` |
 | `/v1/audio/transcriptions` | `hermes` | `hermes.transcription` |
 | `/v1/audio/voices` | `hermes` | The voice names of the stack |
 
-A speech request has `model` in a JSON body. A transcription request has it as a field of a multipart form. The router rewrites the field in both, and passes the rest of the request unchanged.
+A speech request has `model` in a JSON body. A transcription request has it as a field of a multipart form. The router rewrites the field in both, and passes the rest of the request unchanged. A speech request for a stack must be JSON, because the owner's clip goes into the JSON body.
+
+The `voice` field can also pick a stack voice. Hermes sends `model` and `voice` from its configuration and nothing else (`speech/synthesis/openai_compatible.py` of Hermes), so `voice: expressive` is how Hermes picks the second voice. A voice name that the stack does not know passes to the model unchanged. The router drops `voice` when it adds a clip, because `llama-server` refuses both.
 
 A stack is local by nature. The rules and the providers do not apply to a stack name, and the router records the decision as `stack`.
 
@@ -207,7 +215,7 @@ A stack is local by nature. The rules and the providers do not apply to a stack 
 
 - `voice_cloning` on a stack, and on a router client, default `false`. The router refuses a speech request with a reference clip unless both allow it.
 - A `speaker` clip that the owner sets on a member is not a per-request clone. It is allowed with `voice_cloning: false`. The router adds it after the refusal check, so a client cannot replace it.
-- The reference clips in `/var/lib/sibyl/voices/` are readable by the `sibyl` user only. The System API takes a clip through `PUT /voices/{name}` and checks that it is a WAV or MP3 file of at most 60 seconds.
+- The reference clips in `/var/lib/sibyl/config/voices/` have mode 0640. The System API takes a clip through `PUT /voices/{name}` and checks that it is a WAV or MP3 file of 1 to 60 seconds. It reads the length from the WAV header, or walks the MP3 frames.
 - `/tts` is outside `/v1/`, so the router and Caddy never expose it.
 
 The reference implementation of Chatterbox adds Resemble AI's PerTh watermark to its audio. The llama.cpp port is not known to do the same.
@@ -235,8 +243,8 @@ The model list shows `speech` and `transcription` models, and a Measure action f
 1. Make sure that `b13082` runs the voice models on HIP and on Vulkan on the test host, and record their VRAM. Done on 2026-12-17, see [Measurements](#measurements).
 2. Mark speech and transcription models in the scan, and serve each one alone through llama-swap and the router. Done on 2026-12-17. A voice model runs on one GPU in place of the chat models pinned there, with a context of 4,096 or 8,192 tokens.
 3. Add the measurement job, for Strata packs and voice models. Done on 2026-12-18.
-4. Add `stacks.yaml`, the stack fit, the llama-swap entries and sets, and the System API routes.
-5. Add stack names, the audio rewrite, the cloning policy and the background load to the router.
+4. Add `stacks.yaml`, the stack fit, the llama-swap entries and sets, and the System API routes. Done on 2026-12-18.
+5. Add stack names, the audio rewrite, the cloning policy and the background load to the router. Done on 2026-12-18.
 6. Add the Stacks tab to the TUI and the web console.
 7. Point Hermes at the `hermes` stack, in the `sibyl-agent` repository. Set Open WebUI's audio engine through the System API.
 
