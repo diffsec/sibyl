@@ -5,18 +5,24 @@ name: base images
 # them every pull request, so no Dependabot pull request can merge. Dependabot
 # opened no pull request for a new digest of the 45 tags after 2026-11-21.
 #
-# This workflow moves both pins every day with scripts/bump-base-image.sh.
-# A new digest of the same tag goes straight to main, and the workflow then
-# starts the image build on main. A push from the workflow's token starts no
-# workflow, but workflow_dispatch is the exception to that rule. If the build
-# fails, main publishes no images, and hosts stay on the last good build.
+# This workflow moves both pins every 6 hours with scripts/bump-base-image.sh.
+# On 2026-12-18 the 45 tag moved and its old manifest was gone within 16
+# hours, so a daily run left pull requests failing for most of a day.
+#
+# The main ruleset requires the license/cla status, so the workflow cannot
+# push to main. It pushes the base-image/auto branch, opens a pull request,
+# waits for license/cla, and squash-merges it. A push or a pull request from
+# the workflow's token starts no workflow, but workflow_dispatch is the
+# exception to that rule, so the workflow then starts the image build on
+# main. If the build fails, main publishes no images, and hosts stay on the
+# last good build.
 #
 # A new Fedora release is not moved here. Move it by hand, with
 # scripts/bump-base-image.sh <release> and an install test.
 
 on:
   schedule:
-    - cron: '23 4 * * *'
+    - cron: '23 */6 * * *'
   workflow_dispatch:
 
 permissions:
@@ -30,6 +36,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      pull-requests: write
       actions: write
     steps:
       - uses: actions/checkout@v7.0.1
@@ -37,10 +44,12 @@ jobs:
       - name: Move the pins to the current digests
         run: scripts/bump-base-image.sh
 
-      - name: Commit to main and start the image build
+      - name: Merge the new pins and start the image build
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
+          BRANCH: base-image/auto
+          TITLE: Pin the Fedora base images to their current digests
         run: |
           if git diff --quiet; then
             echo "The pins are current."
@@ -48,6 +57,27 @@ jobs:
           fi
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git commit -am 'Pin the Fedora base images to their current digests'
-          git push origin HEAD:main
+          git switch -c "$BRANCH"
+          git commit -am "$TITLE"
+          git push --force origin "$BRANCH"
+          head="$(git rev-parse HEAD)"
+          pr="$(gh pr list --repo "$REPO" --head "$BRANCH" --state open --json number --jq '.[0].number // empty')"
+          if [[ -z "$pr" ]]; then
+            gh pr create --repo "$REPO" --base main --head "$BRANCH" --title "$TITLE" \
+              --body 'The base images workflow moved the Fedora base image pins with scripts/bump-base-image.sh. It merges this pull request when license/cla passes.'
+          fi
+          # license/cla is the only status that the main ruleset requires.
+          for _ in $(seq 60); do
+            state="$(gh api "repos/$REPO/commits/$head/status" --jq '.statuses[] | select(.context == "license/cla") | .state' | head -n1)"
+            case "$state" in
+              success) break ;;
+              failure | error) echo "license/cla is $state."; exit 1 ;;
+            esac
+            sleep 10
+          done
+          if [[ "$state" != success ]]; then
+            echo "license/cla did not pass within 10 minutes."
+            exit 1
+          fi
+          gh pr merge "$BRANCH" --repo "$REPO" --squash --delete-branch --match-head-commit "$head"
           gh workflow run bootc.yml --repo "$REPO" --ref main
