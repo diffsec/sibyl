@@ -82,6 +82,8 @@ curl --cacert sibyl-ca.crt -H "Authorization: Bearer $KEY" -H "Content-Type: app
   -d '{"model":"<speech model id>","input":"Hello from Sibyl."}'
 ```
 
+`llama-server` makes only `wav` and `pcm`. The router sends `wav` when a request asks for another `response_format`, such as `mp3` or `opus`, so convert the file if you need another format.
+
 Add `"stream_format":"audio"` to the body to get the audio as the model makes it. On the test host, the first audio arrived in 0.05 to 0.16 s.
 
 Transcribe a file:
