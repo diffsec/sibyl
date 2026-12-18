@@ -272,15 +272,24 @@ func (s *Server) speech(w http.ResponseWriter, r *http.Request) {
 			}
 			entry = v.Entry
 			m["model"], _ = json.Marshal(entry)
-			if body, err = json.Marshal(m); err != nil {
-				fail(err)
-				return
-			}
 		case ref != "" && !c.VoiceCloning:
 			fail(refuse(http.StatusForbidden, "client %q cannot send a reference clip: voice cloning is off", c.Name))
 			return
 		default:
 			entry = model
+		}
+		// llama-server makes wav and pcm only, and refuses any other
+		// format. A request for another format gets wav, as from a
+		// server that ignores the field. Hermes asks for opus, and it
+		// converts wav bytes into Ogg Opus itself.
+		var format string
+		_ = json.Unmarshal(m["response_format"], &format)
+		if format != "" && format != "wav" && format != "pcm" {
+			m["response_format"], _ = json.Marshal("wav")
+		}
+		if body, err = json.Marshal(m); err != nil {
+			fail(err)
+			return
 		}
 	}
 	if isStack {

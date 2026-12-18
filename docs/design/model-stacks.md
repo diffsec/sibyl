@@ -200,6 +200,8 @@ A speech request has `model` in a JSON body. A transcription request has it as a
 
 The `voice` field can also pick a stack voice. Hermes sends `model` and `voice` from its configuration and nothing else (`speech/synthesis/openai_compatible.py` of Hermes), so `voice: expressive` is how Hermes picks the second voice. A voice name that the stack does not know passes to the model unchanged. The router drops `voice` when it adds a clip, because `llama-server` refuses both.
 
+`llama-server` makes only `wav` and `pcm`, and returns `400` for any other `response_format`. Hermes asks for `opus` and then `mp3`, so both requests failed on Sibyl. The router now sends `wav` for any other format. Hermes then finds WAV bytes in its `.ogg` file and converts them to Ogg Opus with ffmpeg (`_repair_ogg_container` in `speech/synthesis/delivery.py` of Hermes).
+
 A stack is local by nature. The rules and the providers do not apply to a stack name, and the router records the decision as `stack`.
 
 `GET /v1/models` lists each stack that the client can use, with its voice names.

@@ -155,6 +155,15 @@ func TestStackSpeech(t *testing.T) {
 	if m := local.lastBody(t); m["model"] != "hermes.speech.expressive" || m["voice"] != "default" {
 		t.Errorf("expressive by name = %v", m)
 	}
+	// llama-server makes wav and pcm only, so another format becomes wav.
+	for format, want := range map[string]string{"opus": "wav", "mp3": "wav", "pcm": "pcm", "wav": "wav"} {
+		if code, _ := postJSON(t, srv, "/v1/audio/speech", plainKey, map[string]any{"model": "vox", "input": "Hi", "response_format": format}); code != http.StatusOK {
+			t.Fatalf("format %s = %d", format, code)
+		}
+		if got := local.lastBody(t)["response_format"]; got != want {
+			t.Errorf("format %s became %v, want %s", format, got, want)
+		}
+	}
 	if code, _ := postJSON(t, srv, "/v1/audio/speech", plainKey, map[string]any{"model": "hermes:nope", "input": "Hi"}); code != http.StatusNotFound {
 		t.Errorf("unknown voice = %d, want 404", code)
 	}
