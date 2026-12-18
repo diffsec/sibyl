@@ -59,9 +59,13 @@ def first_file(folder, names):
     return None
 
 
-def configure(family, pack, alias, gpus, context, work, root=ROOT, vision=None):
+def configure(family, pack, alias, gpus, context, work, root=ROOT, vision=None, parallel=0):
     """Return the server configuration and its system RAM budget."""
     fam = FAMILIES[family]
+    max_parallel = 64 if family == "inkling" else 8
+    if parallel < 0 or parallel > max_parallel:
+        raise SystemExit("strata: --parallel for %s must be 0 (default) or between 1 and %d"
+                         % (family, max_parallel))
     engine_dir = os.path.join(root, fam["dir"])
     folder = os.path.dirname(pack)
     tokenizer = os.path.join(work, "tokenizer")
@@ -106,6 +110,8 @@ def configure(family, pack, alias, gpus, context, work, root=ROOT, vision=None):
         "gpu": gpus if len(gpus) > 1 else gpus[0],
         "lib_dirs": [engine_dir],
     }
+    if parallel:
+        cfg["parallel"] = parallel
     return cfg, ram
 
 
@@ -138,6 +144,16 @@ def main():
     ap.add_argument("--alias", required=True, help="the model name that the server answers to")
     ap.add_argument("--gpus", required=True, help="GPU numbers as HIP numbers them here, such as 0 or 0,1")
     ap.add_argument("--context", required=True, type=int)
+    ap.add_argument("--parallel", type=int, default=0, help="concurrent requests: 0 uses the server default (1); Inkling supports 1..64 and Qwen4 1..8")
+    # The same flags as llama-server, but the Strata server takes these
+    # defaults in its sampling block, not on the native engine command line.
+    sampling = ap.add_argument_group("sampling")
+    sampling.add_argument("--temp", dest="temperature", type=float)
+    sampling.add_argument("--top-k", type=int)
+    sampling.add_argument("--top-p", type=float)
+    sampling.add_argument("--min-p", type=float)
+    sampling.add_argument("--repeat-penalty", type=float)
+    sampling.add_argument("--presence-penalty", type=float)
     ap.add_argument("--port", required=True, type=int)
     ap.add_argument("--work", default="/tmp/strata", help="a writable directory for the configuration, the tokenizer and the engine log")
     ap.add_argument("--root", default=ROOT, help="the directory that holds the engines and the server")
@@ -149,7 +165,12 @@ def main():
     if opt.family != "inkling" and len(gpus) > 1:
         gpus = gpus[:1]  # strata-q4-lite runs on one GPU
     work = os.path.join(opt.work, opt.alias)
-    cfg, ram = configure(opt.family, opt.pack, opt.alias, gpus, opt.context, work, opt.root, opt.vision)
+    cfg, ram = configure(opt.family, opt.pack, opt.alias, gpus, opt.context, work, opt.root, opt.vision, opt.parallel)
+    defaults = {key: getattr(opt, key) for key in ("temperature", "top_k", "top_p", "min_p",
+                                                   "repeat_penalty", "presence_penalty")
+                if getattr(opt, key) is not None}
+    if defaults:
+        cfg["sampling"] = defaults
     if opt.print_config:
         json.dump(cfg, sys.stdout, indent=1)
         return

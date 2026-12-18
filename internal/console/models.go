@@ -86,14 +86,21 @@ func benchText(b *client.Benchmark) string {
 	return s
 }
 
-// fitText describes the context and the memory that the System API chose.
-func fitText(f *models.Fit) string {
+// fitText describes the configured concurrency and context for one model.
+func fitText(m *client.Model) string {
+	if m.Engine == models.EngineStrata {
+		return fmt.Sprintf("parallel requests %d · %d tokens per request", m.Slots(m.Settings.Parallel), models.StrataContext(m.Settings.CtxSize))
+	}
+	f := m.Fit
 	if f == nil {
+		if m.Settings.Parallel > 0 {
+			return fmt.Sprintf("parallel requests %d", m.Settings.Parallel)
+		}
 		return ""
 	}
-	s := fmt.Sprintf("context %d", f.Ctx)
-	if f.Slots > 1 {
-		s += fmt.Sprintf(" in %d slots of %d", f.Slots, f.SlotCtx)
+	s := fmt.Sprintf("context %d tokens", f.Ctx)
+	if m.Settings.Parallel > 0 || f.Slots > 1 {
+		s += fmt.Sprintf(" · parallel requests %d · %d tokens per request", f.Slots, f.SlotCtx)
 	}
 	if f.TypeK != "" {
 		s += " · cache " + f.TypeK + "/" + f.TypeV
@@ -135,7 +142,7 @@ func (c *Console) modelsPage(w http.ResponseWriter, r *http.Request) {
 		if m.Adapter {
 			size = sizeText(m.Size)
 		}
-		rows = append(rows, row{m, size, fitText(m.Fit), benchText(m.Benchmark), client.PartUser(m, list), n, run.State(m.ID)})
+		rows = append(rows, row{m, size, fitText(&m), benchText(m.Benchmark), client.PartUser(m, list), n, run.State(m.ID)})
 	}
 	data["Models"] = rows
 	c.render(w, r, http.StatusOK, "models", data)
@@ -230,9 +237,9 @@ func (c *Console) modelPage(w http.ResponseWriter, r *http.Request) {
 	}
 	data := pageData(r)
 	for k, v := range map[string]any{
-		"Model": m, "Head": head, "Fit": fitText(m.Fit), "Form": form, "Adapters": adapters,
+		"Model": m, "Head": head, "Fit": fitText(&m), "Form": form, "Adapters": adapters,
 		"AdapterExample": models.AdapterName(m.ID, "<adapter>"),
-		"Layouts": layouts, "Backends": backends, "Drafts": drafts, "SimpleDrafts": simple, "CacheTypes": models.CacheTypes, "Presets": models.Presets,
+		"Layouts":        layouts, "Backends": backends, "Drafts": drafts, "SimpleDrafts": simple, "CacheTypes": models.CacheTypes, "Presets": models.Presets,
 		"SpecTypes": spec, "MoE": moe, "Reasoning": reasoningControl(m), "Advisors": advisors,
 		"VisionMemory":  gib(m.VisionWeights(models.Settings{})),
 		"EngineContext": engineCtx, "EngineNote": engineNote,
@@ -246,18 +253,28 @@ func (c *Console) modelPage(w http.ResponseWriter, r *http.Request) {
 // modelform.Form field names in lower case.
 func formFromPost(r *http.Request) modelform.Form {
 	v := func(name string) string { return strings.TrimSpace(r.PostFormValue(name)) }
+	sampling := samplingFormFromPost(r)
 	return modelform.Form{
 		Layout: v("layout"), CtxSize: v("ctxsize"), Parallel: v("parallel"), TensorSplit: v("tensorsplit"),
 		Batch: v("batch"), UBatch: v("ubatch"), SplitMode: v("splitmode"), Backend: v("backend"),
 		Embedding: r.PostFormValue("embedding") == "on", Hidden: r.PostFormValue("hidden") == "on",
 		Vision:      v("vision"),
-		Temperature: v("temperature"), TopK: v("topk"), TopP: v("topp"), MinP: v("minp"),
-		RepeatPenalty: v("repeatpenalty"), PresencePenalty: v("presencepenalty"),
+		Temperature: sampling.Temperature, TopK: sampling.TopK, TopP: sampling.TopP, MinP: sampling.MinP,
+		RepeatPenalty: sampling.RepeatPenalty, PresencePenalty: sampling.PresencePenalty,
 		SpecTypes: r.PostForm["spectypes"], DraftModel: v("draftmodel"), DraftMax: v("draftmax"), DraftMin: v("draftmin"),
 		NgramModMin: v("ngrammodmin"), NgramModMax: v("ngrammodmax"), KVTypeK: v("kvtypek"), KVTypeV: v("kvtypev"),
-		MoELayers: v("moelayers"), MoECacheMiB: v("moecachemib"), Fit: v("fit"), Preset: v("preset"), Args: v("args"),
+		MoELayers: v("moelayers"), MoECacheMiB: v("moecachemib"), Fit: v("fit"), Preset: sampling.Preset, Args: v("args"),
 		ReasoningVar: v("reasoningvar"), Reasoning: v("reasoning"),
 		Adapters: r.PostForm["adapters"], AdapterScales: adapterScales(r, r.PostForm["adapters"]),
+	}
+}
+
+func samplingFormFromPost(r *http.Request) modelform.Form {
+	v := func(name string) string { return strings.TrimSpace(r.PostFormValue(name)) }
+	return modelform.Form{
+		Preset: v("preset"), Temperature: v("temperature"), TopK: v("topk"),
+		TopP: v("topp"), MinP: v("minp"), RepeatPenalty: v("repeatpenalty"),
+		PresencePenalty: v("presencepenalty"),
 	}
 }
 

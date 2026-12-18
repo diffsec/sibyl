@@ -31,6 +31,7 @@ type Measurement struct {
 	Kind     string    `json:"kind,omitempty"`
 	ImageTag string    `json:"image_tag"`
 	Measured time.Time `json:"measured"`
+	Parallel int       `json:"parallel,omitempty"`
 	// Contexts are the context sizes that the model ran with. Bytes[i][g]
 	// is the VRAM that it used on detected GPU g at Contexts[i]: the peak
 	// while it answered one request, less the GPU's use before it loaded.
@@ -223,6 +224,7 @@ func (s *Server) runMeasure(m models.Model, contexts []int) MeasureJob {
 	if err != nil {
 		return fail(fmt.Errorf("set the context: %w", err))
 	}
+	res.Parallel = orig.Parallel
 	var merr error
 	for i, c := range contexts {
 		s.measures.set(m.ID, MeasureJob{Status: "running", Step: fmt.Sprintf("context %d (%d of %d)", c, i+1, len(contexts))})
@@ -238,7 +240,7 @@ func (s *Server) runMeasure(m models.Model, contexts []int) MeasureJob {
 		}
 		res.Bytes = append(res.Bytes, used)
 	}
-	if _, err := s.swapContext(m.ID, orig); err != nil {
+	if _, err := s.swapContext(m.ID, orig.CtxSize); err != nil {
 		s.Log.Error("restore the context after a measurement", "model", m.ID, "err", err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -273,18 +275,17 @@ func sum(xs []int64) int64 {
 	return n
 }
 
-// swapContext sets one model's context size, applies it, and returns the old
-// value. Only that field changes, so an owner's edit during a measurement
-// stays.
-func (s *Server) swapContext(id string, ctxSize int) (int, error) {
+// swapContext returns the settings that the measurement started with.
+// Only the context changes, so other edits during a measurement stay.
+func (s *Server) swapContext(id string, ctxSize int) (models.Settings, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	settings, err := models.LoadSettings(s.Paths.settingsFile())
 	if err != nil {
-		return 0, err
+		return models.Settings{}, err
 	}
 	st := settings[id]
-	old := st.CtxSize
+	old := st
 	st.CtxSize = ctxSize
 	settings[id] = st
 	if err := models.SaveSettings(s.Paths.settingsFile(), settings); err != nil {

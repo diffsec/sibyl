@@ -18,8 +18,15 @@
   <label>Chat model <select name="chat" required>
     {{range .Chat}}<option value="{{.ID}}"{{if eq .ID $.Stack.Chat}} selected{{end}}>{{.ID}}{{with .Measured.Line}} · {{.}}{{end}}</option>{{end}}
   </select></label>
-  <label>Smallest chat context <input name="min_ctx" inputmode="numeric" value="{{if .Stack.MinCtx}}{{.Stack.MinCtx}}{{end}}" aria-describedby="ctx-help"></label>
-  <p class="muted" id="ctx-help">The fit fails below it. Leave it empty for no minimum.</p>
+  <label>Parallel requests (chat) <input name="parallel" type="number" min="0" max="64" step="1" placeholder="inherit individual setting" value="{{.Parallel}}" aria-describedby="slots-help"></label>
+  <label>Smallest chat context per request <input name="min_ctx" inputmode="numeric" value="{{.MinCtx}}" aria-describedby="ctx-help"></label>
+  <p class="muted" id="ctx-help">Leave empty for no minimum. The fit checks tokens per request: llama.cpp splits the context across slots, while Strata gives each slot the configured context.</p>
+  <section class="stack">
+    <h2>Chat sampling overrides</h2>
+    <p class="muted">Empty fields inherit the individual chat model's settings. A stack preset overrides the model's sampling settings; an explicit stack value overrides that preset. Zero is an explicit value, not inheritance, where the engine allows it. Clients can still override sampling per request. These settings do not change the individual model.</p>
+    {{template "sampling-fields" .}}
+    {{template "sampling-limits" .}}
+  </section>
   <fieldset><legend>Speech voices <span class="muted">(the first voice is the default)</span></legend>
     <input type="hidden" name="rows" value="{{len .Rows}}">
     {{range .Rows}}
@@ -29,12 +36,20 @@
         {{$m := .Model}}{{range $.Speech}}<option value="{{.ID}}"{{if eq .ID $m}} selected{{end}}>{{.ID}}</option>{{end}}</select></label>
       <label>Speaker <select name="voice_speaker_{{.Index}}"><option value="">none</option>
         {{$s := .Speaker}}{{range $.Clips}}<option value="{{.Name}}"{{if eq .Name $s}} selected{{end}}>{{.Name}}</option>{{end}}</select></label>
+      <label>Parallel requests <input name="voice_parallel_{{.Index}}" type="number" min="0" max="64" step="1" placeholder="inherit" value="{{.ParallelValue}}" aria-describedby="slots-help"></label>
     </div>
     {{end}}
   </fieldset>
   <label>Transcription model <select name="transcription"><option value="">none</option>
     {{range .Transcription}}<option value="{{.ID}}"{{if eq .ID $.Stack.Transcription}} selected{{end}}>{{.ID}}</option>{{end}}
   </select></label>
+  <label>Parallel requests (transcription) <input name="transcription_parallel" type="number" min="0" max="64" step="1" placeholder="inherit individual setting" value="{{.TranscriptionParallel}}" aria-describedby="slots-help"></label>
+  <p class="muted" id="slots-help">Empty or 0 inherits that member's individual model setting. Otherwise, override it only for this stack. Each speech voice has its own override. The fit shows the resolved parallel requests. Edge0 does not support overrides; leave its field empty or 0.</p>
+  <details><summary>Parallel request limits and individual settings</summary>
+    {{range .Chat}}{{template "slot-choice" .}}{{end}}
+    {{range .Speech}}{{template "slot-choice" .}}{{end}}
+    {{range .Transcription}}{{template "slot-choice" .}}{{end}}
+  </details>
   <label class="check"><input type="checkbox" name="voice_cloning"{{if .Stack.VoiceCloning}} checked{{end}}> Take a client's own reference clip. The client needs voice_cloning too.</label>
   <div class="actions">
     <button type="submit">Check the fit</button>
@@ -42,4 +57,8 @@
     <a href="/console/stacks">Cancel</a>
   </div>
 </form>
+{{end}}
+
+{{define "slot-choice"}}
+<p class="muted"><span class="mono">{{.ID}}</span>: {{.SlotHint}}{{if .MaxSlots}} Individual setting: {{if .Settings.Parallel}}{{.Settings.Parallel}} parallel requests{{else}}engine default{{end}}.{{end}}</p>
 {{end}}

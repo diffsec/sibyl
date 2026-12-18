@@ -166,7 +166,7 @@ Each model in `GET /models` has these fields:
 | `fit` | The context size and KV cache types that the model runs with, where Sibyl chooses them |
 | `meta` | What the model file says about its context, and `base_repos`, the Hugging Face repositories in its `general.base_model.*` keys. Missing if the file header cannot be read. |
 | `benchmark` | The last benchmark, if one ran |
-| `measured` | The last measurement, if one ran: `image_tag`, `contexts`, `bytes` (the VRAM on each detected GPU at each context) and `bytes_per_token` for a chat model. `stale` is `true` when the running image differs from `image_tag`. |
+| `measured` | The last measurement, if one ran: `image_tag`, `parallel` (if set), `contexts`, `bytes` (the VRAM on each detected GPU at each context) and `bytes_per_token` for a chat model. `stale` is `true` when the running image differs from `image_tag`. |
 | `drafter` | `true` for a DFlash or EAGLE-3 drafter. llama-swap, the router and the Ollama list do not serve it, and it has no `fit`. |
 | `drafters` | The number of drafters on Hugging Face, from the last search. Missing until a search finishes. `GET /models` starts the searches in the background. |
 | `kind` | `speech` or `transcription` for a voice model, which Sibyl reads from its `mmproj` file. Missing for a chat or embedding model. A voice model has no `fit`, and it reports `vision` as `false`. |
@@ -234,9 +234,12 @@ A stack has these fields:
 | Field | Content |
 |---|---|
 | `chat` | The ID of the chat model. Required. |
-| `min_ctx` | The smallest context that the chat model must get. The fit fails below it. |
-| `speech` | A list of voices: `name`, `model` (a speech model) and `speaker` (a clip name, optional). The first voice is the default. |
+| `parallel` | Chat slots. Empty or 0 inherits the model setting, as for each voice member. [Model limits](configuration.md#model-settings-modelsyaml) apply. |
+| `preset`, `sampling` | Optional chat defaults. Explicit stack fields override the stack preset, then the model defaults. A client can still override each field. |
+| `min_ctx` | The smallest chat context per request. The fit fails below it. |
+| `speech` | A list of voices: `name`, `model` (a speech model), optional `speaker` (a clip name) and optional `parallel`. The first voice is the default. |
 | `transcription` | The ID of a transcription model, optional. |
+| `transcription_parallel` | Optional slot override for `transcription`. Requires a transcription model. |
 | `voice_cloning` | `true` lets a client send its own reference clip, when the client allows it too. The default is `false`. A `speaker` that the owner sets is not affected. |
 
 The stack name and the voice names use 1 to 32 lowercase letters, digits and dashes. A stack name cannot be `auto`, a routing profile, or the ID of an installed model.
@@ -247,7 +250,7 @@ The fit runs in three steps:
 2. Each voice member goes to the GPU with the most free memory. Its memory is its measurement (`POST /models/{id}/measure`), or else twice its files and 1 GiB.
 3. The chat model fits in what is left. A GGUF model gets the context fit, as when it runs alone. A Strata or Edge0 model needs a measurement. Its context is its `ctx_size`, or else 32,768 tokens or `min_ctx`, whichever is larger.
 
-The fit leaves 512 MiB free on each GPU. A stack fit has the fields `name`, `stack`, `members` (each with `entry`, `model`, `role`, `voice`, `speaker`, `gpus`, `bytes` and `measured`), `gpus` (each with `index`, `total_bytes`, `embedding_bytes`, `voice_bytes` and `chat_bytes`), `chat_ctx`, `fits`, `error` and `notes`. A note names a member that has no measurement, or one that was measured with another image.
+The fit leaves 512 MiB free on each GPU. A stack fit has the fields `name`, `stack`, `members` (each with `entry`, `model`, `role`, `voice`, `speaker`, `parallel`, `slots`, `gpus`, `bytes` and `measured`), `gpus` (each with `index`, `total_bytes`, `embedding_bytes`, `voice_bytes` and `chat_bytes`), `chat_ctx`, `fits`, `error` and `notes`. `parallel` is the optional override; `slots` includes inheritance (0 for an engine-selected count). These are settings, not live occupancy. `chat_ctx` is per request. Notes flag missing measurements, a different image or slot count, and the extra memory concurrent Strata requests can use.
 
 `DELETE /models/{id}` returns `409` while a stack uses the model.
 

@@ -52,13 +52,12 @@ func (s *Server) writeRouterModels(installed []models.Model, settings map[string
 			lm.Context = m.Edge0Context(st.CtxSize)
 		case models.EngineStrata:
 			lm.Context = models.StrataContext(st.CtxSize)
-		}
-		// With several slots, each request is sure of its share only.
-		if st.Parallel > 1 {
-			lm.Context = st.CtxSize / st.Parallel
-		}
-		if lm.Context == 0 && meta != nil {
-			lm.Context = meta.ContextLength
+		default:
+			if lm.Context == 0 && meta != nil {
+				lm.Context = meta.ContextLength
+			}
+			// Only llama.cpp splits a fixed context between explicit slots.
+			lm.Context /= max(1, st.Parallel)
 		}
 		// The sampling of each preset, which a client picks per request
 		// with <model>:<preset>. A request that names a preset asks for it,

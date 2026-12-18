@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/diffsec/sibyl/internal/client"
+	"github.com/diffsec/sibyl/internal/modelform"
 	"github.com/diffsec/sibyl/internal/models"
 	"github.com/diffsec/sibyl/internal/stacks"
 )
@@ -103,7 +104,8 @@ func (c *Console) stacksPage(w http.ResponseWriter, r *http.Request) {
 
 // voiceRow is one row of speech voices in the edit form.
 type voiceRow struct {
-	Index int
+	Index         int
+	ParallelValue string
 	stacks.Voice
 }
 
@@ -111,9 +113,37 @@ type voiceRow struct {
 // models and clips, and a preview fit if one ran.
 func (c *Console) stackForm(r *http.Request, data map[string]any, name string, isNew bool, st stacks.Stack) {
 	data["Name"], data["New"], data["Stack"] = name, isNew, st
+	data["StackSampling"], data["Presets"] = true, models.Presets
+	data["Form"] = modelform.FromSettings(models.Settings{Preset: st.Preset, Sampling: st.Sampling})
+	if r.Method == http.MethodPost {
+		data["Form"] = samplingFormFromPost(r)
+	}
+	value := func(field string, n int) string {
+		if r.Method == http.MethodPost {
+			return r.PostFormValue(field)
+		}
+		if n == 0 {
+			return ""
+		}
+		return strconv.Itoa(n)
+	}
+	data["MinCtx"] = value("min_ctx", st.MinCtx)
+	data["Parallel"] = value("parallel", st.Parallel)
+	data["TranscriptionParallel"] = value("transcription_parallel", st.TranscriptionParallel)
 	rows := make([]voiceRow, 0, max(len(st.Speech)+1, 3))
-	for i, v := range st.Speech {
-		rows = append(rows, voiceRow{i, v})
+	if r.Method == http.MethodPost {
+		count, _ := strconv.Atoi(r.PostFormValue("rows"))
+		for i := range max(3, min(count, 16)) {
+			rows = append(rows, voiceRow{Index: i,
+				ParallelValue: value(fmt.Sprintf("voice_parallel_%d", i), 0),
+				Voice: stacks.Voice{Name: r.PostFormValue(fmt.Sprintf("voice_name_%d", i)),
+					Model:   r.PostFormValue(fmt.Sprintf("voice_model_%d", i)),
+					Speaker: r.PostFormValue(fmt.Sprintf("voice_speaker_%d", i))}})
+		}
+	} else {
+		for i, v := range st.Speech {
+			rows = append(rows, voiceRow{Index: i, Voice: v, ParallelValue: value(fmt.Sprintf("voice_parallel_%d", i), v.Parallel)})
+		}
 	}
 	for len(rows) < max(len(st.Speech)+1, 3) {
 		rows = append(rows, voiceRow{Index: len(rows)})
@@ -174,24 +204,41 @@ func readStackForm(r *http.Request) (string, bool, stacks.Stack, error) {
 	name, isNew := strings.TrimSpace(r.PostFormValue("name")), r.PostFormValue("new") == "1"
 	st := stacks.Stack{Chat: r.PostFormValue("chat"), Transcription: r.PostFormValue("transcription"),
 		VoiceCloning: r.PostFormValue("voice_cloning") == "on"}
-	if s := strings.TrimSpace(r.PostFormValue("min_ctx")); s != "" {
+	var formErr error
+	number := func(field, label string) int {
+		s := strings.TrimSpace(r.PostFormValue(field))
+		if s == "" {
+			return 0
+		}
 		n, err := strconv.Atoi(s)
 		if err != nil || n < 0 {
-			return name, isNew, st, fmt.Errorf("smallest chat context: write a whole number of tokens")
+			if formErr == nil {
+				formErr = fmt.Errorf("%s: write a non-negative whole number", label)
+			}
+			return 0
 		}
-		st.MinCtx = n
+		return n
 	}
+	st.MinCtx = number("min_ctx", "smallest chat context per request")
+	st.Parallel = number("parallel", "chat parallel requests")
+	st.TranscriptionParallel = number("transcription_parallel", "transcription parallel requests")
 	rows, _ := strconv.Atoi(r.PostFormValue("rows"))
 	for i := range min(rows, 16) {
 		v := stacks.Voice{Name: strings.TrimSpace(r.PostFormValue(fmt.Sprintf("voice_name_%d", i))),
-			Model:   r.PostFormValue(fmt.Sprintf("voice_model_%d", i)),
-			Speaker: r.PostFormValue(fmt.Sprintf("voice_speaker_%d", i))}
-		if v.Name == "" && v.Model == "" {
+			Model:    r.PostFormValue(fmt.Sprintf("voice_model_%d", i)),
+			Speaker:  r.PostFormValue(fmt.Sprintf("voice_speaker_%d", i)),
+			Parallel: number(fmt.Sprintf("voice_parallel_%d", i), fmt.Sprintf("voice %d parallel requests", i+1))}
+		if v.Name == "" && v.Model == "" && v.Speaker == "" && strings.TrimSpace(r.PostFormValue(fmt.Sprintf("voice_parallel_%d", i))) == "" {
 			continue
 		}
 		st.Speech = append(st.Speech, v)
 	}
-	return name, isNew, st, nil
+	sampling, err := samplingFormFromPost(r).Settings()
+	st.Preset, st.Sampling = sampling.Preset, sampling.Sampling
+	if formErr == nil {
+		formErr = err
+	}
+	return name, isNew, st, formErr
 }
 
 // fitStack shows the fit of the form's stack, and saves nothing.

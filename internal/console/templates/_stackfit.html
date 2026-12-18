@@ -14,10 +14,10 @@ whose name starts with an underscore is a partial of every page. */}}
 </div>
 {{end}}
 <table>
-  <thead><tr><th>Role</th><th>Model</th><th>GPU</th><th class="num">Memory</th></tr></thead>
+  <thead><tr><th>Role</th><th>Model</th><th>Parallel requests</th><th>GPU</th><th class="num">Memory</th></tr></thead>
   <tbody>
   {{range .Members}}<tr><td>{{.Role}}{{with .Voice}} {{.}}{{end}}{{with .Speaker}}<br><span class="muted">speaker {{.}}</span>{{end}}</td><td class="mono">{{.Model}}</td>
-    <td>{{range $i, $g := .GPUs}}{{if $i}}, {{end}}{{$g}}{{end}}</td><td class="num">{{if .Bytes}}{{gibs .Bytes}}{{if not .Measured}} <span class="muted">estimated</span>{{end}}{{end}}</td></tr>{{end}}
+    <td>{{.SlotLabel}}</td><td>{{range $i, $g := .GPUs}}{{if $i}}, {{end}}{{$g}}{{end}}</td><td class="num">{{if .Bytes}}{{gibs .Bytes}}{{if not .Measured}} <span class="muted">estimated</span>{{end}}{{end}}</td></tr>{{end}}
   </tbody>
 </table>
 {{range .Notes}}<p class="muted">{{.}}</p>{{end}}

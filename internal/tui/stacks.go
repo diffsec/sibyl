@@ -56,7 +56,9 @@ type stacksView struct {
 	// changes, or empty for a new stack.
 	editing                                 string
 	fName, fChat, fMinCtx, fVoices, fTransc string
+	fParallel, fTranscParallel              string
 	fCloning, fConfirm                      bool
+	fSampling                               settingsForm
 
 	// preview is the fit of the edited stack, which enter applies.
 	preview *stackPreviewed
@@ -121,7 +123,7 @@ func (v *stacksView) update(msg tea.Msg) tea.Cmd {
 		return nil
 	case stackPreviewed:
 		if msg.err != nil {
-			return note(false, "fit %s: %v", msg.name, msg.err)
+			return tea.Batch(v.openForm(), note(false, "fit %s: %v", msg.name, msg.err))
 		}
 		v.preview = &msg
 		return nil
@@ -228,12 +230,21 @@ func (v *stacksView) remove() tea.Cmd {
 // editForm fills the form from a stack, or empties it for a new one.
 func (v *stacksView) editForm(f *client.StackFit) tea.Cmd {
 	v.editing, v.fName, v.fChat, v.fMinCtx, v.fVoices, v.fTransc, v.fCloning = "", "", "", "", "", "", false
+	v.fParallel, v.fTranscParallel = "", ""
+	v.fSampling = settingsForm{}
 	if f != nil {
 		st := f.Stack
 		v.editing, v.fName, v.fChat, v.fTransc, v.fCloning = f.Name, f.Name, st.Chat, st.Transcription, st.VoiceCloning
 		v.fVoices = client.FormatVoices(st.Speech)
+		v.fSampling = formFromSettings(models.Settings{Preset: st.Preset, Sampling: st.Sampling})
 		if st.MinCtx > 0 {
 			v.fMinCtx = strconv.Itoa(st.MinCtx)
+		}
+		if st.Parallel > 0 {
+			v.fParallel = strconv.Itoa(st.Parallel)
+		}
+		if st.TranscriptionParallel > 0 {
+			v.fTranscParallel = strconv.Itoa(st.TranscriptionParallel)
 		}
 	}
 	return v.openForm()
@@ -263,13 +274,13 @@ func (v *stacksView) openForm() tea.Cmd {
 	var speech, clips []string
 	for _, m := range v.models {
 		if m.Kind == models.KindSpeech {
-			speech = append(speech, m.ID)
+			speech = append(speech, m.ID+" ("+m.SlotHint()+")")
 		}
 	}
 	for _, c := range v.voices {
 		clips = append(clips, c.Name)
 	}
-	voiceHelp := "name=model@speaker, with a comma between voices. The first voice is the default. The speaker is optional."
+	voiceHelp := "name=model@speaker:slots, with a comma between voices. The first voice is the default. Speaker and :slots are optional; omitted or 0 slots inherit the model setting. Examples: default=vox@bob:2, second=vox:2."
 	voiceHelp += "\nSpeech models: " + listOrNone(speech) + "\nReference clips: " + listOrNone(clips)
 	var fields []huh.Field
 	if v.editing == "" {
@@ -287,18 +298,32 @@ func (v *stacksView) openForm() tea.Cmd {
 	}
 	fields = append(fields,
 		huh.NewSelect[string]().Title("Chat model").Options(v.modelOptions("", false)...).Value(&v.fChat),
-		huh.NewInput().Title("Smallest chat context").
-			Description("The fit fails below it. Empty for no minimum.").
+		v.parallelField("Parallel requests · chat", &v.fChat, &v.fParallel),
+		huh.NewInput().Title("Smallest chat context per request").
+			Description("llama.cpp splits the context across slots. Strata uses the full context per slot. Empty for no minimum.").
 			Value(&v.fMinCtx).Validate(numberCheck(true)),
 		huh.NewInput().Title("Speech voices").Description(voiceHelp).Value(&v.fVoices).
-			Validate(func(s string) error { _, err := client.ParseVoices(s); return err }),
+			Validate(func(s string) error { _, err := v.parseVoices(s); return err }),
 		huh.NewSelect[string]().Title("Transcription model").Options(v.modelOptions(models.KindTranscription, true)...).Value(&v.fTransc),
+		v.parallelField("Parallel requests · transcription", &v.fTransc, &v.fTranscParallel),
 		huh.NewConfirm().Title("Take a client's own reference clip?").
 			Description("A client also needs voice_cloning. The owner's speaker clips work without it.").
 			Affirmative("Yes").Negative("No").Value(&v.fCloning),
 	)
+	fields = append(fields, samplingFields(func() client.Model { return v.stackModel(v.fChat) }, &v.fSampling, true, &v.fChat)...)
 	v.form = huh.NewForm(huh.NewGroup(fields...)).WithShowHelp(false)
 	return v.form.Init()
+}
+
+func (v *stacksView) parallelField(title string, model, value *string) *huh.Input {
+	return huh.NewInput().Title(title).Placeholder("inherit model setting").Value(value).
+		DescriptionFunc(func() string {
+			if *model == "" {
+				return "Empty or 0 inherits the individual model setting. Select a model to see its limits."
+			}
+			return "Empty or 0 inherits the individual model setting. " + v.stackModel(*model).SlotHint()
+		}, model).
+		Validate(func(s string) error { return slotsCheck(v.stackModel(*model), s) })
 }
 
 func listOrNone(list []string) string {
@@ -311,18 +336,62 @@ func listOrNone(list []string) string {
 // fit sends the form to the dry-run fit.
 func (v *stacksView) fit() tea.Cmd {
 	name := strings.TrimSpace(v.fName)
-	voices, err := client.ParseVoices(v.fVoices)
+	reject := func(err error) tea.Cmd {
+		return func() tea.Msg { return stackPreviewed{name: name, err: err} }
+	}
+	voices, err := v.parseVoices(v.fVoices)
 	if err != nil {
-		return note(false, "%v", err)
+		return reject(err)
 	}
 	st := stacks.Stack{Chat: v.fChat, Speech: voices, Transcription: v.fTransc, VoiceCloning: v.fCloning}
 	if s := strings.TrimSpace(v.fMinCtx); s != "" {
 		st.MinCtx, _ = strconv.Atoi(s)
 	}
+	if err := slotsCheck(v.stackModel(v.fChat), v.fParallel); err != nil {
+		return reject(fmt.Errorf("chat: %w", err))
+	}
+	if err := slotsCheck(v.stackModel(v.fTransc), v.fTranscParallel); err != nil {
+		return reject(fmt.Errorf("transcription: %w", err))
+	}
+	st.Parallel, _ = strconv.Atoi(strings.TrimSpace(v.fParallel))
+	st.TranscriptionParallel, _ = strconv.Atoi(strings.TrimSpace(v.fTranscParallel))
+	sampling, err := v.fSampling.Settings()
+	if err != nil {
+		return reject(err)
+	}
+	if sampling.Preset != "" && v.stackModel(v.fChat).Engine == models.EngineEdge0 {
+		return reject(fmt.Errorf("Edge0 does not support sampling presets"))
+	}
+	if err := v.stackModel(v.fChat).CheckSampling(sampling.Sampling); err != nil {
+		return reject(err)
+	}
+	st.Preset, st.Sampling = sampling.Preset, sampling.Sampling
 	return call(func(ctx context.Context) (client.StackFit, error) { return v.c.FitStack(ctx, name, st) },
 		func(f client.StackFit, err error) tea.Msg {
 			return stackPreviewed{name: name, st: st, fit: f, err: err}
 		})
+}
+
+func (v *stacksView) stackModel(id string) client.Model {
+	for _, m := range v.models {
+		if m.ID == id {
+			return m
+		}
+	}
+	return client.Model{}
+}
+
+func (v *stacksView) parseVoices(value string) ([]stacks.Voice, error) {
+	voices, err := client.ParseVoices(value)
+	if err != nil {
+		return nil, err
+	}
+	for _, voice := range voices {
+		if err := v.stackModel(voice.Model).CheckSlots(voice.Parallel); err != nil {
+			return nil, fmt.Errorf("voice %s: %w", voice.Name, err)
+		}
+	}
+	return voices, nil
 }
 
 const barWidth = 40
@@ -373,6 +442,9 @@ func (v *stacksView) fitText(f client.StackFit, sel bool) string {
 	b.WriteString("\n")
 	if f.Error != "" {
 		b.WriteString("    " + badSty.Render(f.Error) + "\n")
+	}
+	if sampling := summary(models.Settings{Preset: f.Stack.Preset, Sampling: f.Stack.Sampling}); sampling != "" {
+		b.WriteString("    Chat sampling overrides: " + sampling + "\n")
 	}
 	if line := f.CtxLine(); line != "" {
 		b.WriteString("    " + line + "\n")

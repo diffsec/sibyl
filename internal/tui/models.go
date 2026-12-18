@@ -152,6 +152,23 @@ func optionalNumber(title, desc string, whole bool, value *string) *huh.Input {
 		Value(value).Validate(numberCheck(whole))
 }
 
+func slotsCheck(m client.Model, value string) error {
+	n := 0
+	if s := strings.TrimSpace(value); s != "" {
+		var err error
+		n, err = strconv.Atoi(s)
+		if err != nil {
+			return fmt.Errorf("use a whole number of parallel requests")
+		}
+	}
+	return m.CheckSlots(n)
+}
+
+func parallelField(m client.Model, value *string) *huh.Input {
+	return huh.NewInput().Title("Parallel requests").Placeholder("engine default").Value(value).
+		Description(m.SlotHint()).Validate(func(s string) error { return slotsCheck(m, s) })
+}
+
 // editForm builds the settings form for one model.
 func (v *modelsView) editForm(m client.Model) tea.Cmd {
 	return v.editFormWith(m, formFromSettings(m.Settings))
@@ -188,36 +205,10 @@ func (v *modelsView) editFormWith(m client.Model, fields settingsForm) tea.Cmd {
 		return v.engineForm(m, layouts)
 	}
 	head := fmt.Sprintf("%s · %d shard(s)", gib(m.Size), m.Shards)
-	var fileSampling models.Sampling
 	if m.Meta != nil {
 		head += fmt.Sprintf(" · %s · native context %s tokens", m.Meta.Architecture, thousands(m.Meta.ContextLength))
-		fileSampling = m.Meta.Sampling
-	}
-	var fileTopK *float64
-	if fileSampling.TopK != nil {
-		k := float64(*fileSampling.TopK)
-		fileTopK = &k
 	}
 	hw, gpus := v.hw, v.gpus
-	presetOpts := []huh.Option[string]{huh.NewOption("None", "")}
-	for _, p := range models.Presets {
-		presetOpts = append(presetOpts, huh.NewOption(p, p))
-	}
-	// sampleField shows, in grey, the value that applies when the field is
-	// empty: the preset's, else the model file's, else llama.cpp's.
-	sampleField := func(title, desc string, whole bool, value *string, pick func(models.Sampling) *float64,
-		file *float64, llamaDefault string) *huh.Input {
-		return optionalNumber(title, desc, whole, value).PlaceholderFunc(func() string {
-			if f.Preset == "" {
-				return samplingHint(file, llamaDefault)
-			}
-			ps, err := models.PresetSampling(f.Preset, m.Meta)
-			if err != nil {
-				return samplingHint(file, llamaDefault)
-			}
-			return presetHint(f.Preset, pick(ps))
-		}, &f.Preset)
-	}
 
 	v.form = huh.NewForm(
 		modelGroup(m, f,
@@ -227,8 +218,7 @@ func (v *modelsView) editFormWith(m client.Model, fields settingsForm) tea.Cmd {
 				huh.NewOption("Quality: f16 cache, shorter context", ""),
 				huh.NewOption("Context: quantize the cache to keep the context", string(models.FitContext)),
 			).Value(&f.Fit),
-			optionalNumber("Parallel requests", "", true, &f.Parallel).Placeholder("llama.cpp default").
-				Description("Slots that answer at once. They share the context, so each is sure of the context divided by the slots."),
+			parallelField(m, &f.Parallel),
 			optionalNumber("Context size", "", true, &f.CtxSize).Placeholder("auto").
 				DescriptionFunc(func() string { return contextNote(m, f, hw, gpus) }, f),
 			huh.NewInput().Title("Tensor split").Placeholder(splitHint(m)).Value(&f.TensorSplit).
@@ -254,16 +244,7 @@ func (v *modelsView) editFormWith(m client.Model, fields settingsForm) tea.Cmd {
 				Description("GPU memory that keeps the most used experts from system RAM. It needs experts in system RAM.\n"+
 					"Context size counts it, so a larger cache gives a shorter automatic context."),
 		).Title("Mixture of Experts").WithHideFunc(func() bool { return m.Meta == nil || m.Meta.ExpertCount == 0 }),
-		huh.NewGroup(
-			huh.NewSelect[string]().Title("Preset").Inline(true).Options(presetOpts...).Value(&f.Preset).
-				Description(presetNote(m.Meta)),
-			sampleField("Temperature", "0 to 5", false, &f.Temperature, func(s models.Sampling) *float64 { return s.Temperature }, fileSampling.Temperature, "0.8"),
-			sampleField("Top K", "0 to 1000", true, &f.TopK, func(s models.Sampling) *float64 { return intAsFloat(s.TopK) }, fileTopK, "40"),
-			sampleField("Top P", "0 to 1", false, &f.TopP, func(s models.Sampling) *float64 { return s.TopP }, fileSampling.TopP, "0.95"),
-			sampleField("Min P", "0 to 1", false, &f.MinP, func(s models.Sampling) *float64 { return s.MinP }, fileSampling.MinP, "0.05"),
-			optionalNumber("Repeat penalty", "0 to 5", false, &f.RepeatPenalty),
-			optionalNumber("Presence penalty", "-2 to 2", false, &f.PresencePenalty),
-		).Title("Sampling defaults").Description("Empty uses the value in grey. Clients can still override these per request."),
+		modelSamplingGroup(m, f),
 		reasoningGroup(m, f),
 		huh.NewGroup(
 			huh.NewMultiSelect[string]().Title("Speculative decoding types").
@@ -288,9 +269,6 @@ func (v *modelsView) editFormWith(m client.Model, fields settingsForm) tea.Cmd {
 	return v.form.Init()
 }
 
-// edge0Form builds the settings form for an Edge0 model. Its engine is not
-// llama.cpp, so the form holds only the settings that apply to it, the
-// fields of edge0Sections.
 // engineForm is the settings form of a model that an engine other than
 // llama.cpp runs: an Edge0 model folder or a .strata pack.
 func (v *modelsView) engineForm(m client.Model, layouts []huh.Option[string]) tea.Cmd {
@@ -310,20 +288,25 @@ func (v *modelsView) engineForm(m client.Model, layouts []huh.Option[string]) te
 		head += " · native context " + thousands(m.Context) + " tokens"
 	}
 	contextSize := optionalNumber("Context size", "", true, &f.CtxSize).Placeholder(thousands(ctx))
-	if m.VisionAvailable() {
+	if m.Engine == models.EngineStrata {
 		contextSize.DescriptionFunc(func() string { return engineContextNote(m, f) }, f)
 	} else {
 		contextSize.Description(engineContextNote(m, f))
 	}
-	v.form = huh.NewForm(
-		modelGroup(m, f,
-			huh.NewNote().Title(m.ID).Description(head),
-			huh.NewSelect[string]().Title("Layout").Inline(true).Options(layouts...).Value(&f.Layout).
-				Description(layout),
-			contextSize,
-			huh.NewConfirm().Title("Hide from the model list").Value(&f.Hidden),
-		),
-	).WithShowHelp(false)
+	fields := []huh.Field{
+		huh.NewNote().Title(m.ID).Description(head),
+		huh.NewSelect[string]().Title("Layout").Inline(true).Options(layouts...).Value(&f.Layout).
+			Description(layout),
+	}
+	if m.MaxSlots() > 0 {
+		fields = append(fields, parallelField(m, &f.Parallel))
+	}
+	fields = append(fields, contextSize, huh.NewConfirm().Title("Hide from the model list").Value(&f.Hidden))
+	groups := []*huh.Group{modelGroup(m, f, fields...)}
+	if m.Engine == models.EngineStrata {
+		groups = append(groups, modelSamplingGroup(m, f))
+	}
+	v.form = huh.NewForm(groups...).WithShowHelp(false)
 	return v.form.Init()
 }
 
@@ -389,9 +372,9 @@ func loraGroup(m client.Model, list []client.Model, f *settingsForm) *huh.Group 
 	}
 	return huh.NewGroup(
 		huh.NewMultiSelect[string]().Title("LoRA adapters").
-			Description("Each one loads with the model and is off until a request names it.\n"+
-				"A client turns one on with the model name "+models.AdapterName(m.ID, "<adapter>")+". A finds more on Hugging Face.").
-			Options(opts...).Value(&f.Adapters).Height(len(opts)+3),
+			Description("Each one loads with the model and is off until a request names it.\n" +
+				"A client turns one on with the model name " + models.AdapterName(m.ID, "<adapter>") + ". A finds more on Hugging Face.").
+			Options(opts...).Value(&f.Adapters).Height(len(opts) + 3),
 	).Title("LoRA adapters")
 }
 
@@ -632,8 +615,30 @@ func summary(s models.Settings) string {
 	if s.CtxSize > 0 {
 		parts = append(parts, fmt.Sprintf("ctx %dk", s.CtxSize/1024))
 	}
+	if s.Parallel > 0 {
+		parts = append(parts, fmt.Sprintf("Parallel requests %d", s.Parallel))
+	}
 	if s.Embedding {
 		parts = append(parts, "embedding")
+	}
+	if s.Preset != "" {
+		parts = append(parts, "preset "+s.Preset)
+	}
+	if s.Sampling.TopK != nil {
+		parts = append(parts, "top k "+strconv.Itoa(*s.Sampling.TopK))
+	}
+	for _, field := range []struct {
+		name  string
+		value *float64
+	}{
+		{"top p", s.Sampling.TopP},
+		{"min p", s.Sampling.MinP},
+		{"repeat penalty", s.Sampling.RepeatPenalty},
+		{"presence penalty", s.Sampling.PresencePenalty},
+	} {
+		if field.value != nil {
+			parts = append(parts, field.name+" "+fmtFloat(field.value))
+		}
 	}
 	if s.Sampling.Temperature != nil {
 		parts = append(parts, "temp "+fmtFloat(s.Sampling.Temperature))
@@ -753,6 +758,16 @@ func (v *modelsView) details(m client.Model) string {
 	}
 	if m.Voice() {
 		b.WriteString("Role      " + m.Kind + " model\n")
+	}
+	if m.MaxSlots() > 0 {
+		parallel := "auto (llama.cpp default)"
+		if m.Engine == models.EngineStrata {
+			parallel = "1 (Strata default)"
+		}
+		if m.Settings.Parallel > 0 {
+			parallel = strconv.Itoa(m.Settings.Parallel)
+		}
+		fmt.Fprintf(&b, "Parallel requests  %s\n", parallel)
 	}
 	if f := m.Fit; f != nil {
 		ctx := fmt.Sprintf("%s tokens", thousands(f.Ctx))

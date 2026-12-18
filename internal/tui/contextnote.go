@@ -209,6 +209,13 @@ func engineContextNote(m client.Model, f *settingsForm) string {
 	if m.Engine == models.EngineStrata {
 		note := "Tokens. Empty runs " + thousands(models.StrataDefaultContext) + ".\n" +
 			"The Strata engine sizes its own cache, so Sibyl does not show its memory cost."
+		ctx, _ := strconv.Atoi(strings.TrimSpace(f.CtxSize))
+		slots, _ := strconv.Atoi(strings.TrimSpace(f.Parallel))
+		ctx = models.StrataContext(ctx)
+		note += fmt.Sprintf("\nParallel requests: %d · %s tokens per request.", m.Slots(slots), thousands(ctx))
+		if m.Context > 0 && ctx > m.Context {
+			note += "\nThis is over the native context, so answers can get worse."
+		}
 		if vision := formVisionWeights(m, f); vision > 0 {
 			note += "\nImage input budgets about " + gib(vision) + " of extra GPU memory besides the engine's cache."
 		}

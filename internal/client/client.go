@@ -150,6 +150,7 @@ type Model struct {
 // context (POST /models/{id}/measure).
 type Measurement struct {
 	ImageTag      string    `json:"image_tag"`
+	Parallel      int       `json:"parallel,omitempty"`
 	Contexts      []int     `json:"contexts"`
 	Bytes         [][]int64 `json:"bytes"`
 	BytesPerToken int64     `json:"bytes_per_token,omitempty"`
@@ -171,6 +172,9 @@ func (m *Measurement) Line() string {
 		parts[i] = fmt.Sprintf("%.1f GiB at %d tokens", float64(total)/(1<<30), c)
 	}
 	s := strings.Join(parts, ", ")
+	if m.Parallel > 0 {
+		s += fmt.Sprintf(", parallel requests: %d", m.Parallel)
+	}
 	if m.BytesPerToken > 0 {
 		s += fmt.Sprintf(", %.0f MiB per 1,000 tokens", float64(m.BytesPerToken*1000)/(1<<20))
 	}

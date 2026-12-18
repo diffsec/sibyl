@@ -90,7 +90,7 @@ func TestMeasure(t *testing.T) {
 		map[string]any{"general.architecture": "qwen3", "qwen3.block_count": 1, "qwen3.context_length": 32768}))
 	write(t, filepath.Join(f.paths.Models, "voice", "mmproj-voice-F16.gguf"),
 		ggufFile(t, map[string]any{"general.type": "mmproj", "clip.has_audio_encoder": true, "clip.has_gen_audio_encoder": true}))
-	if code, b := f.do(t, "PUT", "/models/chat", `{"ctx_size":12345,"hidden":true}`, true); code != http.StatusOK {
+	if code, b := f.do(t, "PUT", "/models/chat", `{"ctx_size":12345,"hidden":true,"parallel":2}`, true); code != http.StatusOK {
 		t.Fatalf("settings = %d %v", code, b)
 	}
 	// Only one model may carry a --ctx-size flag for the fake to read.
@@ -124,6 +124,9 @@ func TestMeasure(t *testing.T) {
 		t.Fatalf("chat = %+v", j)
 	}
 	m := j.Measurement
+	if m.Parallel != 2 {
+		t.Errorf("measured slot setting = %d, want 2", m.Parallel)
+	}
 	if want := [][]int64{{1000 + 4096*6, 500 + 4096*4}, {1000 + 16384*6, 500 + 16384*4}}; !equal2(m.Bytes, want) {
 		t.Errorf("bytes = %v, want %v", m.Bytes, want)
 	}

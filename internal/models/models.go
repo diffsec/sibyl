@@ -518,9 +518,8 @@ type Settings struct {
 	// Reasoning is the default reasoning, in the variable that the model's
 	// chat template reads. Nil leaves the template's default.
 	Reasoning *Reasoning `yaml:"reasoning,omitempty" json:"reasoning,omitempty"`
-	// Parallel is the number of requests that llama-server runs at once
-	// (--parallel). The slots share the context. 0 leaves llama-server's
-	// default.
+	// Parallel is the requested slot count. Zero leaves the engine default.
+	// llama.cpp shares ctx_size across slots; Strata takes it per request.
 	Parallel int `yaml:"parallel,omitempty" json:"parallel,omitempty"`
 	// TensorSplit is the share of the layers on each GPU of a spanning
 	// model (--tensor-split). Empty lets Sibyl split by the memory that
@@ -548,6 +547,48 @@ type Settings struct {
 
 // MaxParallel is the most parallel slots that a model can have.
 const MaxParallel = 64
+
+// MaxSlots is the largest parallel request count Sibyl offers for this engine.
+func (m Model) MaxSlots() int {
+	switch {
+	case m.Engine == EngineEdge0 || m.Part():
+		return 0
+	case m.Engine == EngineStrata && m.Family == StrataQwen4:
+		return 8
+	default:
+		return MaxParallel
+	}
+}
+
+// SlotHint describes the engine's limits and context accounting in both consoles.
+func (m Model) SlotHint() string {
+	if m.MaxSlots() == 0 {
+		return "Parallel requests are not configurable."
+	}
+	if m.Engine == EngineStrata {
+		return fmt.Sprintf("1–%d slots. Strata defaults to 1. Context is per request.", m.MaxSlots())
+	}
+	return fmt.Sprintf("1–%d slots. llama.cpp defaults to auto. Slots share the context.", m.MaxSlots())
+}
+
+// CheckSlots enforces the model-specific limit, including for stack overrides.
+func (m Model) CheckSlots(n int) error {
+	if n != 0 && m.MaxSlots() == 0 {
+		return fmt.Errorf("parallel: %s does not support configurable slots", m.ID)
+	}
+	if n < 0 || n > m.MaxSlots() {
+		return fmt.Errorf("parallel: must be 0 to %d for %s", m.MaxSlots(), m.ID)
+	}
+	return nil
+}
+
+// Slots resolves the fixed Strata default. Zero leaves the engine in charge.
+func (m Model) Slots(parallel int) int {
+	if m.Engine == EngineStrata && parallel == 0 {
+		return 1
+	}
+	return parallel
+}
 
 // Limits of the batch sizes.
 const (

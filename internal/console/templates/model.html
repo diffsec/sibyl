@@ -8,15 +8,18 @@
 <input type="hidden" name="id" value="{{.Model.ID}}">
 <section class="card stack">
   <h1 class="mono">{{.Model.ID}}</h1>
-  <p class="muted">{{.Head}}</p>
+  <p class="muted">{{.Head}}{{with .Fit}}<br>Now: {{.}}{{end}}</p>
   <p class="muted">{{.EngineNote}}</p>
   <div class="row">
     <label>Layout <select name="layout">{{range .Layouts}}<option value="{{index . 0}}"{{if eq (index . 0) $f.Layout}} selected{{end}}>{{index . 1}}</option>{{end}}</select></label>
     <label>Context size <input name="ctxsize" inputmode="numeric" placeholder="{{.EngineContext}}" value="{{$f.CtxSize}}"></label>
+    {{template "slots" .}}
   </div>
+  <p class="muted">{{.Model.SlotHint}}</p>
   {{template "vision" .}}
   <label class="check"><input type="checkbox" name="hidden"{{if $f.Hidden}} checked{{end}}> Hide from the model list</label>
 </section>
+{{if eq .Model.Engine "strata"}}{{template "model-sampling" .}}{{end}}
 <button type="submit">Save and apply</button>
 </form>
 {{else}}
@@ -35,10 +38,10 @@
   </div>
   <div class="row">
     <label>Context size <input name="ctxsize" inputmode="numeric" placeholder="auto" value="{{$f.CtxSize}}"></label>
-    <label>Parallel requests <input name="parallel" inputmode="numeric" placeholder="llama.cpp default" value="{{$f.Parallel}}"></label>
+    {{template "slots" .}}
     <label>Tensor split <input name="tensorsplit" placeholder="by free memory" value="{{$f.TensorSplit}}"></label>
   </div>
-  <p class="muted">Parallel slots share the context. The tensor split is the share of the layers on each GPU, such as 3,2.</p>
+  <p class="muted">{{.Model.SlotHint}} The tensor split is the share of the layers on each GPU, such as 3,2.</p>
   <div class="row">
     <label>Batch size <input name="batch" inputmode="numeric" placeholder="llama.cpp default" value="{{$f.Batch}}"></label>
     <label>Micro-batch size <input name="ubatch" inputmode="numeric" placeholder="llama.cpp default" value="{{$f.UBatch}}"></label>
@@ -66,34 +69,7 @@
 {{else}}
 <input type="hidden" name="moelayers" value="{{$f.MoELayers}}"><input type="hidden" name="moecachemib" value="{{$f.MoECacheMiB}}">
 {{end}}
-<section class="card stack">
-  <h2>Sampling defaults</h2>
-  <p class="muted">Empty uses the preset, then the model file, then llama.cpp. Clients can still set these per request.</p>
-  <div class="row">
-    <label>Preset <select name="preset"><option value="">None</option>{{range .Presets}}<option{{if eq . $f.Preset}} selected{{end}}>{{.}}</option>{{end}}</select></label>
-    {{with .Reasoning}}
-    <input type="hidden" name="reasoningvar" value="{{.Var}}">
-    {{if or .Switch .Values}}
-    <label>Reasoning <select name="reasoning">
-      <option value="">Template default</option>
-      {{range .Choices}}{{$v := printf "%s=%s" .Var .Value}}<option value="{{$v}}"{{if eq $v $f.Reasoning}} selected{{end}}>{{.Value}}</option>{{end}}
-    </select></label>
-    {{else}}
-    <label>Reasoning <input name="reasoning" placeholder="template default" value="{{$f.Reasoning}}"></label>
-    {{end}}
-    {{end}}
-  </div>
-  {{with .Reasoning}}<p class="muted">The chat template reads {{.Var}}{{with .OffVar}}, and {{.}} for off{{end}}{{if not (or .Switch .Values)}}, and Sibyl found no list of its values, so type one{{end}}. A request can still set its own.</p>
-  {{else}}<p class="muted">The chat template has no reasoning control that Sibyl knows.</p>{{end}}
-  <div class="row">
-    <label>Temperature <input name="temperature" inputmode="decimal" placeholder="0 to 5" value="{{$f.Temperature}}"></label>
-    <label>Top K <input name="topk" inputmode="numeric" placeholder="0 to 1000" value="{{$f.TopK}}"></label>
-    <label>Top P <input name="topp" inputmode="decimal" placeholder="0 to 1" value="{{$f.TopP}}"></label>
-    <label>Min P <input name="minp" inputmode="decimal" placeholder="0 to 1" value="{{$f.MinP}}"></label>
-    <label>Repeat penalty <input name="repeatpenalty" inputmode="decimal" placeholder="0 to 5" value="{{$f.RepeatPenalty}}"></label>
-    <label>Presence penalty <input name="presencepenalty" inputmode="decimal" placeholder="-2 to 2" value="{{$f.PresencePenalty}}"></label>
-  </div>
-</section>
+{{template "model-sampling" .}}
 <section class="card stack">
   <h2>Speculative decoding</h2>
   <fieldset><legend>Types, tried in order <span class="muted">(draft types except draft-mtp need a draft model)</span></legend>
@@ -124,6 +100,12 @@
 </section>
 <button type="submit">Save and apply</button>
 </form>
+{{end}}
+{{end}}
+
+{{define "slots"}}
+{{if .Model.MaxSlots}}
+    <label>Parallel requests <input name="parallel" type="number" min="0" max="{{.Model.MaxSlots}}" step="1" placeholder="engine default" value="{{.Form.Parallel}}"></label>
 {{end}}
 {{end}}
 
