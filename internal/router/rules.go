@@ -50,6 +50,9 @@ type Decision struct {
 	// lora field that turns it on in llama-server.
 	Adapter string    `json:"adapter,omitempty"`
 	LoRA    []LoRAUse `json:"-"`
+	// Stack is the stack that the request named. The route is its chat
+	// model.
+	Stack string `json:"stack,omitempty"`
 }
 
 // LoRAUse is one entry of llama-server's per-request lora field. An
@@ -120,6 +123,13 @@ func (rs resolver) decide(model string, f Features) (Decision, error) {
 	d := Decision{Requested: model}
 	local := staysLocal(rs.client, rs.hint)
 	name, isProfile := profileName(model)
+	// A stack is local by nature: the rules and the providers do not
+	// apply to it.
+	if st, ok := rs.cfg.stack(model); ok && !isProfile {
+		d.Stack, d.Rule = st.Name, "stack"
+		d.Route = Route{Model: st.Chat}
+		return d, nil
+	}
 	if !isProfile {
 		if p, m, ok := strings.Cut(model, "/"); ok {
 			if _, known := rs.cfg.Providers.Providers[p]; known {

@@ -520,3 +520,82 @@ func TestGenerateVoice(t *testing.T) {
 		t.Errorf("an embedding speech model: issues = %+v", issues)
 	}
 }
+
+// expandSet returns a matrix set with its variables replaced by model IDs.
+func expandSet(m Matrix, set string) string {
+	fields := strings.Fields(strings.NewReplacer("(", "( ", ")", " )").Replace(m.Sets[set]))
+	for i, v := range fields {
+		if id, ok := m.Vars[v]; ok {
+			fields[i] = id
+		}
+	}
+	return strings.NewReplacer("( ", "(", " )", ")").Replace(strings.Join(fields, " "))
+}
+
+// TestGenerateStacks checks that a stack gets an entry for each member
+// with the stack's settings, a set that runs the members with the
+// embedding models, and the embedding models' evict cost. A stack that
+// loses a member does not run.
+func TestGenerateStacks(t *testing.T) {
+	ms := []models.Model{
+		{ID: "inkling", Path: "Inkling/Inkling-2-Mini-SQ-20.strata", Engine: models.EngineStrata, Family: models.StrataInkling},
+		{ID: "vox", Path: "VoxCPM2/VoxCPM2-Q8_0.gguf", VisionPath: "VoxCPM2/mmproj-VoxCPM2-BF16.gguf", Kind: models.KindSpeech},
+		{ID: "embed", Path: "embed-f16.gguf"},
+	}
+	settings := map[string]models.Settings{"embed": {Embedding: true}}
+	plans := []StackPlan{
+		{Name: "hermes", Members: []StackMember{
+			{Entry: "hermes.chat", Model: "inkling", Settings: models.Settings{CtxSize: 65536}},
+			{Entry: "hermes.speech.default", Model: "vox", Settings: models.Settings{Layout: "gpu:0", CtxSize: 4096}},
+		}},
+		{Name: "broken", Members: []StackMember{
+			{Entry: "broken.chat", Model: "inkling"},
+			{Entry: "broken.speech.default", Model: "gone"},
+		}},
+	}
+	cfg, issues := GenerateStacks(twoGPUs(hardware.LayoutSpan), ms, settings, plans)
+
+	chat := cfg.Models["hermes.chat"]
+	if !chat.Unlisted || chat.Name != "hermes.chat" || !strings.Contains(chat.Cmd, "--context 65536") || !strings.Contains(chat.Cmd, "--gpus 0,1") {
+		t.Errorf("chat entry = %+v", chat)
+	}
+	vox := cfg.Models["hermes.speech.default"]
+	if !vox.Unlisted || !strings.Contains(vox.Cmd, "--device ROCm0") || !strings.Contains(vox.Cmd, "--ctx-size 4096") {
+		t.Errorf("speech entry = %+v", vox)
+	}
+	if _, ok := cfg.Models["vox"]; !ok {
+		t.Error("the plain entry of a stack member is gone")
+	}
+	if _, ok := cfg.Models["broken.chat"]; ok {
+		t.Error("a stack with a missing member got entries")
+	}
+	var lost bool
+	for _, is := range issues {
+		if is.ID == "broken" && is.Skipped {
+			lost = true
+		}
+	}
+	if !lost {
+		t.Errorf("issues = %+v, want the broken stack skipped", issues)
+	}
+
+	m := cfg.Routing.Router.Settings.Matrix
+	if got := expandSet(m, "stack-hermes"); got != "hermes.chat & hermes.speech.default & embed" {
+		t.Errorf("stack set = %q", got)
+	}
+	if _, ok := m.Sets["stack-broken"]; ok {
+		t.Error("the broken stack has a set")
+	}
+	for v, id := range m.Vars {
+		if strings.HasPrefix(id, "hermes.") || id == "embed" {
+			if m.EvictCosts[v] != embeddingEvictCost {
+				t.Errorf("evict cost of %s = %d", id, m.EvictCosts[v])
+			}
+		}
+	}
+	for name, set := range m.Sets {
+		if name != "stack-hermes" && strings.Contains(expandSet(m, name), "hermes.") {
+			t.Errorf("set %s = %q holds a stack member", name, set)
+		}
+	}
+}

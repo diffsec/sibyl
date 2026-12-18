@@ -12,13 +12,14 @@ The design of the System API, the host agent and `sibyl-hostd` is in [the design
 4. [Status and services](#status-and-services)
 5. [Hardware](#hardware)
 6. [Models](#models)
-7. [Downloads and Hugging Face](#downloads-and-hugging-face)
-8. [Host and pools](#host-and-pools)
-9. [Updates](#updates)
-10. [Router](#router)
-11. [Calibration](#calibration)
-12. [Integrations](#integrations)
-13. [Other endpoints on port 8443](#other-endpoints-on-port-8443)
+7. [Stacks and voice clips](#stacks-and-voice-clips)
+8. [Downloads and Hugging Face](#downloads-and-hugging-face)
+9. [Host and pools](#host-and-pools)
+10. [Updates](#updates)
+11. [Router](#router)
+12. [Calibration](#calibration)
+13. [Integrations](#integrations)
+14. [Other endpoints on port 8443](#other-endpoints-on-port-8443)
 
 ## Base URL and authentication
 
@@ -213,6 +214,42 @@ The drafter test has these fields: `status` (`running`, `done` or `failed`), `up
 
 The benchmark leaves out HIP when a selected GPU has a ROCm target that the HIP image does not support. That backend then shows the error `not run: the HIP image does not support a selected GPU`.
 
+## Stacks and voice clips
+
+A stack is a chat model and its voice models, which run together under one name. A client names the stack, and the router sends each request to the member for its path. [Model stacks](../guides/models.md#run-a-model-stack) shows how to make one, and `docs/design/model-stacks.md` has the design.
+
+| Method and path | Body | Response | What it does |
+|---|---|---|---|
+| `GET /stacks` | None | A list of stack fits | Each stack with its members, their GPUs and memory, and the context of the chat model. |
+| `PUT /stacks/{name}` | The stack | The apply result | Checks the stack and its fit, saves it in `stacks.yaml`, and applies. `422` when a check or the fit fails, with the reason. A failed `PUT` leaves `stacks.yaml` as it was. |
+| `DELETE /stacks/{name}` | None | The apply result | Removes the stack and its llama-swap entries. `404` if it does not exist. |
+| `POST /stacks/{name}/load` | None | `202`, `{"status": "loading", "members"}` | Loads every member, one after another. The first load stops the models that cannot run with the stack. `409` while the stack loads. |
+| `GET /voices` | None | A list of clips | Each reference clip: `name`, `format`, `bytes`, `seconds` and `used_by` (the stacks that speak with it). |
+| `PUT /voices/{name}` | The WAV or MP3 file | The clip | Stores a reference clip. `422` for a file that is not WAV or MP3, or that is shorter than 1 second or longer than 60 seconds. The body is at most 16 MiB. |
+| `DELETE /voices/{name}` | None | `{"status": "deleted"}` | Deletes a clip. `409` while a stack speaks with it. |
+
+A stack has these fields:
+
+| Field | Content |
+|---|---|
+| `chat` | The ID of the chat model. Required. |
+| `min_ctx` | The smallest context that the chat model must get. The fit fails below it. |
+| `speech` | A list of voices: `name`, `model` (a speech model) and `speaker` (a clip name, optional). The first voice is the default. |
+| `transcription` | The ID of a transcription model, optional. |
+| `voice_cloning` | `true` lets a client send its own reference clip, when the client allows it too. The default is `false`. A `speaker` that the owner sets is not affected. |
+
+The stack name and the voice names use 1 to 32 lowercase letters, digits and dashes. A stack name cannot be `auto`, a routing profile, or the ID of an installed model.
+
+The fit runs in three steps:
+
+1. The embedding models keep their memory.
+2. Each voice member goes to the GPU with the most free memory. Its memory is its measurement (`POST /models/{id}/measure`), or else twice its files and 1 GiB.
+3. The chat model fits in what is left. A GGUF model gets the context fit, as when it runs alone. A Strata or Edge0 model needs a measurement. Its context is its `ctx_size`, or else 32,768 tokens or `min_ctx`, whichever is larger.
+
+The fit leaves 512 MiB free on each GPU. A stack fit has the fields `name`, `stack`, `members` (each with `entry`, `model`, `role`, `voice`, `speaker`, `gpus`, `bytes` and `measured`), `gpus` (each with `index`, `total_bytes`, `embedding_bytes`, `voice_bytes` and `chat_bytes`), `chat_ctx`, `fits`, `error` and `notes`. A note names a member that has no measurement, or one that was measured with another image.
+
+`DELETE /models/{id}` returns `409` while a stack uses the model.
+
 ## Downloads and Hugging Face
 
 | Method and path | Body | Response | What it does |
@@ -336,8 +373,8 @@ These routes manage the model router: its clients, providers and profiles. The S
 | Method and path | Body | Response | What it does |
 |---|---|---|---|
 | `GET /router` | None | `{"clients", "providers", "profiles"}` | The router configuration. Providers show `key_set` and never the key. |
-| `POST /router/clients` | `{"name", "policy", "allow_hint", "budget", "calibrate"}` | `201`, `{"name", "policy", "key"}` | Creates a client. The key is shown only in this response. The router stores only its hash. |
-| `PUT /router/clients/{name}` | `{"policy", "allow_hint", "budget", "calibrate"}` | The client list | Changes the policy, hint permission, budget and calibration of a client. This also works for a built-in client. |
+| `POST /router/clients` | `{"name", "policy", "allow_hint", "budget", "calibrate", "voice_cloning"}` | `201`, `{"name", "policy", "key"}` | Creates a client. The key is shown only in this response. The router stores only its hash. |
+| `PUT /router/clients/{name}` | `{"policy", "allow_hint", "budget", "calibrate", "voice_cloning"}` | The client list | Changes the policy, hint permission, budget and calibration of a client. This also works for a built-in client. |
 | `POST /router/clients/{name}/key` | None | `{"name", "policy", "key"}` | Gives a client a new key, shown once. The old key stops working within two seconds. |
 | `DELETE /router/clients/{name}` | None | The client list | Deletes a client. |
 | `PUT /router/providers/{name}` | The provider fields and `api_key` | The router configuration | Adds or changes a provider. |
@@ -357,6 +394,7 @@ Rules for clients:
 - `policy` is `local-only` or `hybrid`. A new client without a policy is `local-only`. A `local-only` client never reaches a provider.
 - `budget` has `daily_usd` and `monthly_usd`.
 - `calibrate: true` lets the router keep samples of the client's requests. See [Calibration](#calibration).
+- `voice_cloning: true` lets the client send its own reference clip in a speech request (`speaker_ref_b64` or a `speaker_ref` file). The router refuses such a request with `403` otherwise. A request to a stack also needs `voice_cloning` on the stack.
 - The built-in clients are `default` and `open-webui`. `POST /router/clients` and `DELETE /router/clients/{name}` return `409` for them. Their keys are Podman secrets on the host, so `POST /router/clients/{name}/key` also returns `409`.
 - A name that exists returns `409`. A client that does not exist returns `404`. A value that fails a check returns `422`.
 

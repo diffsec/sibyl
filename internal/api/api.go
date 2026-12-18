@@ -25,6 +25,7 @@ import (
 	"github.com/diffsec/sibyl/internal/llamaswap"
 	"github.com/diffsec/sibyl/internal/models"
 	"github.com/diffsec/sibyl/internal/ollama"
+	"github.com/diffsec/sibyl/internal/stacks"
 )
 
 // Paths are the directories that the API reads and writes, as seen inside its container.
@@ -207,6 +208,13 @@ func (s *Server) Handler() http.Handler {
 	auth.HandleFunc("GET /models/{id}/drafter-test", s.getDrafterTest)
 	auth.HandleFunc("POST /models/{id}/measure", s.startMeasure)
 	auth.HandleFunc("GET /models/{id}/measure", s.getMeasure)
+	auth.HandleFunc("GET /stacks", s.getStacks)
+	auth.HandleFunc("PUT /stacks/{name}", s.putStack)
+	auth.HandleFunc("DELETE /stacks/{name}", s.deleteStack)
+	auth.HandleFunc("POST /stacks/{name}/load", s.loadStack)
+	auth.HandleFunc("GET /voices", s.getVoices)
+	auth.HandleFunc("PUT /voices/{name}", s.putVoice)
+	auth.HandleFunc("DELETE /voices/{name}", s.deleteVoice)
 	auth.HandleFunc("POST /apply", s.postApply)
 	auth.HandleFunc("GET /services", s.getServices)
 	auth.HandleFunc("GET /integrations/open-webui", s.getOpenWebUI)
@@ -514,6 +522,12 @@ func (s *Server) deleteModel(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, err)
 		return
 	}
+	if f, err := stacks.Load(s.Paths.stacksFile()); err == nil {
+		if used := f.Uses(id); len(used) > 0 {
+			writeError(w, http.StatusConflict, fmt.Errorf("stack %s uses this model: change or delete the stack first", strings.Join(used, ", ")))
+			return
+		}
+	}
 	if err := removeModelFiles(m.Root(s.Paths.Models, s.Paths.Pools), m); err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
@@ -580,8 +594,18 @@ func (s *Server) Apply() (ApplyResult, error) {
 
 	gpus, _ := gpu.Detect(s.Paths.SysfsRoot)
 	eff, _, loraIssues := s.effectiveAll(installed, settings, hw, gpus)
-	cfg, issues := llamaswap.Generate(hw, installed, eff)
-	issues = append(loraIssues, issues...)
+	// A broken stacks.yaml leaves the stacks out. The models still run.
+	stackFile, err := stacks.Load(s.Paths.stacksFile())
+	if err != nil {
+		s.Log.Warn("read stacks.yaml", "err", err)
+		stackFile = stacks.File{Stacks: map[string]stacks.Stack{}}
+	}
+	usable, _ := s.usableLoRA(installed, settings)
+	_, resident := s.embeddingResident(installed, usable, hw, gpus)
+	fits := s.fitStacks(stackFile, installed, usable, eff, hw, gpus, resident)
+	plans, stackIssues := stackPlans(fits)
+	cfg, issues := llamaswap.GenerateStacks(hw, installed, eff, plans)
+	issues = append(append(loraIssues, stackIssues...), issues...)
 	body, err := llamaswap.Marshal(cfg)
 	if err != nil {
 		return ApplyResult{}, err
@@ -594,6 +618,9 @@ func (s *Server) Apply() (ApplyResult, error) {
 	// failure here does not stop llama-swap from getting its config.
 	if err := s.writeRouterModels(installed, eff, served); err != nil {
 		s.Log.Warn("write the router's model list", "err", err)
+	}
+	if err := s.writeRouterStacks(fits, served); err != nil {
+		s.Log.Warn("write the router's stack list", "err", err)
 	}
 
 	// llama-swap reloads on any change to the file's size or modification
@@ -664,35 +691,8 @@ func (s *Server) respondApply(w http.ResponseWriter) {
 func (s *Server) effectiveAll(installed []models.Model, settings map[string]models.Settings, hw hardware.Config,
 	gpus []gpu.GPU) (map[string]models.Settings, map[string]*models.Fit, []llamaswap.Issue) {
 	settings, issues := s.usableLoRA(installed, settings)
-	eff := make(map[string]models.Settings, len(installed))
+	eff, resident := s.embeddingResident(installed, settings, hw, gpus)
 	fits := map[string]*models.Fit{}
-	resident := map[int]int64{} // detected GPU index -> bytes
-	for _, m := range installed {
-		st := settings[m.ID]
-		if !st.Embedding {
-			continue
-		}
-		meta := s.modelMeta(m)
-		weights := m.Size
-		if meta != nil {
-			weights = meta.VRAMWeights(m.Size, st.MoE)
-			if st.CtxSize == 0 && meta.ContextLength > 0 {
-				st.CtxSize = min(meta.ContextLength, models.EmbeddingContext)
-			}
-		}
-		eff[m.ID] = st
-		used := hardware.ModelGPUs(st.Layout, true, hw, gpus)
-		if len(used) == 0 {
-			continue
-		}
-		total := weights
-		if meta != nil {
-			total += meta.ContextBytes(st.CtxSize, st.KVCache.TypeK, st.KVCache.TypeV, st.UBatch)
-		}
-		for _, g := range used {
-			resident[g.Index] += total / int64(len(used))
-		}
-	}
 	byID := make(map[string]models.Model, len(installed))
 	for _, m := range installed {
 		byID[m.ID] = m
@@ -724,6 +724,42 @@ func (s *Server) effectiveAll(installed []models.Model, settings map[string]mode
 		}
 	}
 	return eff, fits, issues
+}
+
+// embeddingResident returns the effective settings of the embedding
+// models, and the memory that they keep on each GPU, by detected GPU
+// index. Embedding models stay loaded next to every chat model and stack.
+func (s *Server) embeddingResident(installed []models.Model, settings map[string]models.Settings, hw hardware.Config,
+	gpus []gpu.GPU) (map[string]models.Settings, map[int]int64) {
+	eff := make(map[string]models.Settings, len(installed))
+	resident := map[int]int64{}
+	for _, m := range installed {
+		st := settings[m.ID]
+		if !st.Embedding {
+			continue
+		}
+		meta := s.modelMeta(m)
+		weights := m.Size
+		if meta != nil {
+			weights = meta.VRAMWeights(m.Size, st.MoE)
+			if st.CtxSize == 0 && meta.ContextLength > 0 {
+				st.CtxSize = min(meta.ContextLength, models.EmbeddingContext)
+			}
+		}
+		eff[m.ID] = st
+		used := hardware.ModelGPUs(st.Layout, true, hw, gpus)
+		if len(used) == 0 {
+			continue
+		}
+		total := weights
+		if meta != nil {
+			total += meta.ContextBytes(st.CtxSize, st.KVCache.TypeK, st.KVCache.TypeV, st.UBatch)
+		}
+		for _, g := range used {
+			resident[g.Index] += total / int64(len(used))
+		}
+	}
+	return eff, resident
 }
 
 // effective returns the settings that a chat model runs with. resident is

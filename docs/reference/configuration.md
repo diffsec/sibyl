@@ -12,6 +12,9 @@ The System API sees `/var/lib/sibyl/config` on the host as `/config`. The router
 |---|---|---|
 | `/var/lib/sibyl/config/models.yaml` | System API, `PUT /models/{id}` | [Model settings](#model-settings-modelsyaml) |
 | `/var/lib/sibyl/config/hardware.yaml` | System API, `PUT /hardware` | [Hardware](#hardware-hardwareyaml) |
+| `/var/lib/sibyl/config/stacks.yaml` | System API, `PUT /stacks/{name}` | The model stacks. [System API](system-api.md#stacks-and-voice-clips) lists the fields. |
+| `/var/lib/sibyl/config/voices/` | System API, `PUT /voices/{name}` | The reference clips, one `<name>.wav` or `<name>.mp3` each, mode 0640. |
+| `/var/lib/sibyl/config/measurements/` | System API, `POST /models/{id}/measure` | One `<id>.json` measurement for each measured model. |
 | `/var/lib/sibyl/config/llama-swap/config.yaml` | System API, from the model and hardware settings | The generated llama-swap configuration. Do not edit it. |
 | `/var/lib/sibyl/config/downloads.json` | System API, download manager | The download jobs. They resume after a restart. |
 | `/var/lib/sibyl/config/hf-token` | System API, `PUT /integrations/huggingface` | The Hugging Face access token, mode 0600. |
@@ -24,6 +27,7 @@ The System API sees `/var/lib/sibyl/config` on the host as `/config`. The router
 | `/var/lib/sibyl/config/router/profiles.yaml` | System API, `PUT /router/profiles` | [Profiles](#router-profiles-profilesyaml) |
 | `/var/lib/sibyl/config/router/examples.jsonl` | System API, `PUT /router/examples` | [Classifier examples](#classifier-examples-examplesjsonl) |
 | `/var/lib/sibyl/config/router/models.json` | System API, when it applies the configuration | [Local models for the router](#local-models-for-the-router-modelsjson) |
+| `/var/lib/sibyl/config/router/stacks.json` | System API, when it applies the configuration | [Stacks for the router](#stacks-for-the-router-stacksjson) |
 | `/var/lib/sibyl/config/router/catalog.json` | System API, from the models.dev index | Provider model prices. |
 | `/var/lib/sibyl/config/router/log/decisions.jsonl` | Router | The decision log. |
 | `/var/lib/sibyl/config/router/log/usage.json` | Router | Provider spend per client and per UTC day. |
@@ -138,6 +142,7 @@ clients:
 | `key_sha256` | string | required | The SHA-256 of the client's key, as 64 lowercase hex digits. The built-in clients `default` and `open-webui` have none, because their keys are Podman secrets. |
 | `policy` | string | required | `local-only`: requests never reach a provider. `hybrid`: requests follow the rules. |
 | `allow_hint` | boolean | `false` | Lets the client ask for a provider with the `X-Sibyl-Route: cloud` request header. Any client can send `X-Sibyl-Route: local`. |
+| `voice_cloning` | boolean | `false` | Lets the client send its own reference clip in a speech request. |
 | `budget.daily_usd` | number | no limit | The most provider spend per UTC day, in US dollars. 0 means no limit. Must not be negative. |
 | `budget.monthly_usd` | number | no limit | The most provider spend per UTC month, in US dollars. Must not be negative. |
 | `calibrate` | boolean | `false` | Lets the router keep a sample of the client's requests and answers for calibration. Only a `hybrid` client's requests are sampled. |
@@ -315,6 +320,20 @@ The System API writes `models.json` when it applies the configuration. Do not ed
 | `kind` | string | `speech` or `transcription` for a voice model. The router does not pick a voice model for a chat request. |
 | `presets` | map of preset to sampling | The sampling of each preset, for `<model>:<preset>` requests. Embedding and voice models have none. |
 | `adapters` | list | The LoRA adapters that the model loads: `id`, `index` (its position in the `--lora` flags) and `scale`. The router turns a `<model>+<id>` request into llama-server's `lora` field, `[{"id": index, "scale": scale}]`. |
+
+## Stacks for the router (`stacks.json`)
+
+The System API writes `stacks.json` when it applies the configuration. Do not edit it. It lists each stack whose fit passed and whose members llama-swap runs.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `name` | string | The stack name, which clients send as `model`. |
+| `chat` | string | The llama-swap entry of the chat model, `<stack>.chat`. |
+| `context` | integer | The context of the chat model. |
+| `speech` | list | The voices in order: `name`, `entry` (`<stack>.speech.<voice>`) and `speaker`, the base64 of the owner's clip. |
+| `transcription` | string | The entry of the transcription model, `<stack>.transcription`. |
+| `members` | list | Every entry, which the router loads together. |
+| `voice_cloning` | boolean | The stack takes a client's own clip. |
 
 ## Environment variables
 

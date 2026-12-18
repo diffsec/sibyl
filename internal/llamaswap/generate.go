@@ -86,8 +86,28 @@ type placement struct {
 	gpu  int // position in the selected GPU list, when span is false
 }
 
+// StackPlan is one stack: its members with the settings that the stack
+// fit gave each one.
+type StackPlan struct {
+	Name    string
+	Members []StackMember
+}
+
+// StackMember is one member of a stack. Entry is its llama-swap entry.
+type StackMember struct {
+	Entry    string
+	Model    string
+	Settings models.Settings
+}
+
 // Generate builds the llama-swap configuration for the installed models.
 func Generate(hw hardware.Config, installed []models.Model, settings map[string]models.Settings) (Config, []Issue) {
+	return GenerateStacks(hw, installed, settings, nil)
+}
+
+// GenerateStacks builds the llama-swap configuration for the installed
+// models and the stacks.
+func GenerateStacks(hw hardware.Config, installed []models.Model, settings map[string]models.Settings, plans []StackPlan) (Config, []Issue) {
 	cfg := Config{
 		HealthCheckTimeout: 600,
 		LogLevel:           "info",
@@ -113,116 +133,175 @@ func Generate(hw hardware.Config, installed []models.Model, settings map[string]
 			continue
 		}
 		s := settings[m.ID]
-		if err := s.Validate(selected); err != nil {
-			issues = append(issues, Issue{ID: m.ID, Reason: err.Error(), Skipped: true})
+		b, ok := build(hw, m, s, byID, selected)
+		issues = append(issues, b.issues...)
+		if !ok {
 			continue
 		}
-		loadsProjector := m.VisionEnabled(s) || m.Voice()
-		if strings.ContainsAny(m.Path, " \t\r\n\"'\\") || (loadsProjector && strings.ContainsAny(m.VisionPath, " \t\r\n\"'\\")) {
-			issues = append(issues, Issue{ID: m.ID, Reason: "file path contains spaces, quotes or backslashes", Skipped: true})
-			continue
-		}
-		if m.Voice() {
-			// A voice model answers the audio routes only, through its
-			// projector, and the chat settings do not apply to it.
-			if s.Embedding {
-				issues = append(issues, Issue{ID: m.ID, Reason: "a " + m.Kind + " model cannot be an embedding model", Skipped: true})
-				continue
-			}
-			if s.Speculative.DraftModel != "" || len(s.LoRA) > 0 {
-				issues = append(issues, Issue{ID: m.ID, Reason: "a " + m.Kind + " model runs without a draft model or adapters"})
-			}
-			s.Speculative, s.LoRA, s.Reasoning = models.Speculative{}, nil, nil
-		} else if s.Vision != nil && *s.Vision && !m.VisionEnabled(s) {
-			issues = append(issues, Issue{ID: m.ID, Reason: "image input needs a matching vision file and a chat model; running text only"})
-		}
-		draftPath := ""
-		if id := s.Speculative.DraftModel; id != "" {
-			d, ok := byID[id]
-			switch {
-			case !ok:
-				issues = append(issues, Issue{ID: m.ID, Reason: fmt.Sprintf("draft model %q is not installed; speculative decoding is off", id)})
-				s.Speculative = models.Speculative{}
-			case id == m.ID:
-				issues = append(issues, Issue{ID: m.ID, Reason: "a model cannot be its own draft model; speculative decoding is off"})
-				s.Speculative = models.Speculative{}
-			default:
-				draftPath = mountedPath(d.Pool, d.Path)
-			}
-		}
-		loraPaths, err := adapterPaths(m, s, byID)
-		if err != nil {
-			issues = append(issues, Issue{ID: m.ID, Reason: err.Error() + "; the model runs without its adapters"})
-			s.LoRA, loraPaths = nil, nil
-		}
-		p := place(hw, s, selected, m.Voice())
-		if m.Voice() && p.span {
-			if s.Layout == string(hardware.LayoutSpan) && selected > 1 {
-				issues = append(issues, Issue{ID: m.ID, Reason: fmt.Sprintf("a %s model runs on one GPU; it runs on GPU %d", m.Kind, selected-1)})
-			}
-			p = placement{gpu: selected - 1}
-		}
-		if m.Engine == models.EngineStrata && m.Family != models.StrataInkling && p.span && selected > 1 {
-			// Only strata-inkling splits a model across GPUs.
-			issues = append(issues, Issue{ID: m.ID, Reason: "this Strata engine runs on one GPU; the model runs on GPU 0"})
-			p = placement{gpu: 0}
-		}
-		backend := hw.Backend
-		if b := hardware.Backend(s.Backend); b != "" && b != hw.Backend {
-			switch {
-			case m.Engine != "":
-				issues = append(issues, Issue{ID: m.ID, Reason: fmt.Sprintf("backend %s: the %s engine runs on hip only; the setting is ignored", b, m.Engine)})
-			case !slices.Contains(hardware.ModelBackends(hw.Backend), b):
-				issues = append(issues, Issue{ID: m.ID, Reason: fmt.Sprintf("backend %s: the %s image has no %s build; the model runs on %s", b, hw.Backend, b, hw.Backend)})
-			default:
-				backend = b
-			}
-		}
-		bin := ServerBinary
-		var env []string
-		if backend != hw.Backend {
-			// The HIP image's LD_LIBRARY_PATH finds the HIP build's ggml
-			// libraries first, so the Vulkan build needs its own path.
-			bin = VulkanServerBinary
-			env = []string{"LD_LIBRARY_PATH=" + VulkanLibDir}
-		}
-		var cmd string
-		switch m.Engine {
-		case models.EngineEdge0:
-			// The engine is built for HIP only, and it has no embedding mode.
-			if hw.Backend != hardware.BackendHIP || s.Embedding {
-				issues = append(issues, Issue{ID: m.ID, Reason: "an Edge0 model needs the hip backend, and it cannot be an embedding model", Skipped: true})
-				continue
-			}
-			cmd = edge0Command(m, s, p, selected)
-		case models.EngineStrata:
-			// The engines are built for HIP only, and they have no embedding mode.
-			if hw.Backend != hardware.BackendHIP || s.Embedding {
-				issues = append(issues, Issue{ID: m.ID, Reason: "a Strata model needs the hip backend, and it cannot be an embedding model", Skipped: true})
-				continue
-			}
-			cmd = strataCommand(m, s, p, selected)
-		default:
-			cmd = command(m, s, p, selected, bin, backend, draftPath, loraPaths)
-		}
-		cfg.Models[m.ID] = ModelEntry{
-			Name:     m.ID,
-			Cmd:      cmd,
-			Env:      env,
-			Unlisted: s.Hidden,
-		}
+		cfg.Models[m.ID] = b.entry
 		switch {
 		case s.Embedding:
 			embedding = append(embedding, m.ID)
-		case p.span && selected > 1:
+		case b.place.span && selected > 1:
 			spanning = append(spanning, m.ID)
 		default:
-			perGPU[p.gpu] = append(perGPU[p.gpu], m.ID)
+			perGPU[b.place.gpu] = append(perGPU[b.place.gpu], m.ID)
 		}
 	}
 
-	cfg.Routing = matrix(perGPU, spanning, embedding)
+	// Each stack gets one entry for each member, and one set that runs
+	// them all with the embedding models. A stack that loses a member
+	// does not run at all, because its clients expect every member.
+	stackSets := map[string][]string{}
+	for _, plan := range plans {
+		entries := map[string]ModelEntry{}
+		var ids []string
+		var lost []Issue
+		for _, mem := range plan.Members {
+			m, ok := byID[mem.Model]
+			if !ok || m.Part() {
+				lost = append(lost, Issue{ID: mem.Entry, Reason: fmt.Sprintf("model %q is not installed", mem.Model), Skipped: true})
+				continue
+			}
+			b, ok := build(hw, m, mem.Settings, byID, selected)
+			for _, is := range b.issues {
+				is.ID = mem.Entry
+				lost = append(lost, is)
+			}
+			if !ok {
+				continue
+			}
+			b.entry.Name, b.entry.Unlisted = mem.Entry, true
+			entries[mem.Entry] = b.entry
+			ids = append(ids, mem.Entry)
+		}
+		issues = append(issues, lost...)
+		if len(ids) != len(plan.Members) {
+			issues = append(issues, Issue{ID: plan.Name, Reason: "a member cannot run, so the stack does not run", Skipped: true})
+			continue
+		}
+		for id, e := range entries {
+			cfg.Models[id] = e
+		}
+		stackSets[plan.Name] = ids
+	}
+
+	cfg.Routing = matrix(perGPU, spanning, embedding, stackSets)
 	return cfg, issues
+}
+
+// built is one generated llama-swap entry, where it runs, and the issues
+// found on the way.
+type built struct {
+	entry  ModelEntry
+	place  placement
+	issues []Issue
+}
+
+// build generates the llama-swap entry of model m with settings s. It
+// returns false when the model cannot run.
+func build(hw hardware.Config, m models.Model, s models.Settings, byID map[string]models.Model, selected int) (built, bool) {
+	var b built
+	if err := s.Validate(selected); err != nil {
+		b.issues = append(b.issues, Issue{ID: m.ID, Reason: err.Error(), Skipped: true})
+		return b, false
+	}
+	loadsProjector := m.VisionEnabled(s) || m.Voice()
+	if strings.ContainsAny(m.Path, " \t\r\n\"'\\") || (loadsProjector && strings.ContainsAny(m.VisionPath, " \t\r\n\"'\\")) {
+		b.issues = append(b.issues, Issue{ID: m.ID, Reason: "file path contains spaces, quotes or backslashes", Skipped: true})
+		return b, false
+	}
+	if m.Voice() {
+		// A voice model answers the audio routes only, through its
+		// projector, and the chat settings do not apply to it.
+		if s.Embedding {
+			b.issues = append(b.issues, Issue{ID: m.ID, Reason: "a " + m.Kind + " model cannot be an embedding model", Skipped: true})
+			return b, false
+		}
+		if s.Speculative.DraftModel != "" || len(s.LoRA) > 0 {
+			b.issues = append(b.issues, Issue{ID: m.ID, Reason: "a " + m.Kind + " model runs without a draft model or adapters"})
+		}
+		s.Speculative, s.LoRA, s.Reasoning = models.Speculative{}, nil, nil
+	} else if s.Vision != nil && *s.Vision && !m.VisionEnabled(s) {
+		b.issues = append(b.issues, Issue{ID: m.ID, Reason: "image input needs a matching vision file and a chat model; running text only"})
+	}
+	draftPath := ""
+	if id := s.Speculative.DraftModel; id != "" {
+		d, ok := byID[id]
+		switch {
+		case !ok:
+			b.issues = append(b.issues, Issue{ID: m.ID, Reason: fmt.Sprintf("draft model %q is not installed; speculative decoding is off", id)})
+			s.Speculative = models.Speculative{}
+		case id == m.ID:
+			b.issues = append(b.issues, Issue{ID: m.ID, Reason: "a model cannot be its own draft model; speculative decoding is off"})
+			s.Speculative = models.Speculative{}
+		default:
+			draftPath = mountedPath(d.Pool, d.Path)
+		}
+	}
+	loraPaths, err := adapterPaths(m, s, byID)
+	if err != nil {
+		b.issues = append(b.issues, Issue{ID: m.ID, Reason: err.Error() + "; the model runs without its adapters"})
+		s.LoRA, loraPaths = nil, nil
+	}
+	p := place(hw, s, selected, m.Voice())
+	if m.Voice() && p.span {
+		if s.Layout == string(hardware.LayoutSpan) && selected > 1 {
+			b.issues = append(b.issues, Issue{ID: m.ID, Reason: fmt.Sprintf("a %s model runs on one GPU; it runs on GPU %d", m.Kind, selected-1)})
+		}
+		p = placement{gpu: selected - 1}
+	}
+	if m.Engine == models.EngineStrata && m.Family != models.StrataInkling && p.span && selected > 1 {
+		// Only strata-inkling splits a model across GPUs.
+		b.issues = append(b.issues, Issue{ID: m.ID, Reason: "this Strata engine runs on one GPU; the model runs on GPU 0"})
+		p = placement{gpu: 0}
+	}
+	backend := hw.Backend
+	if want := hardware.Backend(s.Backend); want != "" && want != hw.Backend {
+		switch {
+		case m.Engine != "":
+			b.issues = append(b.issues, Issue{ID: m.ID, Reason: fmt.Sprintf("backend %s: the %s engine runs on hip only; the setting is ignored", want, m.Engine)})
+		case !slices.Contains(hardware.ModelBackends(hw.Backend), want):
+			b.issues = append(b.issues, Issue{ID: m.ID, Reason: fmt.Sprintf("backend %s: the %s image has no %s build; the model runs on %s", want, hw.Backend, want, hw.Backend)})
+		default:
+			backend = want
+		}
+	}
+	bin := ServerBinary
+	var env []string
+	if backend != hw.Backend {
+		// The HIP image's LD_LIBRARY_PATH finds the HIP build's ggml
+		// libraries first, so the Vulkan build needs its own path.
+		bin = VulkanServerBinary
+		env = []string{"LD_LIBRARY_PATH=" + VulkanLibDir}
+	}
+	var cmd string
+	switch m.Engine {
+	case models.EngineEdge0:
+		// The engine is built for HIP only, and it has no embedding mode.
+		if hw.Backend != hardware.BackendHIP || s.Embedding {
+			b.issues = append(b.issues, Issue{ID: m.ID, Reason: "an Edge0 model needs the hip backend, and it cannot be an embedding model", Skipped: true})
+			return b, false
+		}
+		cmd = edge0Command(m, s, p, selected)
+	case models.EngineStrata:
+		// The engines are built for HIP only, and they have no embedding mode.
+		if hw.Backend != hardware.BackendHIP || s.Embedding {
+			b.issues = append(b.issues, Issue{ID: m.ID, Reason: "a Strata model needs the hip backend, and it cannot be an embedding model", Skipped: true})
+			return b, false
+		}
+		cmd = strataCommand(m, s, p, selected)
+	default:
+		cmd = command(m, s, p, selected, bin, backend, draftPath, loraPaths)
+	}
+	b.entry = ModelEntry{
+		Name:     m.ID,
+		Cmd:      cmd,
+		Env:      env,
+		Unlisted: s.Hidden,
+	}
+	b.place = p
+	return b, true
 }
 
 // place picks the placement for a model. Embedding and voice models default
@@ -413,8 +492,12 @@ func gpuList(p placement, selected int) string {
 
 // matrix lists which models can run together:
 //   - one chat model per GPU, plus every embedding model;
-//   - or one spanning model, plus every embedding model.
-func matrix(perGPU [][]string, spanning, embedding []string) *Routing {
+//   - or one spanning model, plus every embedding model;
+//   - or every member of one stack, plus every embedding model.
+//
+// The stack members get the evict cost of the embedding models, so that
+// llama-swap evicts one only when another set needs its GPU.
+func matrix(perGPU [][]string, spanning, embedding []string, stackSets map[string][]string) *Routing {
 	vars := map[string]string{}
 	varOf := map[string]string{}
 	name := func(id string) string {
@@ -458,11 +541,23 @@ func matrix(perGPU [][]string, spanning, embedding []string) *Routing {
 	for i, id := range spanning {
 		sets["span-"+strconv.Itoa(i)] = withEmbed(name(id))
 	}
+	costs := map[string]int{}
+	stackNames := make([]string, 0, len(stackSets))
+	for n := range stackSets {
+		stackNames = append(stackNames, n)
+	}
+	sort.Strings(stackNames)
+	for _, n := range stackNames {
+		terms := make([]string, len(stackSets[n]))
+		for i, id := range stackSets[n] {
+			terms[i] = name(id)
+			costs[terms[i]] = embeddingEvictCost
+		}
+		sets["stack-"+n] = withEmbed(strings.Join(terms, " & "))
+	}
 	if len(sets) == 0 {
 		return nil
 	}
-
-	costs := map[string]int{}
 	for _, v := range embedTerms {
 		costs[v] = embeddingEvictCost
 	}
