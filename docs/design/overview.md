@@ -218,7 +218,7 @@ The model's llama-swap command is `containers/llama-swap/strata-launch.py`. It w
 - It removes `GPU_MAX_HW_QUEUES` from the environment, for the same reason as for Edge0.
 - On two GPUs, `inkling` gets a list of GPUs, which gives the engine's expert parallel mode. `strata-q4-lite` runs on one GPU, so the generator places a spanning Qwen4 model on GPU 0 and reports it.
 
-`strata-q4-lite` keeps the PLE table in system RAM. The Strata load check budgets for the table and, with image input, twice the vision file size for the CPU reader. It leaves another 2 GiB free. The load route and the launcher refuse a load when `MemAvailable` is lower. The TUI and the console offer the layout, the context size, the hidden flag and, when the vision pack is installed, image input. The benchmark and the optimizer refuse a Strata model.
+`strata-q4-lite` keeps the PLE table in system RAM. The Strata load check budgets for the table and, with image input, twice the vision file size for the CPU reader. It leaves another 2 GiB free. The load route and the launcher refuse a load when `MemAvailable` is lower. The TUI and the console offer the layout, context size, parallel requests, sampling defaults, hidden flag and, when the vision pack is installed, image input. The benchmark and the optimizer refuse a Strata model.
 
 The download picker offers one variant for each pack at the root of a Strata repository (`hf.strataVariants`). A variant holds the pack, the JSON and Jinja files at the root and in `tokenizer/`, the matching vision pack if present and, for `qwen4`, the Q4 PLE table and the MTP head. A Qwen4 pack without the table or MTP head is not offered. The fit estimate budgets for the vision weights and the reader's working memory. The search asks Hugging Face for the `gguf` and the `strata` tags.
 
@@ -443,6 +443,8 @@ Embedding models stay loaded next to every chat model (see [Multi-GPU](#multi-gp
 The fit subtracts each embedding model's weights and context from the budget of its GPU. A model that spans GPUs then gets a `--tensor-split` in proportion to what each GPU has left, in MiB (`models.SplitFor`). Without a fixed split, llama.cpp splits by the free memory at load time. If the chat model loads before the embedding model, the split is even and the embedding model's GPU overflows. On 2026-10-30, flint-q8_0 failed to load at 135,168 tokens with `cudaMalloc failed: out of memory` on GPU 0, because the fit did not count the 4.8 GB on GPU 1. An owner's `tensor_split` is kept.
 
 #### Parallel slots
+
+Strata defaults to one slot. Sibyl accepts up to 64 slots for Inkling and 8 for Qwen4. Context is per request, not divided by the number of slots. A stack can override each member's slot count and the chat member's sampling defaults independently of the model's own settings.
 
 `parallel` sets llama-server's `--parallel`: the number of requests that it answers at once. The slots share one KV cache, so `--ctx-size` is the context of all slots together. With `parallel` set and no `ctx_size`, the fit aims for the native context for each slot, and else the largest multiple of 4,096 tokens per slot that fits. `GET /models` reports `slots` and `slot_ctx`. The router's `models.json` gets `slot_ctx` as the local context, because a request is sure of only its share when every slot is busy. With no `parallel`, llama-server picks its own slot count, and the router uses the whole context.
 

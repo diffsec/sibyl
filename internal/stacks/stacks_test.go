@@ -8,17 +8,17 @@ import (
 )
 
 func TestValidateAndMembers(t *testing.T) {
-	s := Stack{Chat: "inkling", MinCtx: 64000, Transcription: "asr",
-		Speech: []Voice{{Name: "default", Model: "vox", Speaker: "shadow"}, {Name: "expressive", Model: "cb"}}}
+	s := Stack{Chat: "inkling", Parallel: 4, MinCtx: 64000, Transcription: "asr", TranscriptionParallel: 1,
+		Speech: []Voice{{Name: "default", Model: "vox", Speaker: "shadow", Parallel: 2}, {Name: "expressive", Model: "cb"}}}
 	if err := s.Validate("hermes"); err != nil {
 		t.Fatal(err)
 	}
 	got := s.Members("hermes")
 	want := []Member{
-		{Entry: "hermes.chat", Model: "inkling", Role: RoleChat},
-		{Entry: "hermes.speech.default", Model: "vox", Role: RoleSpeech, Voice: "default", Speaker: "shadow"},
+		{Entry: "hermes.chat", Model: "inkling", Role: RoleChat, Parallel: 4},
+		{Entry: "hermes.speech.default", Model: "vox", Role: RoleSpeech, Voice: "default", Speaker: "shadow", Parallel: 2},
 		{Entry: "hermes.speech.expressive", Model: "cb", Role: RoleSpeech, Voice: "expressive"},
-		{Entry: "hermes.transcription", Model: "asr", Role: RoleTranscription},
+		{Entry: "hermes.transcription", Model: "asr", Role: RoleTranscription, Parallel: 1},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("members %+v", got)
@@ -36,6 +36,7 @@ func TestValidateAndMembers(t *testing.T) {
 		"c":      {Chat: "x", Speech: []Voice{{Name: "v"}}},
 		"d":      {Chat: "x", Speech: []Voice{{Name: "v", Model: "m", Speaker: "../x"}}},
 		"e":      {Chat: "x", MinCtx: -1},
+		"f":      {Chat: "x", TranscriptionParallel: 1},
 	} {
 		if bad.Validate(name) == nil {
 			t.Errorf("stack %s %+v passed", name, bad)

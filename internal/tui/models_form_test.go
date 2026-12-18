@@ -52,7 +52,7 @@ func TestEditFormShowsContextEstimate(t *testing.T) {
 // run executes a command and feeds its messages back to the view, as the
 // Bubble Tea runtime does, including the commands inside a batch. It skips
 // commands that would block, such as the cursor blink.
-func run(v *modelsView, cmd tea.Cmd, depth int) {
+func run(v view, cmd tea.Cmd, depth int) {
 	if cmd == nil || depth > 8 {
 		return
 	}

@@ -484,6 +484,12 @@ func (s *Server) setModel(id string, set models.Settings) (int, error) {
 	if err := set.Validate(len(hw.GPUs)); err != nil {
 		return http.StatusUnprocessableEntity, err
 	}
+	if err := m.CheckSlots(set.Parallel); err != nil {
+		return http.StatusUnprocessableEntity, err
+	}
+	if err := m.CheckSampling(set.EffectiveSampling(meta)); err != nil {
+		return http.StatusUnprocessableEntity, err
+	}
 	if code, err := checkModelBackend(m, set, hw); err != nil {
 		return code, err
 	}

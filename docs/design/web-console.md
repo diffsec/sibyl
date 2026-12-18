@@ -101,6 +101,8 @@ The console has the pages Router, Models, Stacks, Downloads, Hardware, Host, Sta
 
 The Stacks page draws each GPU bar as an SVG, because the CSP has no `style-src 'unsafe-inline'` for a width in a `style` attribute. The edit page shows the Save button only after a fit check that passes. `PUT /stacks/{name}` checks the fit again, so a change after the check cannot save a stack that does not fit.
 
+Models and Stacks both offer Parallel requests and chat sampling defaults for llama.cpp and Strata. A stack can override each member's slots and the chat model's preset, temperature, top-k, top-p, min-p and penalties without changing the model. The fit shows which slot counts were inherited and checks the minimum chat context per request.
+
 The Router page shows the calibration cells per local model as a table. The rules move with up and down buttons, which need no script.
 
 The Setup page lists the six steps of `sibyl setup` in the same order. Each step shows whether it is done, from the System API's state, and links to its page. The [overview](overview.md#setup-wizard) lists the steps.

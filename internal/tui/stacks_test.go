@@ -73,8 +73,8 @@ func TestStacksView(t *testing.T) {
 	v := newStacksView(&client.Client{Base: srv.URL, Token: "t", HTTP: srv.Client()})
 	v.update(runCmd(v.activate()))
 	list := ansiRE.ReplaceAllString(v.render(120), "")
-	for _, want := range []string{"> hermes  fits  1 of 2 members loaded", "chat context 64000 tokens (min_ctx 64000)",
-		"GPU 0 VVVVVVVVVVVCCCCCCCCCCCCC················ 14.4/24.0 GiB", "GPU 1 EEECCCCCCCCCCCCCCCCCC", "speech default", "· speaker shadow · GPU 0 · 6.8 GiB estimated", "shadow           mp3 13.0 s  used by hermes"} {
+	for _, want := range []string{"> hermes  fits  1 of 2 members loaded", "64000 tokens",
+		"GPU 0 VVVVVVVVVVVCCCCCCCCCCCCC················ 14.4/24.0 GiB", "GPU 1 EEECCCCCCCCCCCCCCCCCC", "speech default", "speaker shadow", "GPU 0 · 6.8 GiB estimated", "shadow           mp3 13.0 s  used by hermes"} {
 		if !strings.Contains(list, want) {
 			t.Errorf("list lacks %q:\n%s", want, list)
 		}

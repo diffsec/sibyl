@@ -17,7 +17,7 @@ func TestStacksPages(t *testing.T) {
 	h.login()
 	w := h.do("GET", "/console/stacks", nil, false)
 	body := w.Body.String()
-	for _, want := range []string{"<h2 class=\"mono\">hermes</h2>", "chat context 64000 tokens (min_ctx 64000)", `class="seg-v"`, `class="seg-c"`,
+	for _, want := range []string{"<h2 class=\"mono\">hermes</h2>", "64000 tokens", "min_ctx 64000", `class="seg-v"`, `class="seg-c"`,
 		"aria-label=\"GPU 0: 14.4 GiB of 24.0 GiB used, voice 6.8 GiB, chat 7.7 GiB\"", "estimated", "speaker shadow",
 		"vox has no measurement", "/console/stacks/edit?name=hermes", `enctype="multipart/form-data"`} {
 		if !strings.Contains(body, want) {

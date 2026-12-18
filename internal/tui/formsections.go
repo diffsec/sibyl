@@ -11,6 +11,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/diffsec/sibyl/internal/client"
+	"github.com/diffsec/sibyl/internal/models"
 )
 
 // A long settings form shows one group at a time. The section bar above it
@@ -34,9 +35,7 @@ var settingsSections = []settingsSection{
 	{"Advanced", []string{"Args"}},
 }
 
-// engineSections are the settings that apply to an Edge0 model or a Strata
-// pack. Its engine is not llama.cpp, so the llama-server settings have no
-// effect on it.
+// engineSections are the settings shared by the non-llama.cpp engines.
 var engineSections = []settingsSection{
 	{"Model", []string{"Layout", "CtxSize", "Hidden", "Vision"}},
 }
@@ -46,6 +45,12 @@ var engineSections = []settingsSection{
 // a template with no reasoning control, and the adapters group when no
 // installed adapter suits the model. list is every installed model.
 func visibleSections(m client.Model, list []client.Model) []settingsSection {
+	if m.Engine == models.EngineStrata {
+		return []settingsSection{
+			{"Model", []string{"Layout", "Parallel", "CtxSize", "Hidden", "Vision"}},
+			{"Sampling defaults", []string{"Preset", "Temperature", "TopK", "TopP", "MinP", "RepeatPenalty", "PresencePenalty"}},
+		}
+	}
 	if m.Engine != "" {
 		return engineSections
 	}

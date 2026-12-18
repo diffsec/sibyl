@@ -114,6 +114,9 @@ A stack runs a chat model and its voice models together under one name. A voice 
    curl --cacert sibyl-ca.crt -H "Authorization: Bearer $API_KEY" -X PUT \
      https://<address>:8443/system/stacks/hermes -d '{
        "chat": "inkling-2-mini-sq-20-abliterated",
+       "parallel": 2,
+       "preset": "agentic",
+       "sampling": {"temperature": 0.3},
        "min_ctx": 64000,
        "speech": [
          {"name": "default", "model": "voxcpm2-q8_0", "speaker": "shadow"},
@@ -140,6 +143,14 @@ A voice with a `speaker` always speaks with that clip. The router adds the clip 
 The plain model IDs still work, but a plain entry and a stack entry of one model never run together. `GET /system/stacks` shows where each member runs and the context that the chat model gets.
 
 `GET /v1/models` lists the stack with `context_length`, its voices, and the image input of its chat model. A client such as Hermes reads the context from there.
+
+### Set stack slots and sampling
+
+In **Stacks**, edit the stack and set **Parallel requests** separately for chat, each speech voice and transcription. Empty or `0` follows the model's setting, including later changes. Enter `1` to serialize requests to just that member. In the TUI, append `:slots` to a speech voice, for example `default=vox@shadow:2` or `default=vox:2`.
+
+Set a chat preset or individual sampling fields for this stack. A request's own value wins, then the stack's explicit value, then its preset, then the model's defaults. A temperature of `0` is a value, not an empty field. Clear the stack preset and the fields to go back to the model's defaults. Saving a stack does not edit the model or any other stack.
+
+Check the fit before saving. The minimum chat context is **per request**. With 4 explicit slots and a context size of 65,536, llama.cpp gives each request 16,384 tokens. Strata keeps 65,536 per request and can use more memory as slots fill. The memory measurement sends one request, not a full set of simultaneous requests. If the slot count differs from the measurement, the fit flags the estimate.
 
 ## Download a gated or private model
 
@@ -180,7 +191,7 @@ The table lists the settings in the form. [Configuration](../reference/configura
 | Preset | A sampling preset for the model's main use: `general`, `coding`, `agentic` or `writing`. See [Sampling presets](#sampling-presets). |
 | Sampling | Default temperature, top-k, top-p, min-p and penalties. An empty field shows in grey the value that applies: the preset's, the model file's recommendation, or llama.cpp's default. A value that you enter wins over the preset. A client can still override the values in each request. |
 | Reasoning | The default reasoning of the model. See [Reasoning](#reasoning). |
-| Parallel requests | The number of requests that the model answers at once. The requests share the context, so each one is sure of only the context size divided by this number. Empty leaves llama.cpp's default. More requests at once serve more programs, and each one gets a shorter context. |
+| Parallel requests | How many requests the model can answer at once. Blank or `0` uses the engine default. llama.cpp (1–64, default automatic) shares the context across slots. Strata (Inkling 1–64, Qwen4 1–8, default 1) takes the context size per request. Requests wait when all slots are busy. |
 | Tensor split | For a model that spans GPUs, the share of its layers on each GPU, such as `3,2`. Empty lets Sibyl split by the memory that each GPU has left after the embedding models. |
 | KV cache | The precision of the context memory. `q8_0` halves its size with little loss. A type that you choose here is kept, and an automatic context fits around it. |
 | Speculative decoding | Speeds up generation with a small draft model or with n-gram lookup. |

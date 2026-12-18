@@ -597,7 +597,7 @@ func TestMorePagesRender(t *testing.T) {
 	h := newHarness(t)
 	h.login()
 	for path, want := range map[string][]string{
-		"/console/models": {"qwen", "30.0 GiB", "context 65536 in 2 slots of 32768", "hip 40.5 tok/s"},
+		"/console/models": {"qwen", "30.0 GiB", "context 65536 tokens", "parallel requests 2", "32768 tokens per request", "hip 40.5 tok/s"},
 		"/console/models/edit?id=qwen": {"qwen3moe", "native context 262144", `name="moelayers"`, `value="0.6"`, `value="65536"`, `<option value="reasoning_effort=xhigh">xhigh</option>`, "reads reasoning_effort",
 			`<option value="gemma-dflash">gemma-dflash</option>`, `<optgroup label="Plain models, for draft-simple only"><option value="gemma">gemma</option></optgroup>`},
 		"/console/downloads":                        {"org/model-GGUF", "downloading", "5.0 GiB of 10.0 GiB (50%)", "disk full", "Retry", "Set for ben"},

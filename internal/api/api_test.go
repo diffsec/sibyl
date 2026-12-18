@@ -17,6 +17,7 @@ import (
 	"github.com/diffsec/sibyl/internal/gguf"
 	"github.com/diffsec/sibyl/internal/hostctl"
 	"github.com/diffsec/sibyl/internal/models"
+	"github.com/diffsec/sibyl/internal/router"
 )
 
 const token = "test-token"
@@ -492,16 +493,24 @@ func TestStrataModel(t *testing.T) {
 	const id = "qwen4-35b-a3b-balanced"
 
 	f.do(t, "PUT", "/hardware", `{"backend":"hip","gpus":[1,0],"layout":"span"}`, true)
-	if code, b := f.do(t, "PUT", "/models/"+id, `{"layout":"gpu:1","ctx_size":65536}`, true); code != http.StatusOK {
+	if code, b := f.do(t, "PUT", "/models/"+id, `{"layout":"gpu:1","ctx_size":65536,"parallel":8}`, true); code != http.StatusOK {
 		t.Fatalf("PUT settings = %d %v", code, b)
 	}
 	cfg, _ := os.ReadFile(filepath.Join(f.paths.Config, "llama-swap", "config.yaml"))
-	want := "/opt/strata/launch.py --pack /models/Qwen4-35B-A3B-Balanced/Qwen4-35B-A3B-Balanced.strata --family qwen4 --alias " + id + " --gpus 1 --context 65536 --port ${PORT}"
+	want := "/opt/strata/launch.py --pack /models/Qwen4-35B-A3B-Balanced/Qwen4-35B-A3B-Balanced.strata --family qwen4 --alias " + id + " --gpus 1 --context 65536 --port ${PORT} --parallel 8"
 	if !strings.Contains(string(cfg), want) {
 		t.Errorf("config lacks %q:\n%s", want, cfg)
 	}
 	if strings.Contains(string(cfg), "ple-q4") {
 		t.Errorf("the PLE table is listed as a model:\n%s", cfg)
+	}
+	var local []router.LocalModel
+	data, err := os.ReadFile(f.paths.routerFile(router.ModelsName))
+	if err != nil || json.Unmarshal(data, &local) != nil {
+		t.Fatalf("router models = %s, %v", data, err)
+	}
+	if i := slices.IndexFunc(local, func(m router.LocalModel) bool { return m.ID == id }); i < 0 || local[i].Context != 65536 {
+		t.Errorf("Strata context should not be divided by slots: %+v", local)
 	}
 	code, raw := f.doRaw(t, "GET", "/models")
 	if code != http.StatusOK || !strings.Contains(string(raw), `"engine":"strata"`) || !strings.Contains(string(raw), `"family":"qwen4"`) {
@@ -509,6 +518,8 @@ func TestStrataModel(t *testing.T) {
 	}
 	for _, c := range []struct{ method, path, body string }{
 		{"PUT", "/models/" + id, `{"embedding":true}`},
+		{"PUT", "/models/" + id, `{"parallel":9}`},
+		{"PUT", "/models/" + id, `{"sampling":{"top_k":65}}`},
 		{"PUT", "/models/" + id, `{"backend":"vulkan"}`},
 		{"POST", "/models/" + id + "/benchmark", ""},
 		{"POST", "/models/" + id + "/optimize", `{"profile":"single"}`},
@@ -556,6 +567,7 @@ func TestEdge0Model(t *testing.T) {
 	}
 	for _, c := range []struct{ method, path, body string }{
 		{"PUT", "/models/" + id, `{"embedding":true}`},
+		{"PUT", "/models/" + id, `{"parallel":1}`},
 		{"PUT", "/models/" + id, `{"backend":"vulkan"}`},
 		{"POST", "/models/" + id + "/benchmark", ""},
 		{"POST", "/models/" + id + "/optimize", `{"profile":"single"}`},

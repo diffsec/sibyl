@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 
+	"github.com/diffsec/sibyl/internal/models"
 	"github.com/diffsec/sibyl/internal/stacks"
 )
 
@@ -25,6 +27,7 @@ type StackFit struct {
 // StackMemberFit is one member of a stack, with its GPUs and memory.
 type StackMemberFit struct {
 	stacks.Member
+	Slots    int   `json:"slots"`
 	GPUs     []int `json:"gpus,omitempty"`
 	Bytes    int64 `json:"bytes,omitempty"`
 	Measured bool  `json:"measured,omitempty"`
@@ -51,7 +54,25 @@ func (f StackFit) CtxLine() string {
 	if f.Stack.MinCtx > 0 {
 		s += fmt.Sprintf(" (min_ctx %d)", f.Stack.MinCtx)
 	}
+	if len(f.Members) > 0 && f.Members[0].Slots > 1 {
+		s += fmt.Sprintf(" per request · %d slots", f.Members[0].Slots)
+	}
 	return s
+}
+
+// SlotLabel distinguishes a stack override from the inherited model setting.
+func (m StackMemberFit) SlotLabel() string {
+	if m.Slots == 0 {
+		return "engine default"
+	}
+	label := fmt.Sprintf("%d slots", m.Slots)
+	if m.Slots == 1 {
+		label = "1 slot"
+	}
+	if m.Parallel == 0 {
+		label += " (inherited)"
+	}
+	return label
 }
 
 // Line describes one member: its role, its model, its GPUs and memory.
@@ -74,7 +95,7 @@ func (m StackMemberFit) Line() string {
 			s += " estimated"
 		}
 	}
-	return s
+	return s + " · " + m.SlotLabel()
 }
 
 // VoiceClip is one reference clip of GET /voices.
@@ -134,7 +155,7 @@ func (c *Client) DeleteVoice(ctx context.Context, name string) error {
 }
 
 // FormatVoices writes the speech voices as the TUI form takes them:
-// name=model@speaker, one voice to a comma.
+// name=model@speaker:slots, one voice to a comma.
 func FormatVoices(vs []stacks.Voice) string {
 	parts := make([]string, len(vs))
 	for i, v := range vs {
@@ -142,12 +163,15 @@ func FormatVoices(vs []stacks.Voice) string {
 		if v.Speaker != "" {
 			parts[i] += "@" + v.Speaker
 		}
+		if v.Parallel != 0 {
+			parts[i] += ":" + strconv.Itoa(v.Parallel)
+		}
 	}
 	return strings.Join(parts, ", ")
 }
 
-// ParseVoices reads the voices that FormatVoices writes. The speaker is
-// optional.
+// ParseVoices reads the voices that FormatVoices writes. Both the speaker
+// and the slot override are optional.
 func ParseVoices(s string) ([]stacks.Voice, error) {
 	var out []stacks.Voice
 	for part := range strings.SplitSeq(s, ",") {
@@ -159,8 +183,18 @@ func ParseVoices(s string) ([]stacks.Voice, error) {
 		if !ok {
 			return nil, fmt.Errorf("%q: write name=model or name=model@speaker", part)
 		}
+		rest, count, hasSlots := strings.Cut(rest, ":")
+		var slots int
+		if hasSlots {
+			n, err := strconv.Atoi(strings.TrimSpace(count))
+			if err != nil || n < 0 || n > models.MaxParallel {
+				return nil, fmt.Errorf("%q: parallel requests must be 0 to %d", part, models.MaxParallel)
+			}
+			slots = n
+		}
 		model, speaker, _ := strings.Cut(rest, "@")
-		out = append(out, stacks.Voice{Name: strings.TrimSpace(name), Model: strings.TrimSpace(model), Speaker: strings.TrimSpace(speaker)})
+		out = append(out, stacks.Voice{Name: strings.TrimSpace(name), Model: strings.TrimSpace(model),
+			Speaker: strings.TrimSpace(speaker), Parallel: slots})
 	}
 	return out, nil
 }

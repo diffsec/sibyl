@@ -1,6 +1,6 @@
 # Model stacks design
 
-This document is the plan for model stacks: named sets of models that stay loaded together, such as a chat model with its voice models. It was written on 2026-12-17. Nothing in it is built yet.
+Model stacks are named sets of models that stay loaded together, such as a chat model with its voice models.
 
 Every setting in this document is configurable from the TUI Models screen and from the web console. Both of them change the configuration through the System API, so the two front ends cannot drift apart.
 
@@ -98,6 +98,8 @@ stacks:
 ```
 
 - `chat` is required. A stack has one chat model.
+- `parallel` sets the chat slots, `speech[].parallel` the slots of one voice and `transcription_parallel` the transcription slots. Missing or zero inherits that model's slot setting. The fit checks `min_ctx` against one request's share of the llama.cpp context. Strata takes its context per request.
+- `preset` and `sampling` set the stack's chat defaults. Explicit stack values take precedence over the stack preset, then the model defaults. Only the stack entry changes.
 - `speech` lists the voices: a name, a speech model and an optional `speaker`. It is a list, so that the first voice is the default. A YAML map has no order.
 - `transcription` is optional.
 - `min_ctx` is optional. Hermes refuses a model with less than 64,000 tokens of context (`MINIMUM_CONTEXT_LENGTH` in `agent/model_metadata.py` of Hermes), so the Hermes stack sets it.

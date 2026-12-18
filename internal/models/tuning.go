@@ -3,6 +3,7 @@ package models
 import (
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -129,7 +130,7 @@ var typedFlags = []string{
 }
 
 func checkFloat(name string, v *float64, lo, hi float64) error {
-	if v != nil && (*v < lo || *v > hi) {
+	if v != nil && (math.IsNaN(*v) || *v < lo || *v > hi) {
 		return fmt.Errorf("%s: %v is outside %v to %v", name, *v, lo, hi)
 	}
 	return nil
@@ -157,6 +158,27 @@ func (s Sampling) Validate() error {
 		}
 	}
 	return nil
+}
+
+// CheckSampling checks engine restrictions beyond the shared sampling ranges.
+// Strata refuses to start when its config contains an out-of-range default.
+func (m Model) CheckSampling(s Sampling) error {
+	if m.Engine == EngineEdge0 && !s.IsZero() {
+		return errors.New("sampling: Edge0 does not support sampling defaults")
+	}
+	if m.Engine != EngineStrata {
+		return nil
+	}
+	if err := checkInt("sampling.top_k", s.TopK, 1, 64); err != nil {
+		return err
+	}
+	if s.TopP != nil && *s.TopP <= 0 {
+		return errors.New("sampling.top_p: Strata requires a value above 0")
+	}
+	if s.RepeatPenalty != nil && *s.RepeatPenalty <= 0 {
+		return errors.New("sampling.repeat_penalty: Strata requires a value above 0 (1 disables it)")
+	}
+	return checkFloat("sampling.presence_penalty", s.PresencePenalty, 0, 2)
 }
 
 // Validate checks the speculative settings. It does not check that the draft

@@ -341,6 +341,14 @@ func TestGenerateStrata(t *testing.T) {
 		t.Errorf("qwen4 cmd = %q, want %q", cmd, want)
 	}
 
+	settings[ink.ID] = models.Settings{Parallel: 64}
+	settings[q4.ID] = models.Settings{Parallel: 9}
+	cfg, issues = Generate(twoGPUs(hardware.LayoutSpan), both, settings)
+	if !strings.Contains(cfg.Models[ink.ID].Cmd, "--parallel 64") || cfg.Models[q4.ID].Cmd != "" ||
+		len(issues) != 1 || !issues[0].Skipped || issues[0].ID != q4.ID {
+		t.Fatalf("family-specific slot limits: models = %+v, issues = %+v", cfg.Models, issues)
+	}
+
 	// Spanning: Inkling splits its experts across both GPUs. The Qwen4
 	// engine runs on one GPU, so it goes to GPU 0 with a note.
 	cfg, issues = Generate(twoGPUs(hardware.LayoutSpan), both, nil)
@@ -558,6 +566,9 @@ func TestGenerateStacks(t *testing.T) {
 	chat := cfg.Models["hermes.chat"]
 	if !chat.Unlisted || chat.Name != "hermes.chat" || !strings.Contains(chat.Cmd, "--context 65536") || !strings.Contains(chat.Cmd, "--gpus 0,1") {
 		t.Errorf("chat entry = %+v", chat)
+	}
+	if !strings.Contains(chat.Cmd, "--alias hermes.chat ") {
+		t.Errorf("stack shares the standalone Strata work directory: %s", chat.Cmd)
 	}
 	vox := cfg.Models["hermes.speech.default"]
 	if !vox.Unlisted || !strings.Contains(vox.Cmd, "--device ROCm0") || !strings.Contains(vox.Cmd, "--ctx-size 4096") {

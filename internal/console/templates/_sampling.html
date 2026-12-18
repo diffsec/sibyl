@@ -1,0 +1,48 @@
+{{define "sampling-fields"}}
+{{$f := .Form}}
+<div class="row">
+  <label>Preset <select name="preset"><option value="">{{if .StackSampling}}Inherit individual preset{{else}}None{{end}}</option>{{range .Presets}}<option{{if eq . $f.Preset}} selected{{end}}>{{.}}</option>{{end}}</select></label>
+  <label>Temperature <input name="temperature" inputmode="decimal" placeholder="{{if .StackSampling}}inherit or preset{{else}}preset or engine default{{end}}" value="{{$f.Temperature}}"></label>
+  <label>Top K <input name="topk" inputmode="numeric" placeholder="{{if .StackSampling}}inherit or preset{{else}}preset or engine default{{end}}" value="{{$f.TopK}}"></label>
+  <label>Top P <input name="topp" inputmode="decimal" placeholder="{{if .StackSampling}}inherit or preset{{else}}preset or engine default{{end}}" value="{{$f.TopP}}"></label>
+  <label>Min P <input name="minp" inputmode="decimal" placeholder="{{if .StackSampling}}inherit or preset{{else}}preset or engine default{{end}}" value="{{$f.MinP}}"></label>
+  <label>Repeat penalty <input name="repeatpenalty" inputmode="decimal" placeholder="{{if .StackSampling}}inherit or preset{{else}}preset or engine default{{end}}" value="{{$f.RepeatPenalty}}"></label>
+  <label>Presence penalty <input name="presencepenalty" inputmode="decimal" placeholder="{{if .StackSampling}}inherit or preset{{else}}preset or engine default{{end}}" value="{{$f.PresencePenalty}}"></label>
+</div>
+{{end}}
+
+{{define "sampling-limits"}}
+{{if .StackSampling}}
+<p class="muted">Limits follow the selected chat engine. llama.cpp: temperature 0–5, top K 0–1000, top P and min P 0–1, repeat penalty 0–5, presence penalty −2–2. Strata: temperature 0–5, top K 1–64, top P greater than 0 and at most 1, min P 0–1, repeat penalty greater than 0 and at most 5, presence penalty 0–2. Edge0 does not support sampling overrides or a stack preset.</p>
+{{else if eq .Model.Engine "strata"}}
+<p class="muted">Strata limits: temperature 0–5, top K 1–64, top P greater than 0 and at most 1, min P 0–1, repeat penalty greater than 0 and at most 5, presence penalty 0–2.</p>
+{{else}}
+<p class="muted">Limits: temperature 0–5, top K 0–1000, top P and min P 0–1, repeat penalty 0–5, presence penalty −2–2.</p>
+{{end}}
+{{end}}
+
+{{define "model-sampling"}}
+{{$f := .Form}}
+<section class="card stack">
+  <h2>Sampling defaults</h2>
+  <p class="muted">Empty uses the preset, then {{if not .Model.Engine}}the model file, then {{end}}the engine default. Explicit values override the preset. Clients can still set these per request.</p>
+  {{template "sampling-fields" .}}
+  {{template "sampling-limits" .}}
+  {{with .Reasoning}}
+  <div class="row">
+    <input type="hidden" name="reasoningvar" value="{{.Var}}">
+    {{if or .Switch .Values}}
+    <label>Reasoning <select name="reasoning">
+      <option value="">Template default</option>
+      {{range .Choices}}{{$v := printf "%s=%s" .Var .Value}}<option value="{{$v}}"{{if eq $v $f.Reasoning}} selected{{end}}>{{.Value}}</option>{{end}}
+    </select></label>
+    {{else}}
+    <label>Reasoning <input name="reasoning" placeholder="template default" value="{{$f.Reasoning}}"></label>
+    {{end}}
+  </div>
+  <p class="muted">The chat template reads {{.Var}}{{with .OffVar}}, and {{.}} for off{{end}}{{if not (or .Switch .Values)}}, and Sibyl found no list of its values, so type one{{end}}. A request can still set its own.</p>
+  {{else}}
+    {{if not .Model.Engine}}<p class="muted">The chat template has no reasoning control that Sibyl knows.</p>{{end}}
+  {{end}}
+</section>
+{{end}}

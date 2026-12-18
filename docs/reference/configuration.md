@@ -64,7 +64,7 @@ qwen3-32b-q4_k_m:
 | `sampling.presence_penalty` | number | -2 to 2 | `--presence-penalty` | Default presence penalty. |
 | `reasoning.var` | string | `reasoning_effort`, `enable_thinking`, `thinking` | `--chat-template-kwargs` | The chat template variable that sets the reasoning. |
 | `reasoning.value` | string | `on` or `off` for `enable_thinking` and `thinking`. For `reasoning_effort`, 1 to 32 letters, digits, `_` and `-`. | `--chat-template-kwargs` | The default reasoning. See [Reasoning settings](#reasoning-settings). |
-| `parallel` | integer | 0 to 64 | `--parallel` | The number of requests that the model answers at once. The requests share the context. 0 leaves llama-server's default. |
+| `parallel` | integer | 0 to 64; Strata Qwen4 0 to 8 | `--parallel` | Concurrent requests. 0 leaves the engine default: automatic for llama.cpp, 1 for Strata. llama.cpp shares the context between slots. Strata takes the context size per request. Edge0 does not take a slot count. |
 | `tensor_split` | list of numbers | 0 or more each, at most one value per selected GPU | `--tensor-split` | The share of the layers on each GPU of a spanning model. Empty lets Sibyl split by the memory that each GPU has left. |
 | `batch` | integer | 0, or 32 to 65536 | `--batch-size` | The logical batch size. 0 leaves llama-server's default. |
 | `ubatch` | integer | 0, or 32 to 65536, and not larger than `batch` | `--ubatch-size` | The physical batch size. A larger value makes the prompt faster and needs a larger compute buffer on the GPU. 0 leaves llama-server's default. |
@@ -84,6 +84,10 @@ qwen3-32b-q4_k_m:
 | `lora[].adapter` | string | the ID of an installed LoRA adapter for the model's architecture | `--lora` | The adapter. Each ID can appear once. |
 | `lora[].scale` | number | 0 to 4 | the request's `lora` field | The adapter's scale when a request turns it on. 0 or empty means 1. |
 | `args` | list of strings | letters, digits and `_ . , : = / + -` | as given | Extra llama-server flags for anything that the typed fields do not cover. |
+
+Strata accepts `preset` and `sampling` with these narrower limits: `top_k` is 1 to 64, `top_p` and `repeat_penalty` must be above 0, and `presence_penalty` is 0 to 2. Leave a field out to use the engine default when there is no preset. Edge0 does not take sampling defaults.
+
+In `stacks.yaml`, `parallel`, `preset` and `sampling` apply to the chat member. Use `speech[].parallel` and `transcription_parallel` for the voice members. See [stack slots and sampling](../guides/models.md#set-stack-slots-and-sampling) for inheritance and examples.
 
 The System API also makes these checks:
 
@@ -329,7 +333,7 @@ The System API writes `stacks.json` when it applies the configuration. Do not ed
 |---|---|---|
 | `name` | string | The stack name, which clients send as `model`. |
 | `chat` | string | The llama-swap entry of the chat model, `<stack>.chat`. |
-| `context` | integer | The context of the chat model. |
+| `context` | integer | The chat context per request after the stack's slot setting and memory fit. |
 | `chat_model` | string | The model ID of the chat model. The router copies its image input to the stack in `GET /v1/models`. |
 | `speech` | list | The voices in order: `name`, `entry` (`<stack>.speech.<voice>`) and `speaker`, the base64 of the owner's clip. |
 | `transcription` | string | The entry of the transcription model, `<stack>.transcription`. |

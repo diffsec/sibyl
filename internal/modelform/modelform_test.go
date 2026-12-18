@@ -100,3 +100,21 @@ func TestVisionPreferenceRoundTrip(t *testing.T) {
 		t.Error("an invalid image-input preference was accepted")
 	}
 }
+
+func TestStrataSlotSettingsRoundTrip(t *testing.T) {
+	for _, parallel := range []int{0, 1, 8, 64} {
+		in := models.Settings{CtxSize: 32768, Parallel: parallel}
+		f := FromSettings(in)
+		f.Layout = "gpu:1"
+		out, err := f.Settings()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out.Parallel != parallel || out.CtxSize != in.CtxSize || out.Layout != "gpu:1" {
+			t.Errorf("saving Strata settings with %d slots: %+v", parallel, out)
+		}
+	}
+	if _, err := (Form{Parallel: "1.5"}).Settings(); err == nil {
+		t.Error("a fractional slot count was accepted")
+	}
+}

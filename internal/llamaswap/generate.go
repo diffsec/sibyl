@@ -163,6 +163,10 @@ func GenerateStacks(hw hardware.Config, installed []models.Model, settings map[s
 				lost = append(lost, Issue{ID: mem.Entry, Reason: fmt.Sprintf("model %q is not installed", mem.Model), Skipped: true})
 				continue
 			}
+			if m.Engine == models.EngineStrata {
+				// Each stack has its own Strata config, tokenizer and server alias.
+				m.ID = mem.Entry
+			}
 			b, ok := build(hw, m, mem.Settings, byID, selected)
 			for _, is := range b.issues {
 				is.ID = mem.Entry
@@ -203,6 +207,14 @@ type built struct {
 func build(hw hardware.Config, m models.Model, s models.Settings, byID map[string]models.Model, selected int) (built, bool) {
 	var b built
 	if err := s.Validate(selected); err != nil {
+		b.issues = append(b.issues, Issue{ID: m.ID, Reason: err.Error(), Skipped: true})
+		return b, false
+	}
+	if err := m.CheckSlots(s.Parallel); err != nil {
+		b.issues = append(b.issues, Issue{ID: m.ID, Reason: err.Error(), Skipped: true})
+		return b, false
+	}
+	if err := m.CheckSampling(s.Sampling); err != nil {
 		b.issues = append(b.issues, Issue{ID: m.ID, Reason: err.Error(), Skipped: true})
 		return b, false
 	}
@@ -471,6 +483,10 @@ func strataCommand(m models.Model, s models.Settings, p placement, selected int)
 		"--context", strconv.Itoa(models.StrataContext(s.CtxSize)),
 		"--port", "${PORT}",
 	}
+	if s.Parallel > 0 {
+		args = append(args, "--parallel", strconv.Itoa(s.Parallel))
+	}
+	args = append(args, s.Sampling.Flags()...)
 	if m.VisionEnabled(s) {
 		args = append(args, "--vision", mountedPath(m.Pool, m.VisionPath))
 	}

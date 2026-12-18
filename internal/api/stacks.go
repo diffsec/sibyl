@@ -54,7 +54,9 @@ type StackFit struct {
 // GPU indexes.
 type StackMemberFit struct {
 	stacks.Member
-	GPUs []int `json:"gpus,omitempty"`
+	// Slots includes an inherited model setting. Zero means engine default.
+	Slots int   `json:"slots"`
+	GPUs  []int `json:"gpus,omitempty"`
 	// Bytes is the memory that the member takes over all its GPUs.
 	Bytes    int64 `json:"bytes,omitempty"`
 	Measured bool  `json:"measured,omitempty"`
@@ -84,6 +86,15 @@ func measuredBytes(m *Measurement) (map[int]int64, int, bool) {
 		}
 	}
 	return out, m.Contexts[last], len(out) > 0
+}
+
+// A different slot count can change the fixed buffers as well as the cache.
+// Keep the measured baseline, but mark the resulting reservation as estimated.
+func slotEstimate(m models.Model, parallel int, meas *Measurement) string {
+	if m.Slots(meas.Parallel) != m.Slots(parallel) {
+		return fmt.Sprintf("%s was measured with a different number of parallel requests; measure it again with the stack setting", m.ID)
+	}
+	return ""
 }
 
 // fitStacks runs the fit of every stack in f. eff holds the effective
@@ -154,6 +165,12 @@ func (s *Server) fitStack(name string, st stacks.Stack, installed []models.Model
 		}
 		m := byID[mem.Model]
 		ms := eff[m.ID]
+		if mem.Parallel != 0 {
+			ms.Parallel = mem.Parallel
+		}
+		if err := m.CheckSlots(ms.Parallel); err != nil {
+			return fail("%s: %v", mem.Entry, err)
+		}
 		if ms.CtxSize == 0 {
 			ms.CtxSize = models.VoiceContext(m.Kind)
 		}
@@ -163,6 +180,10 @@ func (s *Server) fitStack(name string, st stacks.Stack, installed []models.Model
 			need, measured = 0, true
 			for _, v := range b {
 				need = max(need, v)
+			}
+			if note := slotEstimate(m, ms.Parallel, meas); note != "" {
+				measured = false
+				fit.Notes = append(fit.Notes, note)
 			}
 			if meas.Stale {
 				fit.Notes = append(fit.Notes, fmt.Sprintf("%s was measured with image %s; measure it again", m.ID, meas.ImageTag))
@@ -185,18 +206,41 @@ func (s *Server) fitStack(name string, st stacks.Stack, installed []models.Model
 		held[g.Index] += need
 		gpuView[g.Index].Voice += need
 		ms.Layout = fmt.Sprintf("gpu:%d", best)
-		fit.Members = append(fit.Members, StackMemberFit{Member: mem, GPUs: []int{g.Index}, Bytes: need, Measured: measured})
+		fit.Members = append(fit.Members, StackMemberFit{Member: mem, Slots: m.Slots(ms.Parallel),
+			GPUs: []int{g.Index}, Bytes: need, Measured: measured})
 		fit.plan.Members = append(fit.plan.Members, llamaswap.StackMember{Entry: mem.Entry, Model: m.ID, Settings: ms})
 	}
 
 	chat := byID[st.Chat]
-	cs, cfit := s.stackChat(chat, settings[chat.ID], eff[chat.ID], st.MinCtx, hw, gpus, held, byID)
+	own := settings[chat.ID]
+	if st.Parallel != 0 {
+		own.Parallel = st.Parallel
+	}
+	if err := chat.CheckSlots(own.Parallel); err != nil {
+		return fail("%s: %v", members[0].Entry, err)
+	}
+	defaults := st.Sampling
+	if st.Preset != "" {
+		preset, err := models.PresetSampling(st.Preset, s.modelMeta(chat))
+		if err != nil {
+			return fail("%s: %v", members[0].Entry, err)
+		}
+		defaults = defaults.Merge(preset)
+	}
+	// The model's own preset is already resolved in eff. Do not change the
+	// standalone entry or any other stack that uses this model.
+	own.Sampling = defaults.Merge(eff[chat.ID].Sampling)
+	own.Preset = ""
+	if err := chat.CheckSampling(own.Sampling); err != nil {
+		return fail("%s: %v", members[0].Entry, err)
+	}
+	cs, cfit := s.stackChat(chat, own, st.MinCtx, hw, gpus, held, byID)
 	if cfit.err != nil {
 		return fail("stack %s: %v%s", name, cfit.err, biggest(fit.Members))
 	}
 	fit.Notes = append(fit.Notes, cfit.notes...)
 	if st.MinCtx > 0 && cfit.ctx < st.MinCtx {
-		return fail("stack %s: the chat model %s gets %d tokens of context, and the stack needs %d%s",
+		return fail("stack %s: the chat model %s gets %d tokens of context per request, and the stack needs %d%s",
 			name, chat.ID, cfit.ctx, st.MinCtx, biggest(fit.Members))
 	}
 	for idx, b := range cfit.perGPU {
@@ -211,7 +255,8 @@ func (s *Server) fitStack(name string, st stacks.Stack, installed []models.Model
 		chatGPUs = append(chatGPUs, idx)
 	}
 	sort.Ints(chatGPUs)
-	fit.Members = append([]StackMemberFit{{Member: members[0], GPUs: chatGPUs, Bytes: chatBytes, Measured: cfit.measured}}, fit.Members...)
+	fit.Members = append([]StackMemberFit{{Member: members[0], Slots: chat.Slots(cs.Parallel),
+		GPUs: chatGPUs, Bytes: chatBytes, Measured: cfit.measured}}, fit.Members...)
 	fit.plan.Members = append([]llamaswap.StackMember{{Entry: members[0].Entry, Model: chat.ID, Settings: cs}}, fit.plan.Members...)
 	fit.ChatCtx, fit.Fits = cfit.ctx, true
 	for _, g := range sel {
@@ -232,7 +277,7 @@ type chatFit struct {
 // stackChat fits the chat model of a stack in the memory that held
 // leaves. A GGUF model gets the context fit, as when it runs alone. A
 // Strata or Edge0 model has no estimate, so its measurement decides.
-func (s *Server) stackChat(m models.Model, own, eff models.Settings, minCtx int, hw hardware.Config, gpus []gpu.GPU,
+func (s *Server) stackChat(m models.Model, own models.Settings, minCtx int, hw hardware.Config, gpus []gpu.GPU,
 	held map[int]int64, byID map[string]models.Model) (models.Settings, chatFit) {
 	var cf chatFit
 	if meta := s.modelMeta(m); meta != nil {
@@ -254,7 +299,7 @@ func (s *Server) stackChat(m models.Model, own, eff models.Settings, minCtx int,
 			cf.err = fmt.Errorf("%s does not fit in the GPU memory that the voice members leave", m.ID)
 			return st, cf
 		}
-		cf.ctx = st.CtxSize
+		cf.ctx = fit.SlotCtx
 		used := hardware.ModelGPUs(st.Layout, false, hw, gpus)
 		cf.perGPU = map[int]int64{}
 		for _, g := range used {
@@ -268,13 +313,20 @@ func (s *Server) stackChat(m models.Model, own, eff models.Settings, minCtx int,
 	if !ok {
 		cf.err = fmt.Errorf("%s is a %s model, so Sibyl cannot estimate its memory: measure it first (POST /models/%s/measure)",
 			m.ID, m.Engine, m.ID)
-		return eff, cf
+		return own, cf
 	}
 	cf.measured = true
+	if note := slotEstimate(m, own.Parallel, meas); note != "" {
+		cf.measured = false
+		cf.notes = append(cf.notes, note)
+	}
+	if m.Engine == models.EngineStrata && own.Parallel > 1 {
+		cf.notes = append(cf.notes, "Strata context is per request. The memory measurement uses one request; concurrent requests can use more VRAM.")
+	}
 	if meas.Stale {
 		cf.notes = append(cf.notes, fmt.Sprintf("%s was measured with image %s; measure it again", m.ID, meas.ImageTag))
 	}
-	st := eff
+	st := own
 	switch m.Engine {
 	case models.EngineEdge0:
 		cf.ctx = m.Edge0Context(own.CtxSize)

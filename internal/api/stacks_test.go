@@ -13,6 +13,9 @@ import (
 	"strings"
 	"testing"
 
+	"go.yaml.in/yaml/v3"
+
+	"github.com/diffsec/sibyl/internal/llamaswap"
 	"github.com/diffsec/sibyl/internal/router"
 	"github.com/diffsec/sibyl/internal/stacks"
 )
@@ -160,6 +163,33 @@ func TestStacks(t *testing.T) {
 		t.Errorf("router stack chat_model = %q", ls.ChatModel)
 	}
 
+	// Plain and stack settings are separate. The old measurement predates
+	// slots, so the preview must flag the changed memory requirement.
+	if code, out := f.putBytes(t, "/models/"+chat, []byte(`{"parallel":2,"sampling":{"temperature":0.9,"top_k":31}}`)); code != http.StatusOK {
+		t.Fatalf("set chat slots = %d %s", code, out)
+	}
+	_, raw = f.doRaw(t, "GET", "/stacks")
+	fits = nil
+	if err := json.Unmarshal(raw, &fits); err != nil || len(fits) != 1 || !fits[0].Fits || fits[0].Members[0].Slots != 2 ||
+		fits[0].Members[0].Measured || fits[0].ChatCtx != 65536 || !strings.Contains(strings.Join(fits[0].Notes, " "), "different number") {
+		t.Fatalf("inherited Strata slots = %s, %v", raw, err)
+	}
+	overrides := strings.Replace(hermes, `"min_ctx"`, `"parallel":4,"sampling":{"temperature":0,"min_p":0.1},"min_ctx"`, 1)
+	if code, out := f.putBytes(t, "/stacks/hermes", []byte(overrides)); code != http.StatusOK {
+		t.Fatalf("stack override = %d %s", code, out)
+	}
+	checkSlotCommands(t, f, map[string]string{chat: "--parallel 2", "hermes.chat": "--context 65536 --port ${PORT} --parallel 4"})
+	checkSlotCommands(t, f, map[string]string{chat: "--temp 0.9 --top-k 31", "hermes.chat": "--temp 0 --top-k 31 --min-p 0.1"})
+	for _, invalid := range []string{`"top_k":65`, `"top_k":0`, `"top_p":0`, `"presence_penalty":-1`, `"repeat_penalty":0`} {
+		body := `{"chat":"` + chat + `","sampling":{` + invalid + `}}`
+		if code, out := f.putBytes(t, "/stacks/hermes", []byte(body)); code != http.StatusUnprocessableEntity || !strings.Contains(out, "sampling.") {
+			t.Errorf("invalid Strata default %s = %d %s", invalid, code, out)
+		}
+	}
+	if code, out := f.putBytes(t, "/stacks/hermes", []byte(`{"chat":"`+chat+`","parallel":65}`)); code != http.StatusUnprocessableEntity {
+		t.Fatalf("too many slots = %d %s", code, out)
+	}
+
 	// 8 + 7.5 GiB on GPU 0 fits, but a bigger voice does not.
 	measure(voice, Measurement{Contexts: []int{4096}, Bytes: [][]int64{{0, 17 << 30}}})
 	if code, out := f.putBytes(t, "/stacks/hermes", []byte(hermes)); code != http.StatusUnprocessableEntity || !strings.Contains(out, "largest voice members") {
@@ -196,5 +226,85 @@ func TestStacks(t *testing.T) {
 	_, raw = f.doRaw(t, "GET", "/voices")
 	if string(bytes.TrimSpace(raw)) != "[]" {
 		t.Errorf("voices = %s", raw)
+	}
+}
+
+func checkSlotCommands(t *testing.T, f *fixture, want map[string]string) {
+	t.Helper()
+	b, err := os.ReadFile(f.paths.llamaSwapFile())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg llamaswap.Config
+	if err := yaml.Unmarshal(b, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	for entry, flags := range want {
+		if cmd := cfg.Models[entry].Cmd; !strings.Contains(cmd+" ", flags+" ") {
+			t.Errorf("%s command %q lacks %q", entry, cmd, flags)
+		}
+	}
+}
+
+func TestStackSlotsPerRequest(t *testing.T) {
+	f := newFixture(t)
+	for _, addr := range []string{"0000:03:00.0", "0000:83:00.0"} {
+		write(t, filepath.Join(f.paths.SysfsRoot, "devices", addr, "mem_info_vram_total"), strconv.Itoa(24<<30))
+	}
+	model := ggufFile(t, map[string]any{
+		"general.architecture": "llama", "llama.block_count": 32, "llama.context_length": 65536,
+		"llama.attention.head_count": 8, "llama.attention.head_count_kv": 8, "llama.attention.key_length": 128,
+	})
+	write(t, filepath.Join(f.paths.Models, "chat.gguf"), model)
+	for _, id := range []string{"voice", "asr"} {
+		write(t, filepath.Join(f.paths.Models, id, id+".gguf"), model)
+		write(t, filepath.Join(f.paths.Models, id, "mmproj-"+id+".gguf"), ggufFile(t,
+			map[string]any{"general.type": "mmproj", "clip.has_audio_encoder": true, "clip.has_gen_audio_encoder": id == "voice"}))
+	}
+	if code, out := f.putBytes(t, "/models/chat", []byte(`{"parallel":2,"ctx_size":65536}`)); code != http.StatusOK {
+		t.Fatalf("model settings = %d %s", code, out)
+	}
+	const path = "/stacks/team"
+	body := `{"chat":"chat","parallel":4,"min_ctx":16384,"speech":[{"name":"main","model":"voice","parallel":2}],"transcription":"asr","transcription_parallel":3}`
+	if code, out := f.putBytes(t, path, []byte(body)); code != http.StatusOK {
+		t.Fatalf("stack = %d %s", code, out)
+	}
+	checkSlotCommands(t, f, map[string]string{
+		"chat": "--parallel 2", "team.chat": "--parallel 4", "team.speech.main": "--parallel 2", "team.transcription": "--parallel 3",
+	})
+	raw, err := os.ReadFile(f.paths.routerFile(router.StacksName))
+	var entries []router.LocalStack
+	if err != nil || json.Unmarshal(raw, &entries) != nil || len(entries) != 1 || entries[0].Context != 16384 {
+		t.Fatalf("router stack context = %s %v", raw, err)
+	}
+	for _, bad := range []string{
+		strings.Replace(body, "16384", "16385", 1),
+		strings.Replace(body, `"parallel":2`, `"parallel":-1`, 1),
+		strings.Replace(body, `"transcription_parallel":3`, `"transcription_parallel":65`, 1),
+		`{"chat":"chat","transcription_parallel":2}`,
+	} {
+		if code, out := f.putBytes(t, path, []byte(bad)); code != http.StatusUnprocessableEntity {
+			t.Errorf("bad stack %s = %d %s", bad, code, out)
+		}
+	}
+	if code, out := f.putBytes(t, path, []byte(`{"chat":"chat","parallel":0,"min_ctx":32768}`)); code != http.StatusOK {
+		t.Fatalf("restore inheritance = %d %s", code, out)
+	}
+	checkSlotCommands(t, f, map[string]string{"team.chat": "--parallel 2"})
+	if code, out := f.putBytes(t, "/models/chat", []byte(`{"parallel":2,"ctx_size":65536,"sampling":{"temperature":0.95,"repeat_penalty":1.1}}`)); code != http.StatusOK {
+		t.Fatalf("new model defaults = %d %s", code, out)
+	}
+	const custom = `{"chat":"chat","preset":"coding","sampling":{"top_k":14,"presence_penalty":-0.2}}`
+	if code, out := f.putBytes(t, "/stacks/code", []byte(custom)); code != http.StatusOK {
+		t.Fatalf("second stack = %d %s", code, out)
+	}
+	checkSlotCommands(t, f, map[string]string{
+		"chat": "--temp 0.95", "team.chat": "--temp 0.95", "code.chat": "--temp 0.6 --top-k 14",
+	})
+	checkSlotCommands(t, f, map[string]string{"code.chat": "--repeat-penalty 1.1 --presence-penalty -0.2"})
+	for _, bad := range []string{`{"chat":"chat","preset":"unknown"}`, `{"chat":"chat","sampling":{"temperature":-1}}`} {
+		if code, out := f.do(t, "POST", path+"/fit", bad, true); code != http.StatusOK || out["fits"] != false {
+			t.Errorf("preview accepted %s: %d %v", bad, code, out)
+		}
 	}
 }
