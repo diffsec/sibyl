@@ -405,8 +405,21 @@ func stackModels(cfg *Config) []json.RawMessage {
 		for i, v := range st.Speech {
 			voices[i] = v.Name
 		}
-		b, _ := json.Marshal(map[string]any{"id": st.Name, "object": "model", "owned_by": "sibyl-stack", "created": 0,
-			"voices": voices, "transcription": st.Transcription != ""})
+		m := map[string]any{"id": st.Name, "object": "model", "owned_by": "sibyl-stack", "created": 0,
+			"voices": voices, "transcription": st.Transcription != ""}
+		// A client such as Hermes reads the context from the list, and
+		// image input from the capabilities, as for a model.
+		if st.Context > 0 {
+			m["context_length"] = st.Context
+		}
+		for _, lm := range cfg.Models {
+			if lm.ID == st.ChatModel && lm.Vision {
+				caps := map[string]any{"vision": true}
+				m["capabilities"] = caps
+				m["info"] = map[string]any{"meta": map[string]any{"capabilities": caps}}
+			}
+		}
+		b, _ := json.Marshal(m)
 		out = append(out, b)
 	}
 	return out

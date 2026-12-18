@@ -139,6 +139,27 @@ func TestStacks(t *testing.T) {
 		t.Errorf("the voice entry is not on GPU 0:\n%s", cfg)
 	}
 
+	// The dry run gives the fit, and writes nothing.
+	before, _ := os.ReadFile(f.paths.stacksFile())
+	req, _ := http.NewRequest(http.MethodPost, f.srv.URL+"/stacks/other/fit", strings.NewReader(`{"chat":"`+chat+`","speech":[{"name":"default","model":"gone"}]}`))
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dry StackFit
+	_ = json.NewDecoder(resp.Body).Decode(&dry)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || dry.Fits || dry.Name != "other" || !strings.Contains(dry.Error, "gone") {
+		t.Errorf("dry run = %d %+v", resp.StatusCode, dry)
+	}
+	if after, _ := os.ReadFile(f.paths.stacksFile()); !bytes.Equal(before, after) {
+		t.Error("the dry run changed stacks.yaml")
+	}
+	if ls.ChatModel != chat {
+		t.Errorf("router stack chat_model = %q", ls.ChatModel)
+	}
+
 	// 8 + 7.5 GiB on GPU 0 fits, but a bigger voice does not.
 	measure(voice, Measurement{Contexts: []int{4096}, Bytes: [][]int64{{0, 17 << 30}}})
 	if code, out := f.putBytes(t, "/stacks/hermes", []byte(hermes)); code != http.StatusUnprocessableEntity || !strings.Contains(out, "largest voice members") {

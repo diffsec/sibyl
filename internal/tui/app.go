@@ -70,8 +70,8 @@ type App struct {
 // New returns the app for one API client.
 func New(c *client.Client, opts Options) *App {
 	a := &App{c: c, opts: opts, scroll: map[int]*scroller{}}
-	a.views = []view{newStatusView(c), newHardwareView(c), newModelsView(c), newDownloadView(c), newHostView(c), newRouterView(c)}
-	a.names = []string{"Status", "Hardware", "Models", "Download", "Host", "Router"}
+	a.views = []view{newStatusView(c), newHardwareView(c), newModelsView(c), newDownloadView(c), newHostView(c), newRouterView(c), newStacksView(c)}
+	a.names = []string{"Status", "Hardware", "Models", "Download", "Host", "Router", "Stacks"}
 	if opts.Wizard {
 		a.active = wizardSteps[0].view
 	}
@@ -177,7 +177,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					}
 					return a, nil
 				}
-			case "tab", "shift+tab", "1", "2", "3", "4", "5", "6":
+			case "tab", "shift+tab", "1", "2", "3", "4", "5", "6", "7":
 				switch k {
 				case "tab":
 					a.active = (a.active + 1) % len(a.views)
@@ -227,7 +227,7 @@ func (a *App) View() tea.View {
 
 	keys := a.views[a.active].help()
 	if !a.views[a.active].capturing() {
-		keys += " · tab/1-6 switch · q quit"
+		keys += " · tab/1-7 switch · q quit"
 	}
 	width := a.width
 	if width <= 0 {

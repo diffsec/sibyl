@@ -330,6 +330,7 @@ The System API writes `stacks.json` when it applies the configuration. Do not ed
 | `name` | string | The stack name, which clients send as `model`. |
 | `chat` | string | The llama-swap entry of the chat model, `<stack>.chat`. |
 | `context` | integer | The context of the chat model. |
+| `chat_model` | string | The model ID of the chat model. The router copies its image input to the stack in `GET /v1/models`. |
 | `speech` | list | The voices in order: `name`, `entry` (`<stack>.speech.<voice>`) and `speaker`, the base64 of the owner's clip. |
 | `transcription` | string | The entry of the transcription model, `<stack>.transcription`. |
 | `members` | list | Every entry, which the router loads together. |

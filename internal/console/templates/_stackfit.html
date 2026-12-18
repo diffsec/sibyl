@@ -1,0 +1,24 @@
+{{/* The fit of one stack, for the Stacks page and the edit page. A file
+whose name starts with an underscore is a partial of every page. */}}
+{{define "fit"}}
+<p>{{if .Fits}}<span class="good">fits</span>{{else}}<span class="bad">does not fit</span>{{end}}{{if .Loaded}} · <span class="good">{{.Loaded}} of {{len .Members}} members loaded</span>{{end}}{{with .CtxLine}} · {{.}}{{end}}</p>
+{{with .Error}}<p class="error" role="alert">{{.}}</p>{{end}}
+{{range .GPURows}}
+<div class="gpubar">
+  <span class="mono">GPU {{.Index}}</span>
+  <svg viewBox="0 0 100 4" preserveAspectRatio="none" role="img" aria-label="GPU {{.Index}}: {{.Used}} of {{.Size}} used{{range .Bars}}, {{.Label}} {{.BytesLabel}}{{end}}">
+    <rect class="seg-free" x="0" y="0" width="100" height="4"/>
+    {{range .Bars}}<rect class="{{.Class}}" x="{{printf "%.2f" .X}}" y="0" width="{{printf "%.2f" .W}}" height="4"><title>{{.Label}} {{.BytesLabel}}</title></rect>{{end}}
+  </svg>
+  <span class="muted">{{.Used}} of {{.Size}}</span>
+</div>
+{{end}}
+<table>
+  <thead><tr><th>Role</th><th>Model</th><th>GPU</th><th class="num">Memory</th></tr></thead>
+  <tbody>
+  {{range .Members}}<tr><td>{{.Role}}{{with .Voice}} {{.}}{{end}}{{with .Speaker}}<br><span class="muted">speaker {{.}}</span>{{end}}</td><td class="mono">{{.Model}}</td>
+    <td>{{range $i, $g := .GPUs}}{{if $i}}, {{end}}{{$g}}{{end}}</td><td class="num">{{if .Bytes}}{{gibs .Bytes}}{{if not .Measured}} <span class="muted">estimated</span>{{end}}{{end}}</td></tr>{{end}}
+  </tbody>
+</table>
+{{range .Notes}}<p class="muted">{{.}}</p>{{end}}
+{{end}}

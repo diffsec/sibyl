@@ -90,8 +90,8 @@ func newStackHarness(t *testing.T, cloning bool) (*httptest.Server, *fakeAudio) 
     key_sha256: %s
     policy: local-only
 `, hash(cloneKey), hash(plainKey)))
-	write(t, filepath.Join(dir, ModelsName), `[{"id":"inkling","context":65536},{"id":"vox","kind":"speech"}]`)
-	st := []LocalStack{{Name: "hermes", Chat: "hermes.chat", Context: 65536,
+	write(t, filepath.Join(dir, ModelsName), `[{"id":"inkling","context":65536,"vision":true},{"id":"vox","kind":"speech"}]`)
+	st := []LocalStack{{Name: "hermes", Chat: "hermes.chat", ChatModel: "inkling", Context: 65536,
 		Speech: []LocalVoice{
 			{Name: "default", Entry: "hermes.speech.default", Speaker: "U0hBRE9X"},
 			{Name: "expressive", Entry: "hermes.speech.expressive"},
@@ -281,7 +281,8 @@ func TestStackChatAndModels(t *testing.T) {
 	}
 	b, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
-	if !strings.Contains(string(b), `"id":"hermes"`) || !strings.Contains(string(b), `"voices":["default","expressive"]`) {
+	if !strings.Contains(string(b), `"id":"hermes"`) || !strings.Contains(string(b), `"voices":["default","expressive"]`) ||
+		!strings.Contains(string(b), `"context_length":65536`) || !strings.Contains(string(b), `"capabilities":{"vision":true}`) {
 		t.Errorf("models = %s", b)
 	}
 	req, _ = http.NewRequest(http.MethodGet, srv.URL+"/v1/audio/voices?model=hermes", nil)

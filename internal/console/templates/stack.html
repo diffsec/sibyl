@@ -1,0 +1,45 @@
+{{define "title"}}{{if .New}}New stack{{else}}Stack {{.Name}}{{end}}{{end}}
+{{define "content"}}
+<h1>{{if .New}}New stack{{else}}Stack <span class="mono">{{.Name}}</span>{{end}}</h1>
+{{with .FlashError}}<p class="error" role="alert">{{.}}</p>{{end}}
+{{with .Error}}<p class="error" role="alert">{{.}}</p>{{end}}
+{{with .Preview}}
+<section class="card">
+  <h2>New fit</h2>
+  {{template "fit" .}}
+  {{if .Fits}}<p class="muted">Nothing changed yet. Save to apply this fit.</p>{{else}}<p class="bad">This stack cannot apply. Change it, and check the fit again.</p>{{end}}
+</section>
+{{end}}
+<form method="post" action="/console/stacks/fit" class="card stack">
+  {{if .New}}<input type="hidden" name="new" value="1">
+  <label>Stack name <input name="name" value="{{.Name}}" required pattern="[a-z0-9][a-z0-9\-]{0,31}" aria-describedby="name-help"></label>
+  <p class="muted" id="name-help">Clients send it as the model. Lowercase letters, digits and dashes.</p>
+  {{else}}<input type="hidden" name="name" value="{{.Name}}">{{end}}
+  <label>Chat model <select name="chat" required>
+    {{range .Chat}}<option value="{{.ID}}"{{if eq .ID $.Stack.Chat}} selected{{end}}>{{.ID}}{{with .Measured.Line}} · {{.}}{{end}}</option>{{end}}
+  </select></label>
+  <label>Smallest chat context <input name="min_ctx" inputmode="numeric" value="{{if .Stack.MinCtx}}{{.Stack.MinCtx}}{{end}}" aria-describedby="ctx-help"></label>
+  <p class="muted" id="ctx-help">The fit fails below it. Leave it empty for no minimum.</p>
+  <fieldset><legend>Speech voices <span class="muted">(the first voice is the default)</span></legend>
+    <input type="hidden" name="rows" value="{{len .Rows}}">
+    {{range .Rows}}
+    <div class="voice-row">
+      <label>Name <input name="voice_name_{{.Index}}" value="{{.Name}}" pattern="[a-z0-9][a-z0-9\-]{0,31}" placeholder="{{if eq .Index 0}}default{{end}}"></label>
+      <label>Model <select name="voice_model_{{.Index}}"><option value="">none</option>
+        {{$m := .Model}}{{range $.Speech}}<option value="{{.ID}}"{{if eq .ID $m}} selected{{end}}>{{.ID}}</option>{{end}}</select></label>
+      <label>Speaker <select name="voice_speaker_{{.Index}}"><option value="">none</option>
+        {{$s := .Speaker}}{{range $.Clips}}<option value="{{.Name}}"{{if eq .Name $s}} selected{{end}}>{{.Name}}</option>{{end}}</select></label>
+    </div>
+    {{end}}
+  </fieldset>
+  <label>Transcription model <select name="transcription"><option value="">none</option>
+    {{range .Transcription}}<option value="{{.ID}}"{{if eq .ID $.Stack.Transcription}} selected{{end}}>{{.ID}}</option>{{end}}
+  </select></label>
+  <label class="check"><input type="checkbox" name="voice_cloning"{{if .Stack.VoiceCloning}} checked{{end}}> Take a client's own reference clip. The client needs voice_cloning too.</label>
+  <div class="actions">
+    <button type="submit">Check the fit</button>
+    {{with .Preview}}{{if .Fits}}<button type="submit" formaction="/console/stacks/save">Save and apply</button>{{end}}{{end}}
+    <a href="/console/stacks">Cancel</a>
+  </div>
+</form>
+{{end}}

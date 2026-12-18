@@ -12,6 +12,7 @@ func (c *Console) routes(mux *http.ServeMux) {
 	c.adapterRoutes(mux)
 	c.loadedRoutes(mux)
 	c.hostRoutes(mux)
+	c.stackRoutes(mux)
 }
 
 func (c *Console) statusPage(w http.ResponseWriter, r *http.Request) {

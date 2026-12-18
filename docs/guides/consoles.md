@@ -9,11 +9,11 @@ Neither console shows the System API key, a client key after its first display, 
 
 ## The sibyl TUI
 
-Run `sibyl` on the host. The TUI has six screens.
+Run `sibyl` on the host. The TUI has seven screens.
 
 | Key | Action |
 |---|---|
-| `1` to `6` | Go to that screen |
+| `1` to `7` | Go to that screen |
 | `tab`, `shift+tab` | Go to the next or the previous screen |
 | `q` | Quit |
 | `ctrl+c` | Quit, also while a form is open |
@@ -37,6 +37,7 @@ The bottom of each screen shows its actions as buttons, such as `[n] new client`
 | `4` | Download | `/` searches Hugging Face. `t` sets a Hugging Face token. `x` cancels a download. `R` retries one. |
 | `5` | Host | `h` hostname. `n` network. `t` joins or leaves a tailnet. `a` adds an operator. `p` makes a model pool. `x` detaches a pool. For a selected operator, `s` changes the SSH keys and `d` deletes the operator. After a network change, `c` keeps the change. |
 | `6` | Router | Five sections: Clients, Providers, Profiles, Calibration and Activity. `←` and `→` change the section. Clients: `n` new client, `e` edit, `K` new key, `d` delete. Providers: `n` add, `e` change, `d` delete. Profiles: `n` new profile, `e` edit the selected profile or rule, `a` add a rule, `<` and `>` move a rule, `d` delete, `s` sensitive words and classifier. Calibration: `e` settings, `l` loads the model that the samples wait for, `a` applies a proposal, `C` deletes the samples. |
+| `7` | Stacks | Each model stack with a bar of the memory on each GPU, its members and the chat context. `n` new stack, `e` edit, `l` load every member, `d` delete. An edit shows the new fit first: `enter` saves and applies it, `e` edits again, and `esc` discards it. A stack that does not fit has no `enter`. |
 
 Use `↑` and `↓` to select a row in a list.
 
@@ -86,6 +87,7 @@ If a network change gives the host a new address, open the console at the new ad
 |---|---|
 | Router | Clients and keys, providers, profiles and rules, calibration settings, sensitive words and the classifier, calibration results and proposals, and the last decisions. See [Use the router](router.md). |
 | Models | See the installed models. Edit a model's settings, run the benchmark or the optimizer, or delete a model. See [Models](models.md). |
+| Stacks | See each model stack with the memory on each GPU. Make or edit a stack, check its fit before you save it, load it, or delete it. Upload and delete reference clips. See [Run a model stack](models.md#run-a-model-stack). |
 | Downloads | Search Hugging Face, start a download, cancel or retry one, and set or remove the Hugging Face token. See [Models](models.md). |
 | Hardware | Select the GPUs, the backend and the default layout. |
 | Host | Change the hostname and the network, join or leave a tailnet, add or delete operators and their SSH keys, and make or detach model pools. See [Host](host.md). |

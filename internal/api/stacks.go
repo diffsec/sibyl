@@ -330,23 +330,30 @@ func (s *Server) stackState() (stacks.File, []StackFit, error) {
 	if err != nil {
 		return f, nil, err
 	}
+	fits, err := s.fitFile(f)
+	return f, fits, err
+}
+
+// fitFile runs the stack fit of f against the installed models and the
+// hardware, without a write.
+func (s *Server) fitFile(f stacks.File) ([]StackFit, error) {
 	hw, err := s.hardware()
 	if err != nil {
-		return f, nil, err
+		return nil, err
 	}
 	installed, err := s.scanModels()
 	if err != nil {
-		return f, nil, err
+		return nil, err
 	}
 	settings, err := models.LoadSettings(s.Paths.settingsFile())
 	if err != nil {
-		return f, nil, err
+		return nil, err
 	}
 	gpus, _ := gpu.Detect(s.Paths.SysfsRoot)
 	eff, _, _ := s.effectiveAll(installed, settings, hw, gpus)
 	usable, _ := s.usableLoRA(installed, settings)
 	_, resident := s.embeddingResident(installed, usable, hw, gpus)
-	return f, s.fitStacks(f, installed, usable, eff, hw, gpus, resident), nil
+	return s.fitStacks(f, installed, usable, eff, hw, gpus, resident), nil
 }
 
 // stackPlans returns the llama-swap plans of the stacks that fit, and an
@@ -372,7 +379,7 @@ func (s *Server) writeRouterStacks(fits []StackFit, served map[string]bool) erro
 		if !f.Fits || !served[f.Name+"."+stacks.RoleChat] {
 			continue
 		}
-		ls := router.LocalStack{Name: f.Name, Context: f.ChatCtx, VoiceCloning: f.Stack.VoiceCloning}
+		ls := router.LocalStack{Name: f.Name, ChatModel: f.Stack.Chat, Context: f.ChatCtx, VoiceCloning: f.Stack.VoiceCloning}
 		for _, m := range f.Members {
 			ls.Members = append(ls.Members, m.Entry)
 			switch m.Role {
@@ -411,6 +418,34 @@ func (s *Server) getStacks(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, fits)
+}
+
+// fitStackPreview runs the fit of a stack as PUT /stacks/{name} would,
+// and saves nothing. A stack that fails a check comes back with fits
+// false and the reason, so a form can show it.
+func (s *Server) fitStackPreview(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	var st stacks.Stack
+	if err := readJSON(r, &st); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// The other stacks do not change the fit of this one, because only
+	// one stack runs at a time.
+	fits, err := s.fitFile(stacks.File{Stacks: map[string]stacks.Stack{name: st}})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	fit := fits[0]
+	if p, err := s.loadRouter(); err == nil {
+		if _, ok := p.Profiles.Profiles[name]; ok {
+			fit.Fits, fit.Error = false, fmt.Sprintf("stack %s: a routing profile has this name", name)
+		}
+	}
+	writeJSON(w, http.StatusOK, fit)
 }
 
 // putStack checks a stack and its fit, saves it, and applies.
