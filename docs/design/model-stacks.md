@@ -101,7 +101,7 @@ stacks:
 - `speech` maps a voice name to a speech model. The first name is the default.
 - `transcription` is optional.
 - `min_ctx` is optional. Hermes refuses a model with less than 64,000 tokens of context (`MINIMUM_CONTEXT_LENGTH` in `agent/model_metadata.py` of Hermes), so the Hermes stack sets it.
-- `speaker` on a speech member names a reference clip in `/var/lib/sibyl/voices/`. The member then always speaks with that voice, through `--tts-speaker-file`.
+- `speaker` on a speech member names a reference clip in `/var/lib/sibyl/voices/`. The member then always speaks with that voice. The router adds the clip to each speech request as `speaker_ref_b64`, because `llama-server` does not read `--tts-speaker-file`. In llama.cpp `b13082`, only `llama-tts` reads that flag (`set_examples({LLAMA_EXAMPLE_TTS})` in `common/arg.cpp`).
 
 A stack name must not be the ID of an installed model, `auto`, or `auto:<profile>`. The System API refuses such a name.
 
@@ -206,7 +206,7 @@ A stack is local by nature. The rules and the providers do not apply to a stack 
 `/v1/audio/speech` takes the `/tts` options of `llama-server`, which include a reference clip in `speaker_ref_b64`. Any client with a key can then clone a voice from any clip. Voice cloning makes convincing impersonation easy, so it is off by default:
 
 - `voice_cloning` on a stack, and on a router client, default `false`. The router refuses a speech request with a reference clip unless both allow it.
-- A `speaker` clip that the owner sets on a member is not a per-request clone. It is allowed with `voice_cloning: false`.
+- A `speaker` clip that the owner sets on a member is not a per-request clone. It is allowed with `voice_cloning: false`. The router adds it after the refusal check, so a client cannot replace it.
 - The reference clips in `/var/lib/sibyl/voices/` are readable by the `sibyl` user only. The System API takes a clip through `PUT /voices/{name}` and checks that it is a WAV or MP3 file of at most 60 seconds.
 - `/tts` is outside `/v1/`, so the router and Caddy never expose it.
 
