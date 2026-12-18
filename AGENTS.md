@@ -23,7 +23,7 @@ Sibyl is a Fedora bootc host image plus the container images that it runs. Read 
 ## Rules
 
 - Pin third-party images by digest, and pin GitHub Actions in `.github/workflows/actions.lock`. A workflow names the release tag of an action, and the lockfile holds its commit. After a change to a `uses:` line, run `gh actions-lock` and commit both files.
-- Quay deletes old `fedora-bootc` manifests after the tag moves. `.github/workflows/base-image.yml` runs `scripts/bump-base-image.sh` every day and commits a new digest to `main`. If the host build fails with `not found` on the base image before that run, run the script by hand.
+- Quay deletes old `fedora-bootc` manifests after the tag moves. `.github/workflows/base-image.yml` runs `scripts/bump-base-image.sh` every 6 hours, and merges a new digest through a pull request. If the host build fails with `not found` on the base image before that run, run the script by hand.
 - Fix linter findings. Do not add exclusions. Ask the maintainer if a finding cannot be fixed.
 - `bootc container lint` must pass with no warnings.
 - Every container drops all capabilities and sets `NoNewPrivileges=true`. Only Arcane runs with `SecurityLabelDisable=true`, because its Podman socket and D-Bus mounts need it.
