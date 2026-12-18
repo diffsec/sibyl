@@ -3,19 +3,24 @@
 # and the TLS certificate where members of sibyl-operators can read them, so
 # they can run the TUI without sudo and give the inference key to programs.
 set -euo pipefail
+umask 077
+
+# The boot service and sibyl-tls.service can export at the same time.
+# Hold the lock through the last rename so they never share temporary files.
+exec 9>/run/sibyl-operator-export.lock
+flock 9
 
 dir=/var/lib/sibyl-operator
 uid="$(id -u sibyl)"
 secret() {
     runuser -u sibyl -- env XDG_RUNTIME_DIR="/run/user/$uid" HOME=/var/lib/sibyl/home \
-        podman secret inspect --showsecret --format '{{.SecretData}}' "$1"
+        podman secret inspect --showsecret --format '{{.SecretData}}' "$1" 9>&-
 }
 
 # export <secret> <file>
 export_key() {
     local key
     key="$(secret "$1")"
-    umask 077
     printf '%s' "$key" > "$dir/.$2.tmp"
     chown root:sibyl-operators "$dir/.$2.tmp"
     chmod 0640 "$dir/.$2.tmp"
@@ -27,4 +32,5 @@ export_key sibyl-inference-key inference.key
 
 # The host's CA, which clients trust once. The server certificate changes
 # with the addresses; the CA does not.
-install -o root -g sibyl-operators -m 0644 /var/lib/sibyl-ca/ca.crt "$dir/ca.crt"
+install -o root -g sibyl-operators -m 0644 /var/lib/sibyl-ca/ca.crt "$dir/.ca.crt.tmp"
+mv -f "$dir/.ca.crt.tmp" "$dir/ca.crt"
