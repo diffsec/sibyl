@@ -27,7 +27,7 @@ type fakeVRAM struct {
 	reqs  []string
 }
 
-var ctxFlag = regexp.MustCompile(`--ctx-size (\d+)`)
+var ctxFlag = regexp.MustCompile(`--(?:ctx-size|context) (\d+)`)
 
 func (v *fakeVRAM) set(used ...int64) {
 	v.t.Helper()
@@ -98,20 +98,6 @@ func TestMeasure(t *testing.T) {
 		t.Fatalf("settings = %d %v", code, b)
 	}
 
-	wait := func(id string) MeasureJob {
-		t.Helper()
-		for range 500 {
-			_, raw := f.doRaw(t, "GET", "/models/"+id+"/measure")
-			var j MeasureJob
-			if err := json.Unmarshal(raw, &j); err == nil && j.Status != "running" && j.Status != "" {
-				return j
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
-		t.Fatalf("%s: the measurement did not finish", id)
-		return MeasureJob{}
-	}
-
 	if code, raw := f.doRaw(t, "POST", "/models/chat/measure"); code != http.StatusAccepted || !strings.Contains(string(raw), "[4096,16384]") {
 		t.Fatalf("start = %d %s", code, raw)
 	}
@@ -119,7 +105,7 @@ func TestMeasure(t *testing.T) {
 		// The first run can finish first on a fast machine.
 		t.Logf("a second start = %d", code)
 	}
-	j := wait("chat")
+	j := waitMeasurement(t, f, "chat")
 	if j.Status != "done" || j.Measurement == nil {
 		t.Fatalf("chat = %+v", j)
 	}
@@ -145,7 +131,7 @@ func TestMeasure(t *testing.T) {
 	if code, raw := f.doRaw(t, "POST", "/models/voice--voice-q8_0/measure"); code != http.StatusAccepted || !strings.Contains(string(raw), "[4096]") {
 		t.Fatalf("start voice = %d %s", code, raw)
 	}
-	j = wait("voice--voice-q8_0")
+	j = waitMeasurement(t, f, "voice--voice-q8_0")
 	if j.Status != "done" || j.Measurement == nil || !equal2(j.Measurement.Bytes, [][]int64{{0, 3000}}) || j.Measurement.Kind != models.KindSpeech {
 		t.Fatalf("voice = %+v", j)
 	}
@@ -187,4 +173,99 @@ func equal2(a, b [][]int64) bool {
 		}
 	}
 	return true
+}
+
+func waitMeasurement(t *testing.T, f *fixture, id string) MeasureJob {
+	t.Helper()
+	for range 500 {
+		_, raw := f.doRaw(t, "GET", "/models/"+id+"/measure")
+		var j MeasureJob
+		if err := json.Unmarshal(raw, &j); err == nil && j.Status != "running" && j.Status != "" {
+			return j
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("%s: the measurement did not finish", id)
+	return MeasureJob{}
+}
+
+func TestStackStrataKVMeasurement(t *testing.T) {
+	f := newFixture(t)
+	f.server.reloadWait = time.Millisecond
+	v := &fakeVRAM{t: t, f: f}
+	for _, addr := range []string{"0000:03:00.0", "0000:83:00.0"} {
+		dev := filepath.Join(f.paths.SysfsRoot, "devices", addr)
+		write(t, filepath.Join(dev, "mem_info_vram_total"), strconv.Itoa(24<<30))
+		v.paths = append(v.paths, filepath.Join(dev, "mem_info_vram_used"))
+	}
+	v.set(100, 200)
+	swap := httptest.NewServer(v)
+	defer swap.Close()
+	f.server.LlamaSwapURL = swap.URL
+	const id = "qwen4-35b-a3b-balanced"
+	write(t, filepath.Join(f.paths.Models, id, "Qwen4-35B-A3B-Balanced.strata"), "pack")
+	const stack = `{"chat":"` + id + `"}`
+	saveMeasurement := func(kv string) {
+		t.Helper()
+		m := Measurement{Model: id, ImageTag: f.server.ImageTag, StrataKV: kv,
+			Contexts: []int{32768}, Bytes: [][]int64{{1 << 30, 0}}}
+		raw, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(t, f.paths.measureFile(id), string(raw))
+	}
+	// Qwen4 measurements predating the new default do not identify their
+	// cache format, so their reservations cannot safely admit a stack.
+	saveMeasurement("")
+	if code, out := f.putBytes(t, "/stacks/cache-stack", []byte(stack)); code != http.StatusUnprocessableEntity ||
+		!strings.Contains(out, "automatic or unrecorded") || !strings.Contains(out, "measure it again") {
+		t.Fatalf("legacy Qwen measurement = %d %s", code, out)
+	}
+	saveMeasurement("int8")
+	if code, out := f.putBytes(t, "/stacks/cache-stack", []byte(stack)); code != http.StatusOK {
+		t.Fatalf("default Qwen cache = %d %s", code, out)
+	}
+	if code, out := f.putBytes(t, "/models/"+id, []byte(`{"layout":"gpu:0","ctx_size":12345,"strata_kv":"fp16"}`)); code != http.StatusOK ||
+		!strings.Contains(out, "measure it again") {
+		t.Fatalf("change stacked model cache = %d %s", code, out)
+	}
+	checkSlotCommands(t, f, map[string]string{id: "--kv fp16"})
+	cfg, err := os.ReadFile(f.paths.llamaSwapFile())
+	if err != nil || strings.Contains(string(cfg), "cache-stack.chat:") {
+		t.Fatalf("incompatible stack is still served: %s, %v", cfg, err)
+	}
+	_, raw := f.doRaw(t, "GET", "/stacks")
+	var fits []StackFit
+	if err := json.Unmarshal(raw, &fits); err != nil || len(fits) != 1 || fits[0].Fits ||
+		!strings.Contains(fits[0].Error, "not fp16") {
+		t.Fatalf("cache remeasurement status = %s, %v", raw, err)
+	}
+	// A disabled stack must not prevent measuring its standalone model.
+	if code, raw := f.doRaw(t, "POST", "/models/"+id+"/measure"); code != http.StatusAccepted {
+		t.Fatalf("remeasure stacked model = %d %s", code, raw)
+	}
+	job := waitMeasurement(t, f, id)
+	if job.Status != "done" || job.Measurement == nil || job.Measurement.StrataKV != "fp16" {
+		t.Fatalf("cache measurement = %+v", job)
+	}
+	settings, err := models.LoadSettings(f.paths.settingsFile())
+	if err != nil || settings[id].CtxSize != 12345 || settings[id].StrataKV != "fp16" {
+		t.Fatalf("settings after remeasurement = %+v, %v", settings[id], err)
+	}
+	checkSlotCommands(t, f, map[string]string{id: "--kv fp16", "cache-stack.chat": "--kv fp16"})
+	_, raw = f.doRaw(t, "GET", "/stacks")
+	fits = nil
+	if err := json.Unmarshal(raw, &fits); err != nil || len(fits) != 1 || !fits[0].Fits || !fits[0].Members[0].Measured {
+		t.Fatalf("remeasured stack did not recover = %s, %v", raw, err)
+	}
+	// An explicit int8 measurement is also valid for the omitted default.
+	saveMeasurement("int8")
+	if code, out := f.putBytes(t, "/models/"+id, []byte(`{}`)); code != http.StatusOK || strings.Contains(out, "measure it again") {
+		t.Fatalf("return to default cache = %d %s", code, out)
+	}
+	cfg, err = os.ReadFile(f.paths.llamaSwapFile())
+	if err != nil || strings.Contains(string(cfg), " --kv ") || !strings.Contains(string(cfg), "cache-stack.chat:") {
+		t.Fatalf("default cache command = %s, %v", cfg, err)
+	}
 }

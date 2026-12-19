@@ -16,6 +16,7 @@ func TestSettingsFormRoundTrip(t *testing.T) {
 		Sampling:    models.Sampling{Temperature: &temp, TopP: &topP, TopK: &topK},
 		Speculative: models.Speculative{Types: []string{"draft-simple"}, DraftModel: "drafter", DraftMax: &draftMax},
 		KVCache:     models.KVCache{TypeK: "q8_0", TypeV: "q8_0"},
+		StrataKV:    "k8v4",
 		MoE:         models.MoE{CPULayers: models.AllLayers, CacheMiB: 8192},
 		Args:        []string{"--batch-size=2048"},
 		Reasoning:   &models.Reasoning{Var: "reasoning_effort", Value: "high"},

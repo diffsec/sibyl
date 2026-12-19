@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
 """Start Strata's server for one .strata pack.
 
-llama-swap runs this as the command of a Strata model. The family picks the
-engine: strata-inkling for Inkling 2 Mini, strata-q4-lite for Qwen4-35B-A3B.
-This script writes the server configuration to a work directory, prepares
-the tokenizer, and replaces itself with the server.
+llama-swap runs this as the command of a Strata model. Qwen4 needs a
+one-time conversion in the persistent cache. The work directory holds
+only the per-instance configuration, Inkling tokenizer and engine log.
 """
 import argparse
+import fcntl
+import hashlib
 import json
 import os
 import resource
 import shutil
-import subprocess
 import sys
+from pathlib import Path
 
 # The image keeps the engines and the server under this directory.
 ROOT = "/opt/strata"
@@ -21,8 +22,10 @@ ROOT = "/opt/strata"
 # server's arch name. Each engine tarball holds its own HIP runtime, so
 # lib_dirs is the engine directory, not /opt/rocm/lib.
 FAMILIES = {
-    "inkling": {"dir": "inkling", "exe": "strata-inkling", "arch": "inkling2_loop"},
-    "qwen4": {"dir": "q4-lite", "exe": "strata-q4-lite", "arch": "qwen4exp_q4_lite"},
+    "inkling": {"dir": "inkling", "exe": "strata-inkling", "arch": "inkling2_loop",
+                "kv": ("fp16", "fp8")},
+    "qwen4": {"dir": "q4-lite", "exe": "strata", "arch": "qwen4exp_q4_lite",
+              "kv": ("int8", "fp16", "k8v4", "q4_0")},
 }
 # The PLE tables of Qwen4-35B-A3B, in the order of choice. The same list is
 # in internal/models (StrataPLEFiles).
@@ -59,52 +62,46 @@ def first_file(folder, names):
     return None
 
 
-def configure(family, pack, alias, gpus, context, work, root=ROOT, vision=None, parallel=0):
-    """Return the server configuration and its system RAM budget."""
+def configure(opt, gpus, work):
+    """Build the server configuration, preparing the pack only for a real start."""
+    family, pack, parallel = opt.family, opt.pack, opt.parallel
     fam = FAMILIES[family]
+    if opt.kv and opt.kv not in fam["kv"]:
+        raise SystemExit("strata: --kv for %s must be one of %s" % (family, ", ".join(fam["kv"])))
     max_parallel = 64 if family == "inkling" else 8
     if parallel < 0 or parallel > max_parallel:
         raise SystemExit("strata: --parallel for %s must be 0 (default) or between 1 and %d"
                          % (family, max_parallel))
-    engine_dir = os.path.join(root, fam["dir"])
-    folder = os.path.dirname(pack)
-    tokenizer = os.path.join(work, "tokenizer")
+    engine_dir = os.path.join(opt.root, fam["dir"])
+    vision = opt.vision
+    ple = None
     ram = 0
-    if family == "inkling":
-        # The server builds the tokenizer in this directory from
-        # tokenizer.json and chat_template.jinja beside the pack.
-        args = ["--native", pack, "--max-context", str(context)]
-    else:
+    if family == "qwen4":
+        folder = os.path.dirname(pack)
         ple = first_file(folder, QWEN4_PLE)
         if ple is None:
-            raise SystemExit("strata: %s needs %s beside the pack" % (alias, QWEN4_PLE[0]))
+            raise SystemExit("strata: %s needs %s beside the pack" % (opt.alias, QWEN4_PLE[0]))
         ram = os.path.getsize(ple) + RAM_OVERHEAD
-        args = ["--model", pack, "--ple-gguf", ple, "--max-ctx", str(context)]
-        # The MTP head drafts tokens. On the test host it raised decode from
-        # 79 to 92 tokens per second.
-        mtp = first_file(folder, (QWEN4_MTP,))
-        if mtp:
-            args += ["--mtp", mtp, "--spec", "2"]
     if vision:
         if not os.path.isabs(vision) or not os.path.isfile(vision):
             raise SystemExit("strata: --vision needs an existing absolute native Vision.strata path")
-        # Both engines read their own family's native shard in-process, not
-        # a GGUF mmproj through the server's separate "vision" reader.
-        args += ["--vision", vision]
         # Leave room for image buffers and a CPU reader (Inkling widens BF16
         # weights to F32), including when the GPU reader cannot take a picture.
         ram = max(ram, RAM_OVERHEAD) + 2 * os.path.getsize(vision)
+    if ram and not opt.print_config:
+        short = ram_short(ram)
+        if short:
+            sys.exit("strata: %s keeps %.1f GiB of system RAM, and %.1f GiB is available"
+                     % (opt.alias, short[0] / (1 << 30), short[1] / (1 << 30)))
     cfg = {
-        "model_name": alias,
+        "model_name": opt.alias,
         # llama-swap forwards Host: llama-swap:8080. Strata matches the name without the port.
         "allowed_hosts": ["llama-swap"],
         "backend": "hip",
         "arch": fam["arch"],
         "exe": os.path.join(engine_dir, fam["exe"]),
-        "args": args,
         "cwd": work,
         "log": os.path.join(work, "engine.log"),
-        "tokenizer": tokenizer,
         "gpus_asked": True,
         # A list gives strata-inkling dual-GPU expert parallelism.
         "gpu": gpus if len(gpus) > 1 else gpus[0],
@@ -112,28 +109,99 @@ def configure(family, pack, alias, gpus, context, work, root=ROOT, vision=None, 
     }
     if parallel:
         cfg["parallel"] = parallel
-    return cfg, ram
+    if family == "inkling":
+        cfg["tokenizer"] = os.path.join(work, "tokenizer")
+        cfg["args"] = ["--native", pack, "--max-context", str(opt.context)]
+        if opt.kv:
+            cfg["args"] += ["--kv", opt.kv]
+        if vision:
+            cfg["args"] += ["--vision", vision]
+    else:
+        configure_qwen4(cfg, opt, Path(ple))
+    return cfg
 
 
-def qwen4_tokenizer(folder, work, server_dir):
-    """Convert the Hugging Face tokenizer of a Qwen4 pack for the server.
+def configure_qwen4(cfg, opt, ple):
+    from strata_control import qwen4_family as q4
 
-    The server reads vocab.json, merges.txt and token_type.json, which the
-    repository does not ship. The conversion takes a few seconds, so it runs
-    once for each work directory.
-    """
-    out = os.path.join(work, "tokenizer")
-    if os.path.isfile(os.path.join(out, "vocab.json")):
-        return
-    src = os.path.join(folder, "tokenizer")
-    if not os.path.isfile(os.path.join(src, "tokenizer.json")):
-        raise SystemExit("strata: %s has no tokenizer/tokenizer.json" % folder)
-    code = ("import sys; sys.path.insert(0, %r); import strata_tokenizer as t; "
-            "t.extract_hf(sys.argv[1], sys.argv[2], pre='qwen35')") % os.path.join(server_dir, "tools")
-    subprocess.run([sys.executable, "-I", "-c", code, src, work], check=True)
-    gen = os.path.join(src, "generation_config.json")
-    if os.path.isfile(gen):
-        shutil.copy(gen, out)
+    pack = Path(opt.pack).absolute()
+    # Upstream recognizes the converted route by its tier filename. Keep
+    # custom packs distinct even when the same tier has several variants.
+    build = next((b for b in q4.BUILDS if pack.stem.lower().startswith(q4.TAG + b.lower())),
+                 q4.DEFAULT_BUILD)
+    cache = Path(opt.cache) / hashlib.sha256(os.fsencode(pack)).hexdigest()
+    paths = q4.main_paths(cache, build)
+    mtp = pack.with_name(QWEN4_MTP)
+    if not mtp.is_file():
+        mtp = None
+    vision = Path(opt.vision) if opt.vision else None
+    if not opt.print_config:
+        prepare_qwen4(cache, paths, build, pack, ple, mtp, vision)
+
+    cfg["args"] = q4.main_engine_args(paths, ple, ctx=opt.context, kv=opt.kv or "int8",
+                                      vision=bool(vision), build=build, backend="hip")
+    cfg["tokenizer"] = str(paths["pack"] / "tokenizer")
+    cfg["env"] = dict(q4.MAIN_ENV)
+    cfg["drafting"] = "off"  # Qwen4's own MTP head is separate from the generic drafter.
+    if mtp:
+        cfg[q4.MTP_CONFIG_KEY] = str(paths["mtp_rt"])
+        cfg[q4.MTP_MODE_KEY] = "auto"
+        cfg[q4.MTP_SPEC_CONFIG_KEY] = 2
+    if vision:
+        reader = Path(cfg["exe"]).with_name("strata-vision")
+        cfg["vision"] = q4.main_vision_section(reader, paths, 1024, gpu=False)
+
+
+def source_key(path):
+    stat = path.stat()
+    return [str(path), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
+
+
+def prepare_qwen4(cache, paths, build, pack, ple, mtp, vision):
+    """Run Strata's offline converter, sharing the output across stack aliases."""
+    import setup
+    from strata_control import qwen4_family as q4
+
+    tok = {}
+    for name in q4.HF_DIR_LAYOUT:
+        # Manual installs may only ship tokenizer.json. Strata bundles the
+        # three small companion files, but not the vocabulary itself.
+        for folder in (pack.parent / "tokenizer", pack.parent, setup.ROOT / "tests/data/qwen4"):
+            if (folder / name).is_file():
+                tok[name] = folder / name
+                break
+        else:
+            raise SystemExit("strata: %s needs tokenizer/%s" % (pack, name))
+
+    cache.mkdir(parents=True, exist_ok=True)
+    with (cache / "prepare.lock").open("a") as lock, setup.qwen4_move_no_network():
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        # Upstream reuses its copied tokenizer indefinitely and can accept
+        # unstamped partial files. Trust only a completed conversion of these
+        # inputs. Vision is optional and can be toggled without rebuilding.
+        sources = [pack, ple, *tok.values()]
+        if mtp:
+            sources.append(mtp)
+        stamp = cache / "inputs.json"
+        inputs = json.dumps([source_key(p) for p in sources])
+        if paths["dir"].exists() and (not stamp.exists() or stamp.read_text() != inputs):
+            shutil.rmtree(paths["dir"])
+        stamp.unlink(missing_ok=True)
+        if vision:
+            vision_stamp = cache / "vision.json"
+            vision_key = json.dumps(source_key(vision))
+            if not vision_stamp.exists() or vision_stamp.read_text() != vision_key:
+                paths["mmproj"].unlink(missing_ok=True)
+        result = setup.qwen4_main_prepare(paths, pack, ple, tok, mtp, vision, build=build)
+        if not result["ok"]:
+            raise SystemExit("strata: " + result["message"])
+        if mtp and not result["mtp_ok"]:
+            raise SystemExit("strata: failed to prepare " + str(mtp))
+        if vision and not result["vision_ok"]:
+            raise SystemExit("strata: failed to prepare " + str(vision))
+        stamp.write_text(inputs)
+        if vision:
+            vision_stamp.write_text(vision_key)
 
 
 def main():
@@ -144,6 +212,7 @@ def main():
     ap.add_argument("--alias", required=True, help="the model name that the server answers to")
     ap.add_argument("--gpus", required=True, help="GPU numbers as HIP numbers them here, such as 0 or 0,1")
     ap.add_argument("--context", required=True, type=int)
+    ap.add_argument("--kv", help="KV cache format; omit for the family default")
     ap.add_argument("--parallel", type=int, default=0, help="concurrent requests: 0 uses the server default (1); Inkling supports 1..64 and Qwen4 1..8")
     # The same flags as llama-server, but the Strata server takes these
     # defaults in its sampling block, not on the native engine command line.
@@ -156,16 +225,24 @@ def main():
     sampling.add_argument("--presence-penalty", type=float)
     ap.add_argument("--port", required=True, type=int)
     ap.add_argument("--work", default="/tmp/strata", help="a writable directory for the configuration, the tokenizer and the engine log")
+    ap.add_argument("--cache", default="/app/.cache/strata", help="persistent Qwen4 conversion directory")
     ap.add_argument("--root", default=ROOT, help="the directory that holds the engines and the server")
     ap.add_argument("--print-config", action="store_true", help="print the configuration and stop")
     opt = ap.parse_args()
 
     server_dir = os.path.join(opt.root, "terminal")
     gpus = [int(g) for g in opt.gpus.split(",")]
-    if opt.family != "inkling" and len(gpus) > 1:
-        gpus = gpus[:1]  # strata-q4-lite runs on one GPU
+    if opt.family == "qwen4":
+        gpus = gpus[:1]
+        sys.path.insert(0, server_dir)
+        os.environ["STRATA_COMPONENTS_DIR"] = os.path.join(opt.root, "components")
+        # The bundled HIP libraries need their own tables, not llama.cpp's.
+        os.environ.pop("ROCBLAS_TENSILE_LIBPATH", None)
+        os.environ.pop("HIPBLASLT_TENSILE_LIBPATH", None)
     work = os.path.join(opt.work, opt.alias)
-    cfg, ram = configure(opt.family, opt.pack, opt.alias, gpus, opt.context, work, opt.root, opt.vision, opt.parallel)
+    if not opt.print_config:
+        no_core_dumps()
+    cfg = configure(opt, gpus, work)
     defaults = {key: getattr(opt, key) for key in ("temperature", "top_k", "top_p", "min_p",
                                                    "repeat_penalty", "presence_penalty")
                 if getattr(opt, key) is not None}
@@ -174,26 +251,12 @@ def main():
     if opt.print_config:
         json.dump(cfg, sys.stdout, indent=1)
         return
-    # Without the RAM, the engine pushes the host into swap or the kernel
-    # stops a process. Refuse the load with a message that says why.
-    short = ram_short(ram) if ram else None
-    if short:
-        sys.exit("strata: %s keeps %.1f GiB of system RAM, and %.1f GiB is available"
-                 % (opt.alias, short[0] / (1 << 30), short[1] / (1 << 30)))
     os.makedirs(work, exist_ok=True)
-    if opt.family == "qwen4":
-        if opt.vision:
-            # v0.2.29 also checks the installed component manifest before
-            # keeping --vision, even when the executable reports vision=1.
-            # The image registers its pinned q4-lite package read-only here.
-            os.environ["STRATA_COMPONENTS_DIR"] = os.path.join(opt.root, "components")
-        qwen4_tokenizer(os.path.dirname(opt.pack), work, server_dir)
+    os.environ["STRATA_NO_ACQUIRE"] = "1"
     # The image sets GPU_MAX_HW_QUEUES=1 for idle llama-server processes.
     # Strata engines wait on the GPU in one stream for a copy in another
     # stream, and on one hardware queue the copy never starts.
     os.environ.pop("GPU_MAX_HW_QUEUES", None)
-    # A core dump of the engine is as large as its memory.
-    no_core_dumps()
     path = os.path.join(work, "config.json")
     with open(path, "w", encoding="utf-8") as f:
         json.dump(cfg, f, indent=1)

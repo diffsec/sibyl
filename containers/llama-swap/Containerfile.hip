@@ -100,30 +100,24 @@ RUN /usr/local/bin/collect-rocm-libs.sh /out "${EDGE0_GPU_TARGETS}" build/strata
 
 # Strata (github.com/Niko1221/Strata) engines for .strata packs, and the
 # project's Python server. The project publishes prebuilt engines for the RX
-# 7900 cards (gfx1100 to gfx1103, gfx1150). Each tarball holds the engine and
+# 7900 cards (gfx1100 to gfx1102). Each tarball holds the engine and
 # its own HIP runtime. A release ships only the engines that changed, so each
 # engine has its own release tag. llama-swap starts them through
 # strata-launch.py.
 FROM docker.io/ubuntu:24.04 AS strata-dl
 
-ARG STRATA_INKLING=v0.2.25/strata-inkling-0.1.73-linux-x86_64-hip-rx7900.tar.gz
-ARG STRATA_INKLING_SHA256=3dce219645e9b55159f010c740456ff2507f77621a064c74c156b25f540a713a
-# Both pinned HIP engines read native Vision.strata companions in-process.
-# The q4-lite asset was rebuilt after the v0.2.28 source tag: its --features
-# reports vision=1 (older q4-lite builds accepted but ignored --vision).
-# strata-q4-lite 0.1.74 (Strata 0.2.26) is the first to run Qwen4-35B-A3B.
-ARG STRATA_Q4_LITE=v0.2.28/strata-q4-lite-0.1.76-linux-x86_64-hip-rx7900.tar.gz
-ARG STRATA_Q4_LITE_SHA256=ea4cbcc9255c7a905fc7287236ae31ed2946bfc5081fe0283944bc31c72f9c8d
-# The server source: annotated tag v0.2.29 (the archive accepts its tag-object
-# SHA). Native images need Pillow for normalization and the family's own
-# tokenizer/template, all supplied by terminal and its pinned requirements.
-ARG STRATA_REF=c9eea9679fa71b2bb73b4e46128d8b91748c93d1
-ARG STRATA_SRC_SHA256=d49e402fe1d102ff419f41d92f1e7f2cd3c9e6d3fb0364a7775f2226fff7c85d
+# Strata 0.2.34 reuses the 0.2.33 Inkling package. The q4-lite package
+# now contains the main `strata` program and a separate image reader.
+ARG STRATA_INKLING=v0.2.33/strata-inkling-0.1.83-linux-x86_64-hip-rx7900.tar.gz
+ARG STRATA_INKLING_SHA256=c5cf87f2140573d1b0e33fcfc914cadf47b52ed5efbd32f714b8471f65d8edba
+ARG STRATA_Q4_LITE=v0.2.34/strata-q4-lite-0.1.84-linux-x86_64-hip-rx7900.tar.gz
+ARG STRATA_Q4_LITE_SHA256=16896eda789ff3ceb2361a8b30bd20389fd883dccfe1b0fcbf3101a8d00670ce
+ARG STRATA_REF=eb6613fa60b2cf8ce565bd240950988ff67baf22
+ARG STRATA_SRC_SHA256=f24f603368fe218bbf78b1c5e893aa6900817e2e1006e5b5e39c106878941c0e
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl patch \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
-COPY strata-qwen4-vision.patch /dl/strata-qwen4-vision.patch
 WORKDIR /dl
 RUN set -eu; \
     base=https://github.com/Niko1221/Strata; \
@@ -135,12 +129,13 @@ RUN set -eu; \
     mkdir -p /out/opt/strata/inkling /out/opt/strata/q4-lite; \
     tar -xzf inkling.tgz -C /out/opt/strata/inkling; \
     tar -xzf q4.tgz -C /out/opt/strata/q4-lite; \
-    tar -xzf src.tgz -C /out/opt/strata --strip-components=1 --wildcards '*/terminal'; \
-    patch -d /out/opt/strata -p1 < strata-qwen4-vision.patch; \
+    tar -xzf src.tgz -C /out/opt/strata --strip-components=1 --wildcards \
+        '*/terminal' '*/engine/third_party/strata-gguf-py'; \
     mkdir -p /out/opt/strata/components/shapes/q4_lite/engine; \
     ln -s ../../../../q4-lite /out/opt/strata/components/shapes/q4_lite/engine/hip; \
     test -x /out/opt/strata/inkling/strata-inkling; \
-    test -x /out/opt/strata/q4-lite/strata-q4-lite; \
+    test -x /out/opt/strata/q4-lite/strata; \
+    test -x /out/opt/strata/q4-lite/strata-vision; \
     test -f /out/opt/strata/terminal/serve/server.py
 
 # The Vulkan build of llama-server. It builds on the same Ubuntu release as
@@ -212,8 +207,11 @@ COPY --from=strata-dl /out/ /
 RUN python3 -m venv /opt/strata/venv \
     && /opt/strata/venv/bin/pip install --no-cache-dir -r /opt/strata/terminal/requirements.txt \
     && STRATA_COMPONENTS_DIR=/opt/strata/components /opt/strata/venv/bin/python -I -c \
-       "import sys; sys.path.insert(0, '/opt/strata/terminal'); from serve.server import Service, Vision; from strata_control import qwen4_family as f; from serve import qwen4_kind as k; assert f.vision_ready(f.DEFAULT_BUILD, 'hip'); assert k.engine_reads_pictures('/opt/strata/q4-lite/strata-q4-lite', {'lib_dirs': ['/opt/strata/q4-lite']})" \
-    && LD_LIBRARY_PATH=/opt/strata/inkling /opt/strata/inkling/strata-inkling --help | grep -q -- '--vision-reader auto|gpu|cpu'
+       "import sys; sys.path.insert(0, '/opt/strata/terminal'); import setup; from serve import server; \
+        from strata_control import qwen4_family as f; from _paths import add_gguf_py; add_gguf_py(); import gguf; \
+        assert f.engine_has('hip_linux_kv_grow'); assert all((setup.ROOT / p).is_file() for p in f.MAIN_TOOLS.values())" \
+    && LD_LIBRARY_PATH=/opt/strata/inkling /opt/strata/inkling/strata-inkling --help \
+       | grep -q -- '--vision-reader auto|gpu|cpu.*--kv auto|fp16|fp8'
 COPY strata-launch.py /opt/strata/launch.py
 COPY config.yaml /app/config/config.yaml
 COPY check-libs.sh /usr/local/bin/check-libs.sh

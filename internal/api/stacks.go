@@ -168,6 +168,9 @@ func (s *Server) fitStack(name string, st stacks.Stack, installed []models.Model
 		if mem.Parallel != 0 {
 			ms.Parallel = mem.Parallel
 		}
+		if err := m.CheckStrataKV(ms.StrataKV); err != nil {
+			return fail("%s: %v", mem.Entry, err)
+		}
 		if err := m.CheckSlots(ms.Parallel); err != nil {
 			return fail("%s: %v", mem.Entry, err)
 		}
@@ -215,6 +218,9 @@ func (s *Server) fitStack(name string, st stacks.Stack, installed []models.Model
 	own := settings[chat.ID]
 	if st.Parallel != 0 {
 		own.Parallel = st.Parallel
+	}
+	if err := chat.CheckStrataKV(own.StrataKV); err != nil {
+		return fail("%s: %v", members[0].Entry, err)
 	}
 	if err := chat.CheckSlots(own.Parallel); err != nil {
 		return fail("%s: %v", members[0].Entry, err)
@@ -313,6 +319,19 @@ func (s *Server) stackChat(m models.Model, own models.Settings, minCtx int, hw h
 	if !ok {
 		cf.err = fmt.Errorf("%s is a %s model, so Sibyl cannot estimate its memory: measure it first (POST /models/%s/measure)",
 			m.ID, m.Engine, m.ID)
+		return own, cf
+	}
+	// A different cache format changes both the fixed reservation and
+	// bytes_per_token, so an old measurement cannot bound this stack.
+	if kv := strataKVFormat(m, own); meas.StrataKV != kv {
+		measured := meas.StrataKV
+		if measured == "" {
+			measured = "automatic or unrecorded"
+		}
+		if kv == "" {
+			kv = "automatic"
+		}
+		cf.err = fmt.Errorf("%s was measured with Strata KV cache %s, not %s; measure it again", m.ID, measured, kv)
 		return own, cf
 	}
 	cf.measured = true

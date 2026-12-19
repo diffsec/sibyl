@@ -32,7 +32,7 @@ const EngineStrata = "strata"
 const (
 	// StrataInkling is Inkling 2 Mini. The engine is strata-inkling.
 	StrataInkling = "inkling"
-	// StrataQwen4 is Qwen4-35B-A3B. The engine is strata-q4-lite. The pack
+	// StrataQwen4 is Qwen4-35B-A3B. The executable is strata. The pack
 	// needs the PLE table, a GGUF file that the engine keeps in system RAM.
 	StrataQwen4 = "qwen4"
 )
@@ -509,6 +509,9 @@ type Settings struct {
 	Speculative Speculative `yaml:"speculative,omitempty" json:"speculative,omitzero"`
 	KVCache     KVCache     `yaml:"kv_cache,omitempty" json:"kv_cache,omitzero"`
 	MoE         MoE         `yaml:"moe,omitempty" json:"moe,omitzero"`
+	// StrataKV selects the native Strata cache format. Empty uses the
+	// engine default, separate from llama.cpp's KVCache settings.
+	StrataKV string `yaml:"strata_kv,omitempty" json:"strata_kv,omitempty"`
 	// Fit decides what an automatic context gives up when VRAM is short:
 	// quality (the default) or context.
 	Fit FitMode `yaml:"fit,omitempty" json:"fit,omitempty"`
@@ -671,6 +674,9 @@ func (s Settings) Validate(selected int) error {
 	}
 	if err := s.KVCache.Validate(); err != nil {
 		return err
+	}
+	if s.StrataKV != "" && !slices.Contains(strataQwen4KVTypes, s.StrataKV) && !slices.Contains(strataInklingKVTypes, s.StrataKV) {
+		return fmt.Errorf("strata_kv %q: unknown Strata KV cache format", s.StrataKV)
 	}
 	if err := s.MoE.Validate(); err != nil {
 		return err

@@ -193,10 +193,14 @@ The table lists the settings in the form. [Configuration](../reference/configura
 | Reasoning | The default reasoning of the model. See [Reasoning](#reasoning). |
 | Parallel requests | How many requests the model can answer at once. Blank or `0` uses the engine default. llama.cpp (1–64, default automatic) shares the context across slots. Strata (Inkling 1–64, Qwen4 1–8, default 1) takes the context size per request. Requests wait when all slots are busy. |
 | Tensor split | For a model that spans GPUs, the share of its layers on each GPU, such as `3,2`. Empty lets Sibyl split by the memory that each GPU has left after the embedding models. |
-| KV cache | The precision of the context memory. `q8_0` halves its size with little loss. A type that you choose here is kept, and an automatic context fits around it. |
+| KV cache | The precision of the context memory. In llama.cpp, `q8_0` roughly halves its size and an automatic context fits around the selected types. Strata has one setting for both keys and values. |
 | Speculative decoding | Speeds up generation with a small draft model or with n-gram lookup. |
 | Experts in system RAM | Mixture of Experts models only. See [Mixture of Experts models](#mixture-of-experts-models). |
 | Expert GPU cache | Mixture of Experts models only. See [Mixture of Experts models](#mixture-of-experts-models). |
+
+For **Strata** on AMD, choose the KV cache on the model. Stacks inherit that choice. Inkling supports automatic, `fp16` and `fp8`. Qwen4 defaults to `int8`. Choose `fp16` for 16-bit keys and values, `k8v4` for 8-bit keys and 4-bit values, or `q4_0` for 4-bit keys and values. Lower precision can free memory at the cost of accuracy. It does not raise the configured context size.
+
+Changing the cache format makes stacks that use the model unavailable until you [measure the model again](#measure-a-models-memory). The measurement stops running models. Sibyl restores stacks that fit when the measurement finishes. Qwen4 also needs a new measurement after the move from the old engine.
 
 ### Context size
 
@@ -350,7 +354,7 @@ On the AMD variant, the Strata engine runs the `.strata` packs of `strata-engine
 Qwen4-35B-A3B is a Mixture of Experts model with a 20B n-gram embedding table, which the GGUF files keep in a second file. Sibyl runs it in two ways:
 
 - llama.cpp b13082 or later runs the GGUF files, such as `Q8_0` from `unsloth/Qwen4-35B-A3B-GGUF`. The model can span the GPUs. Older llama.cpp releases stop with `unknown pre-tokenizer type: 'qwen4'`.
-- On the AMD variant, the Strata engine runs a pack from `strata-engine/Qwen4-35B-A3B-Strata`. It runs on one GPU only.
+- On the AMD variant, the Strata engine runs a pack from `strata-engine/Qwen4-35B-A3B-Strata` on one GPU. The first load prepares the model locally and needs several GB of cache space plus 5 GB of free space. It leaves the original weights in place. Later loads, including changes to the KV cache format, reuse the conversion.
 
 The second file holds the n-gram table, and llama.cpp keeps it in system RAM. The download picker rates `Q8_0` as "fits in VRAM" on two 24 GB GPUs, because 37.7 GB of its weights go to the GPUs.
 
@@ -360,7 +364,7 @@ On the test host, at temperature 0 with reasoning off:
 |---|---|---|---|
 | llama.cpp b13082 Vulkan, `Q8_0` | 2 | 2,255 tokens per second | 76.5 to 77.4 tokens per second |
 | llama.cpp b13082 HIP, `Q8_0` | 2 | 4,235 tokens per second (4,148 tokens) | 63.6 tokens per second |
-| Strata, `Balanced` with MTP | 1 | 2,114 tokens per second | 90.1 to 106.0 tokens per second |
+| Strata (previous engine), `Balanced` with MTP | 1 | 2,114 tokens per second | 90.1 to 106.0 tokens per second |
 
 The benchmark on the same host gave Vulkan 3,278 prompt and 87.7 generated tokens per second, and HIP 2,332 and 64.9. On the AMD variant, set the model's Backend to `vulkan` to run the `Q8_0` file on the Vulkan build. The Strata models stay on HIP.
 

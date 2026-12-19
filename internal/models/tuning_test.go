@@ -26,6 +26,13 @@ func TestTuningValidate(t *testing.T) {
 		{"draft_min above draft_max", Settings{Speculative: Speculative{Types: []string{"ngram-mod"}, DraftMax: i(4), DraftMin: i(8)}}, true},
 		{"kv q8_0", Settings{KVCache: KVCache{TypeK: "q8_0", TypeV: "q8_0"}}, false},
 		{"kv unknown", Settings{KVCache: KVCache{TypeK: "q3_x"}}, true},
+		{"strata int8", Settings{StrataKV: "int8"}, false},
+		{"strata fp16", Settings{StrataKV: "fp16"}, false},
+		{"strata fp8", Settings{StrataKV: "fp8"}, false},
+		{"strata k8v4", Settings{StrataKV: "k8v4"}, false},
+		{"strata q4_0", Settings{StrataKV: "q4_0"}, false},
+		{"strata unknown", Settings{StrataKV: "f16"}, true},
+		{"strata shell input", Settings{StrataKV: "int8 --port 1"}, true},
 		{"raw temp blocked", Settings{Args: []string{"--temp", "0.5"}}, true},
 		{"raw spec-type blocked", Settings{Args: []string{"--spec-type=ngram-mod"}}, true},
 		{"raw ctx blocked", Settings{Args: []string{"-c", "4096"}}, true},
@@ -94,5 +101,31 @@ func TestSpeculativeRollback(t *testing.T) {
 		if got := tc.s.Rollback(); got != tc.want {
 			t.Errorf("%+v: rollback %d, want %d", tc.s, got, tc.want)
 		}
+	}
+}
+
+func TestStrataKVFamilies(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		model Model
+		types []string
+	}{
+		{"qwen4", Model{Engine: EngineStrata, Family: StrataQwen4}, []string{"int8", "fp16", "k8v4", "q4_0"}},
+		{"inkling", Model{Engine: EngineStrata, Family: StrataInkling}, []string{"fp16", "fp8"}},
+		{"unknown family", Model{Engine: EngineStrata, Family: "unknown"}, nil},
+		{"llama.cpp", Model{Family: StrataQwen4}, nil},
+		{"edge0", Model{Engine: EngineEdge0}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.model.StrataKVTypes(); !slices.Equal(got, tc.types) {
+				t.Fatalf("cache formats = %v, want %v", got, tc.types)
+			}
+			for _, kv := range []string{"", "int8", "fp16", "fp8", "k8v4", "q4_0", "f16", "unknown"} {
+				wantErr := kv != "" && !slices.Contains(tc.types, kv)
+				if err := tc.model.CheckStrataKV(kv); (err != nil) != wantErr {
+					t.Errorf("cache %q: err = %v, wantErr %v", kv, err, wantErr)
+				}
+			}
+		})
 	}
 }

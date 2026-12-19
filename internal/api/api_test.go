@@ -493,11 +493,11 @@ func TestStrataModel(t *testing.T) {
 	const id = "qwen4-35b-a3b-balanced"
 
 	f.do(t, "PUT", "/hardware", `{"backend":"hip","gpus":[1,0],"layout":"span"}`, true)
-	if code, b := f.do(t, "PUT", "/models/"+id, `{"layout":"gpu:1","ctx_size":65536,"parallel":8}`, true); code != http.StatusOK {
+	if code, b := f.do(t, "PUT", "/models/"+id, `{"layout":"gpu:1","ctx_size":65536,"parallel":8,"strata_kv":"k8v4"}`, true); code != http.StatusOK {
 		t.Fatalf("PUT settings = %d %v", code, b)
 	}
 	cfg, _ := os.ReadFile(filepath.Join(f.paths.Config, "llama-swap", "config.yaml"))
-	want := "/opt/strata/launch.py --pack /models/Qwen4-35B-A3B-Balanced/Qwen4-35B-A3B-Balanced.strata --family qwen4 --alias " + id + " --gpus 1 --context 65536 --port ${PORT} --parallel 8"
+	want := "/opt/strata/launch.py --pack /models/Qwen4-35B-A3B-Balanced/Qwen4-35B-A3B-Balanced.strata --family qwen4 --alias " + id + " --gpus 1 --context 65536 --port ${PORT} --parallel 8 --kv k8v4"
 	if !strings.Contains(string(cfg), want) {
 		t.Errorf("config lacks %q:\n%s", want, cfg)
 	}
@@ -513,7 +513,7 @@ func TestStrataModel(t *testing.T) {
 		t.Errorf("Strata context should not be divided by slots: %+v", local)
 	}
 	code, raw := f.doRaw(t, "GET", "/models")
-	if code != http.StatusOK || !strings.Contains(string(raw), `"engine":"strata"`) || !strings.Contains(string(raw), `"family":"qwen4"`) {
+	if code != http.StatusOK || !strings.Contains(string(raw), `"engine":"strata"`) || !strings.Contains(string(raw), `"family":"qwen4"`) || !strings.Contains(string(raw), `"strata_kv":"k8v4"`) {
 		t.Errorf("GET /models = %d %s", code, raw)
 	}
 	for _, c := range []struct{ method, path, body string }{
@@ -521,6 +521,9 @@ func TestStrataModel(t *testing.T) {
 		{"PUT", "/models/" + id, `{"parallel":9}`},
 		{"PUT", "/models/" + id, `{"sampling":{"top_k":65}}`},
 		{"PUT", "/models/" + id, `{"backend":"vulkan"}`},
+		{"PUT", "/models/" + id, `{"strata_kv":"fp8"}`},
+		{"PUT", "/models/" + id, `{"strata_kv":"unknown"}`},
+		{"PUT", "/models/chat-14b", `{"strata_kv":"int8"}`},
 		{"POST", "/models/" + id + "/benchmark", ""},
 		{"POST", "/models/" + id + "/optimize", `{"profile":"single"}`},
 	} {
@@ -569,6 +572,7 @@ func TestEdge0Model(t *testing.T) {
 		{"PUT", "/models/" + id, `{"embedding":true}`},
 		{"PUT", "/models/" + id, `{"parallel":1}`},
 		{"PUT", "/models/" + id, `{"backend":"vulkan"}`},
+		{"PUT", "/models/" + id, `{"strata_kv":"fp16"}`},
 		{"POST", "/models/" + id + "/benchmark", ""},
 		{"POST", "/models/" + id + "/optimize", `{"profile":"single"}`},
 	} {
@@ -611,5 +615,38 @@ func TestModelBackend(t *testing.T) {
 	f.do(t, "PUT", "/hardware", `{"backend":"vulkan","gpus":[1,0],"layout":"span"}`, true)
 	if code, b := f.do(t, "PUT", "/models/big", `{"backend":"hip"}`, true); code != http.StatusUnprocessableEntity {
 		t.Errorf("PUT hip on the vulkan image = %d %v, want 422", code, b)
+	}
+}
+
+func TestInklingStrataKV(t *testing.T) {
+	f := newFixture(t)
+	const id = "inkling-2-mini-sq-20"
+	write(t, filepath.Join(f.paths.Models, id, "Inkling-2-Mini-SQ-20.strata"), "pack")
+	for _, kv := range []string{"", "fp16", "fp8"} {
+		body := `{"strata_kv":"` + kv + `"}`
+		if code, out := f.putBytes(t, "/models/"+id, []byte(body)); code != http.StatusOK {
+			t.Fatalf("Inkling cache %s = %d %s", kv, code, out)
+		}
+		cfg, err := os.ReadFile(f.paths.llamaSwapFile())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if kv == "" {
+			if strings.Contains(string(cfg), " --kv ") {
+				t.Errorf("automatic Inkling cache was overridden: %s", cfg)
+			}
+		} else {
+			checkSlotCommands(t, f, map[string]string{id: "--kv " + kv})
+		}
+	}
+	for _, kv := range []string{"int8", "k8v4", "q4_0", "unknown"} {
+		if code, out := f.putBytes(t, "/models/"+id, []byte(`{"strata_kv":"`+kv+`"}`)); code != http.StatusUnprocessableEntity ||
+			!strings.Contains(out, "strata_kv") {
+			t.Errorf("unsupported Inkling cache %s = %d %s", kv, code, out)
+		}
+	}
+	st, err := models.LoadSettings(f.paths.settingsFile())
+	if err != nil || st[id].StrataKV != "fp8" {
+		t.Errorf("invalid cache change replaced saved settings: %+v, %v", st[id], err)
 	}
 }

@@ -640,8 +640,8 @@ func TestModelAndHostChanges(t *testing.T) {
 		t.Errorf("settings %v", b)
 	}
 	w = h.do("POST", "/console/models/edit", url.Values{"id": {"qwen"}, "temperature": {"warm"}}, true)
-	if loc := w.Header().Get("Location"); !strings.Contains(loc, "models/edit?id=qwen&error=") {
-		t.Errorf("bad value %q", loc)
+	if w.Code != http.StatusUnprocessableEntity || !strings.Contains(w.Body.String(), `value="warm"`) || !strings.Contains(w.Body.String(), `role="alert"`) {
+		t.Errorf("bad value did not keep the draft and show its error: %d %s", w.Code, w.Body)
 	}
 
 	h.do("POST", "/console/hardware", url.Values{"gpus": {"0", "1"}, "backend": {"vulkan"}, "layout": {"pin"}}, true)

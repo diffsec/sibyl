@@ -32,6 +32,9 @@ type Measurement struct {
 	ImageTag string    `json:"image_tag"`
 	Measured time.Time `json:"measured"`
 	Parallel int       `json:"parallel,omitempty"`
+	// StrataKV is the measured native cache format. Empty is automatic for
+	// Inkling, but unrecorded for Qwen4, whose default is now int8.
+	StrataKV string `json:"strata_kv,omitempty"`
 	// Contexts are the context sizes that the model ran with. Bytes[i][g]
 	// is the VRAM that it used on detected GPU g at Contexts[i]: the peak
 	// while it answered one request, less the GPU's use before it loaded.
@@ -101,6 +104,16 @@ func (s *Server) readMeasurement(id string) *Measurement {
 	}
 	m.Stale = m.ImageTag != s.ImageTag
 	return &m
+}
+
+func strataKVFormat(m models.Model, st models.Settings) string {
+	if m.Engine != models.EngineStrata {
+		return ""
+	}
+	if st.StrataKV == "" && m.Family == models.StrataQwen4 {
+		return "int8"
+	}
+	return st.StrataKV
 }
 
 // measureContexts returns the contexts that model m is measured at: its own
@@ -225,6 +238,7 @@ func (s *Server) runMeasure(m models.Model, contexts []int) MeasureJob {
 		return fail(fmt.Errorf("set the context: %w", err))
 	}
 	res.Parallel = orig.Parallel
+	res.StrataKV = strataKVFormat(m, orig)
 	var merr error
 	for i, c := range contexts {
 		s.measures.set(m.ID, MeasureJob{Status: "running", Step: fmt.Sprintf("context %d (%d of %d)", c, i+1, len(contexts))})
@@ -263,6 +277,14 @@ func (s *Server) runMeasure(m models.Model, contexts []int) MeasureJob {
 	}
 	if err := hardware.WriteFileAtomic(s.Paths.measureFile(m.ID), append(body, '\n'), 0o640); err != nil {
 		return fail(err)
+	}
+	// A stack disabled by an incompatible old measurement can run again
+	// only after this result is saved. Keep the standalone model measurable.
+	s.mu.Lock()
+	_, err = s.Apply()
+	s.mu.Unlock()
+	if err != nil {
+		return fail(fmt.Errorf("apply the memory measurement: %w", err))
 	}
 	return MeasureJob{Status: "done", Measurement: &res}
 }

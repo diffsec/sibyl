@@ -72,6 +72,7 @@ qwen3-32b-q4_k_m:
 | `backend` | string | `hip`, `vulkan` or `cuda`, as the running image holds them | The `llama-server` build | The llama.cpp backend of this model. Empty uses the hardware backend. The HIP image also holds a Vulkan build, so a model there can use `hip` or `vulkan`. The other images hold one build. The Edge0 and Strata engines run on `hip` only. |
 | `kv_cache.type_k` | string | `f32`, `f16`, `bf16`, `q8_0`, `q4_0`, `q4_1`, `iq4_nl`, `q5_0`, `q5_1` | `--cache-type-k` | The K cache type. |
 | `kv_cache.type_v` | string | same as `type_k` | `--cache-type-v` | The V cache type. |
+| `strata_kv` | string | Qwen4: `int8`, `fp16`, `k8v4`, `q4_0`; Inkling: `fp16`, `fp8` | `--kv` | Strata only. Omit for `int8` on Qwen4 or automatic on Inkling. Stacks inherit the model's format. Use this instead of the llama.cpp `kv_cache` fields. |
 | `speculative.types` | list of strings | `none`, `draft-simple`, `draft-eagle3`, `draft-mtp`, `draft-dflash`, `draft-dspark`, `ngram-simple`, `ngram-map-k`, `ngram-map-k4v`, `ngram-mod`, `ngram-cache` | `--spec-type` | The speculative decoding types, tried in order. |
 | `speculative.draft_model` | string | the ID of another installed model | `--spec-draft-model` | Required for `draft-simple`, `draft-eagle3`, `draft-dflash` and `draft-dspark`. Not allowed without one of them. |
 | `speculative.draft_max` | integer | 1 to 64 | `--spec-draft-n-max` | The most draft tokens. |
