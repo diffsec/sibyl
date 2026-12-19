@@ -247,9 +247,9 @@ The stack name and the voice names use 1 to 32 lowercase letters, digits and das
 
 The fit runs in three steps:
 
-1. The embedding models keep their memory.
+1. The embedding models keep their memory. For NemoChonk, the fit also reserves the measured chat peak on its GPU before placing voices.
 2. Each voice member goes to the GPU with the most free memory. Its memory is its measurement (`POST /models/{id}/measure`), or else twice its files and 1 GiB.
-3. The chat model fits in what is left. A GGUF model gets the context fit, as when it runs alone. A Strata or Edge0 model needs a measurement. Strata checks the KV cache format. Qwen4 and NemoChonk require a matching context, slot count, GPU and vision setting. Only Qwen4 reports a measured expert cache size that the fit can shrink.
+3. Other chat models fit in what is left. A GGUF model gets the context fit, as when it runs alone. A Strata or Edge0 model needs a measurement. Strata checks the KV cache format. Qwen4 and NemoChonk require a matching context, slot count, GPU and vision setting. Only Qwen4 reports a measured expert cache size that the fit can shrink.
 
 The fit leaves 512 MiB free on each GPU. A stack fit has the fields `name`, `stack`, `members` (each with `entry`, `model`, `role`, `voice`, `speaker`, `parallel`, `slots`, `gpus`, `bytes` and `measured`), `gpus` (each with `index`, `total_bytes`, `embedding_bytes`, `voice_bytes` and `chat_bytes`), `chat_ctx`, `fits`, `error` and `notes`. `parallel` is the optional override; `slots` includes inheritance (0 for an engine-selected count). These are settings, not live occupancy. `chat_ctx` is per request. Notes flag missing measurements, a different image or slot count, and the extra memory concurrent Strata requests can use.
 

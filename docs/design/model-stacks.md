@@ -117,9 +117,9 @@ A speech model has no chat template and no context fit of its own. Its context i
 
 The fit of a stack runs in three steps:
 
-1. It reserves the embedding models on their GPUs, as today.
-2. It reserves each voice member on its GPU. A voice member is pinned to one GPU, never spanned. The System API puts each one on the GPU with the most free memory after step 1.
-3. It fits the chat model in the memory that is left, with the existing per-GPU split (`effective` in `internal/api/api.go`).
+1. It reserves the embedding models on their GPUs. For NemoChonk, it also reserves the measured chat peak on the selected GPU because the engine reports no reclaimable cache size.
+2. It places each voice on the GPU with the most remaining memory. A voice never spans GPUs.
+3. It fits other chat models in the memory that is left, with the existing per-GPU split (`effective` in `internal/api/api.go`). Reservation order does not change load order: NemoChonk still starts after the companions.
 
 The reservation of a voice member is its measured memory when a measurement exists (see [Measurement](#measurement)). Otherwise it is twice the size of its files, and 1 GiB (`voiceEstimate` in `internal/api/stacks.go`). The file sizes miss the compute buffers of the audio decoders: VoxCPM2 used 2.1 times its files at 4,096 tokens, Chatterbox Turbo 2.8 times, and Fish Audio S2 Pro 1.5 times.
 
