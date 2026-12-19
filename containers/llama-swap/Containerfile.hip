@@ -144,6 +144,10 @@ RUN set -eu; \
     test -x /out/opt/strata/nemochonk/strata-nemochonk; \
     test -f /out/opt/strata/terminal/serve/server.py
 
+COPY strata-ncx-vision.patch /dl/
+RUN apt-get update && apt-get install -y --no-install-recommends patch \
+    && patch --batch --fuzz=0 -p1 -d /out/opt/strata < /dl/strata-ncx-vision.patch
+
 # The Vulkan build of llama-server. It builds on the same Ubuntu release as
 # the final stage, so that it links against the final stage's libraries.
 FROM docker.io/ubuntu:26.04 AS vulkan-build
@@ -216,6 +220,9 @@ RUN python3 -m venv /opt/strata/venv \
        "import sys; sys.path.insert(0, '/opt/strata/terminal'); import setup; from serve import server; \
         from strata_control import qwen4_family as f, nemochonk_fit as n; from _paths import add_gguf_py; add_gguf_py(); import gguf; \
         from tools import nemochonk_tokenizer; \
+        from serve.nemochonk_kind import expand_images; from PIL import Image; import tempfile; \
+        pic = tempfile.NamedTemporaryFile(suffix='.png'); Image.new('RGB', (56, 29)).save(pic.name); \
+        assert expand_images([1, 10, 2], [pic.name]) == [1, 10, 10, 12, 10, 10, 13, 2]; \
         assert n.PACK_ENGINE_FLAGS['vision'] == '--vision'; \
         assert f.engine_has('hip_linux_kv_grow'); assert all((setup.ROOT / p).is_file() for p in f.MAIN_TOOLS.values())" \
     && LD_LIBRARY_PATH=/opt/strata/inkling /opt/strata/inkling/strata-inkling --help \
