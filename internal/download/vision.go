@@ -22,6 +22,8 @@ func (m *Manager) AddVision(ctx context.Context, model models.Model, repo, revis
 			repo = "strata-engine/Inkling-2-Mini-Strata"
 		case models.StrataQwen4:
 			repo = "strata-engine/Qwen4-35B-A3B-Strata"
+		case models.StrataNemoChonk:
+			repo = "strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata"
 		}
 	}
 	if !hf.ValidRepo(repo) {

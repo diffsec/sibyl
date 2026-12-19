@@ -14,6 +14,8 @@ func StrataVisionFiles(family string) []string {
 		return []string{"Inkling-2-Mini-Vision-v2.strata", "Inkling-2-Mini-Vision.strata"}
 	case StrataQwen4:
 		return []string{"Qwen4-35B-A3B-Vision.strata"}
+	case StrataNemoChonk:
+		return []string{"NemoChonk-Nano-95B-A7B-Vision.strata"}
 	default:
 		return nil
 	}
@@ -36,8 +38,9 @@ func (m Model) VisionEnabled(s Settings) bool {
 
 // VisionWeights is the extra GPU weight budget, separate from the language
 // model's tensor index and from any experts offloaded to the CPU.
+// NCX's image reader runs on the CPU and is budgeted separately in system RAM.
 func (m Model) VisionWeights(s Settings) int64 {
-	if m.VisionEnabled(s) {
+	if m.Family != StrataNemoChonk && m.VisionEnabled(s) {
 		return VisionBudget(m.Family, m.VisionSize)
 	}
 	return 0
@@ -63,7 +66,7 @@ func VisionBudget(family string, size int64) int64 {
 	switch family {
 	case StrataInkling:
 		return max(size, 1332<<20)
-	case StrataQwen4:
+	case StrataQwen4, StrataNemoChonk:
 		return max(size, 1229<<20)
 	default:
 		return size

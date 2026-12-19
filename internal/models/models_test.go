@@ -196,16 +196,24 @@ func TestScanEdge0Folder(t *testing.T) {
 
 func TestStrataFamily(t *testing.T) {
 	for name, want := range map[string]string{
-		"Inkling-2-Mini-SQ-20.strata":    StrataInkling,
-		"Inkling-2-Mini-Vision.strata":   "",
-		"Qwen4-35B-A3B-Balanced.strata":  StrataQwen4,
-		"Qwen4-35B-A3B-Compact.strata":   StrataQwen4,
-		"Qwen4-35B-A3B-MTP.strata":       "",
-		"Qwen4-35B-A3B-MTP-ptq-1.strata": "",
-		"Qwen4-35B-A3B-Vision.strata":    "",
-		"Qwen4-35B-A3B-PLE-Q4.gguf":      "",
-		"Hy4-Flash-SQ-64.strata":         "",
-		"Inkling-2-Mini-SQ-.strata":      "",
+		"Inkling-2-Mini-SQ-20.strata":                 StrataInkling,
+		"Inkling-2-Mini-Vision.strata":                "",
+		"Qwen4-35B-A3B-Balanced.strata":               StrataQwen4,
+		"Qwen4-35B-A3B-Compact.strata":                StrataQwen4,
+		"Qwen4-35B-A3B-MTP.strata":                    "",
+		"Qwen4-35B-A3B-MTP-ptq-1.strata":              "",
+		"Qwen4-35B-A3B-Vision.strata":                 "",
+		"Qwen4-35B-A3B-PLE-Q4.gguf":                   "",
+		"Hy4-Flash-SQ-64.strata":                      "",
+		"Inkling-2-Mini-SQ-.strata":                   "",
+		"NemoChonk-Nano-95B-A7B-Compact.strata":       StrataNemoChonk,
+		"NemoChonk-Nano-95B-A7B-Ultra.strata":         StrataNemoChonk,
+		"NemoChonk-Nano-95B-A7B-Vision.strata":        "",
+		"NemoChonk-Nano-95B-A7B-DMTP5.strata":         "",
+		"NemoChonk-Nano-95B-A7B-Draft.strata":         "",
+		"NemoChonk-Nano-95B-A7B-Other.strata":         "",
+		"NemoChonk-Nano-95B-A7B-Compact-extra.strata": "",
+		"NemoChonk-Nano-95B-A7B-Compact.STRATA":       "",
 	} {
 		if got := StrataFamily(name); got != want {
 			t.Errorf("StrataFamily(%q) = %q, want %q", name, got, want)

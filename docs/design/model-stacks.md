@@ -144,7 +144,7 @@ Strata packs have no `meta` and no `fit` (`docs/reference/system-api.md`). The a
 3. It sends one request of the model's kind and samples the VRAM every 100 ms: a short chat completion, a speech request of about 7 s of audio, or a transcription of a 2 s tone.
 4. It records the peak less the first reading, for each GPU.
 
-Qwen4 and voice models run once at their own context. Other chat models run at 4,096 and 16,384 tokens, or at their native context when that is smaller. Afterwards the model's `ctx_size` setting comes back, and llama-swap unloads the model.
+Qwen4, NemoChonk and voice models run once at their own context. NemoChonk reports expert counts but no reclaimable byte count, so its fit keeps the measured peak. Other chat models run at 4,096 and 16,384 tokens, or at their native context when that is smaller. Afterwards the model's `ctx_size` setting comes back, and llama-swap unloads the model.
 
 The result is `/var/lib/sibyl/config/measurements/<id>.json`, not `models.yaml`, because `PUT /models/{id}` replaces the whole settings entry of a model:
 
@@ -186,7 +186,7 @@ A stack whose fit fails, or that loses a member, gets no entries and no set. The
 The matrix router loads a model when a request names it. A stack must load all of its members, so that the first spoken reply does not wait for a load.
 
 - `POST /stacks/{name}/load` loads every member, through the same llama-swap path as `POST /models/{id}/load`.
-- For Qwen4, both the load route and the first routed request wait for embedding and voice models to be ready before starting chat. Otherwise the router loads the other members in the background.
+- For Qwen4 and NemoChonk, both the load route and the first routed request wait for embedding and voice models to be ready before starting chat. Otherwise the router loads the other members in the background.
 
 ## Router
 

@@ -2,8 +2,8 @@
 """Start Strata's server for one .strata pack.
 
 llama-swap runs this as the command of a Strata model. Qwen4 needs a
-one-time conversion in the persistent cache. The work directory holds
-only the per-instance configuration, Inkling tokenizer and engine log.
+one-time conversion in the persistent cache, as does NemoChonk's tokenizer.
+The work directory holds the per-instance configuration and engine log.
 """
 import argparse
 import fcntl
@@ -26,6 +26,8 @@ FAMILIES = {
                 "kv": ("fp16", "fp8")},
     "qwen4": {"dir": "q4-lite", "exe": "strata", "arch": "qwen4exp_q4_lite",
               "kv": ("int8", "fp16", "k8v4", "q4_0")},
+    "nemochonk": {"dir": "nemochonk", "exe": "strata-nemochonk", "arch": "nemochonk",
+                  "kv": ()},
 }
 # The PLE tables of Qwen4-35B-A3B, in the order of choice. The same list is
 # in internal/models (StrataPLEFiles).
@@ -34,6 +36,7 @@ QWEN4_MTP = "Qwen4-35B-A3B-MTP.strata"
 # Keep room beyond the model for concurrent voice and embedding work. This
 # is the main engine's native reserve, not the retired lite-engine flag.
 QWEN4_VRAM_RESERVE_MIB = 1536
+NEMOCHONK_VRAM_RESERVE_MIB = 1536
 # The engine keeps the PLE table in system RAM, plus about this much.
 RAM_OVERHEAD = 2 << 30
 
@@ -70,8 +73,10 @@ def configure(opt, gpus, work):
     family, pack, parallel = opt.family, opt.pack, opt.parallel
     fam = FAMILIES[family]
     if opt.kv and opt.kv not in fam["kv"]:
+        if not fam["kv"]:
+            raise SystemExit("strata: %s chooses its KV cache automatically; omit --kv" % family)
         raise SystemExit("strata: --kv for %s must be one of %s" % (family, ", ".join(fam["kv"])))
-    max_parallel = 64 if family == "inkling" else 8
+    max_parallel = 64 if family == "inkling" else 1 if family == "nemochonk" else 8
     if parallel < 0 or parallel > max_parallel:
         raise SystemExit("strata: --parallel for %s must be 0 (default) or between 1 and %d"
                          % (family, max_parallel))
@@ -119,9 +124,65 @@ def configure(opt, gpus, work):
             cfg["args"] += ["--kv", opt.kv]
         if vision:
             cfg["args"] += ["--vision", vision]
-    else:
+    elif family == "qwen4":
         configure_qwen4(cfg, opt, Path(ple))
+    else:
+        configure_nemochonk(cfg, opt)
     return cfg
+
+
+def configure_nemochonk(cfg, opt):
+    from strata_control import nemochonk_family as nc
+
+    if not 4096 <= opt.context <= nc.MAX_CONTEXT:
+        raise SystemExit("strata: --context for nemochonk must be between 4096 and %d" % nc.MAX_CONTEXT)
+    pack = Path(opt.pack).absolute()
+    cache = Path(opt.cache) / hashlib.sha256(os.fsencode(pack)).hexdigest()
+    tokenizer = cache / nc.SERVE_TOKENIZER_DIR
+    cfg["tokenizer"] = str(tokenizer)
+    cfg["parallel"] = 1
+    cfg["args"] = ["--model", str(pack), "--ctx", str(opt.context),
+                   "--vram-reserve-mib", str(NEMOCHONK_VRAM_RESERVE_MIB)]
+    # Use the native reserve against live free VRAM, not the server's
+    # vram_reserve_mib key (which becomes a cap based on total card memory).
+    # No peer flags: the shipped HIP NCX peer implementation is a stub.
+    cfg[nc.RESOURCE_PROFILE_KEY] = "work"
+    cfg["env"] = {"NCX_RAM_KEEP_GIB": str(nc.RAM_KEEP_MAX_GIB)}
+    cfg["drafting"] = "off"
+    if opt.vision:
+        cfg[nc.VISION_CONFIG_KEY] = opt.vision
+        cfg[nc.VISION_DEVICE_KEY] = "cpu"
+        # Leave space for widened CPU weights and image buffers before
+        # serve computes the expert-pinning budget from available host RAM.
+        cfg[nc.VISION_RAM_KEY] = (2 * os.path.getsize(opt.vision) + RAM_OVERHEAD) / (1 << 30)
+    if not opt.print_config:
+        prepare_nemochonk(cache, tokenizer, pack)
+
+
+def prepare_nemochonk(cache, tokenizer, pack):
+    """Convert the model's tokenizer offline, never writing beside the pack."""
+    from tools import nemochonk_tokenizer as tok
+
+    source = pack.parent / "tokenizer"
+    files = [source / "tokenizer.json", source / "chat_template.jinja"]
+    for path in files:
+        if not path.is_file():
+            raise SystemExit("strata: %s needs %s" % (pack, path))
+    files.append(Path(tok.__file__))
+    cache.mkdir(parents=True, exist_ok=True)
+    with (cache / "prepare.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        stamp = cache / "tokenizer-inputs.json"
+        inputs = json.dumps([source_key(p) for p in files])
+        outputs = ("vocab.json", "merges.txt", "token_type.json", "tokenizer.json", "chat_template.jinja")
+        if (stamp.is_file() and stamp.read_text() == inputs
+                and all((tokenizer / name).is_file() for name in outputs)):
+            return
+        stamp.unlink(missing_ok=True)
+        if tokenizer.exists():
+            shutil.rmtree(tokenizer)
+        tok.convert_files(files[0], files[1], tokenizer)
+        stamp.write_text(inputs)
 
 
 def configure_qwen4(cfg, opt, ple):
@@ -224,7 +285,7 @@ def main():
     ap.add_argument("--gpus", required=True, help="GPU numbers as HIP numbers them here, such as 0 or 0,1")
     ap.add_argument("--context", required=True, type=int)
     ap.add_argument("--kv", help="KV cache format; omit for the family default")
-    ap.add_argument("--parallel", type=int, default=0, help="concurrent requests: 0 uses the server default (1); Inkling supports 1..64 and Qwen4 1..8")
+    ap.add_argument("--parallel", type=int, default=0, help="concurrent requests: 0 uses the server default (1); Inkling supports 1..64, Qwen4 1..8, NemoChonk 1")
     # The same flags as llama-server, but the Strata server takes these
     # defaults in its sampling block, not on the native engine command line.
     sampling = ap.add_argument_group("sampling")
@@ -236,14 +297,14 @@ def main():
     sampling.add_argument("--presence-penalty", type=float)
     ap.add_argument("--port", required=True, type=int)
     ap.add_argument("--work", default="/tmp/strata", help="a writable directory for the configuration, the tokenizer and the engine log")
-    ap.add_argument("--cache", default="/app/.cache/strata", help="persistent Qwen4 conversion directory")
+    ap.add_argument("--cache", default="/app/.cache/strata", help="persistent conversion and tokenizer directory")
     ap.add_argument("--root", default=ROOT, help="the directory that holds the engines and the server")
     ap.add_argument("--print-config", action="store_true", help="print the configuration and stop")
     opt = ap.parse_args()
 
     server_dir = os.path.join(opt.root, "terminal")
     gpus = [int(g) for g in opt.gpus.split(",")]
-    if opt.family == "qwen4":
+    if opt.family in ("qwen4", "nemochonk"):
         gpus = gpus[:1]
         sys.path.insert(0, server_dir)
         os.environ["STRATA_COMPONENTS_DIR"] = os.path.join(opt.root, "components")

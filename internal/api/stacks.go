@@ -262,7 +262,7 @@ func (s *Server) fitStack(name string, st stacks.Stack, installed []models.Model
 		chatGPUs = append(chatGPUs, idx)
 	}
 	sort.Ints(chatGPUs)
-	if chat.Engine == models.EngineStrata && chat.Family == models.StrataQwen4 {
+	if singleCardCache(chat) {
 		for _, m := range installed {
 			if eff[m.ID].Embedding {
 				fit.preload = append(fit.preload, m.ID)
@@ -367,15 +367,32 @@ func (s *Server) stackChat(m models.Model, own models.Settings, minCtx int, hw h
 		}
 	}
 	st.CtxSize = cf.ctx
-	if m.Engine == models.EngineStrata && m.Family == models.StrataQwen4 {
+	if err := m.CheckStrataContext(cf.ctx); err != nil {
+		cf.err = err
+		return st, cf
+	}
+	if singleCardCache(m) {
 		used := hardware.ModelGPUs(st.Layout, false, hw, gpus)
-		// A spanning Qwen4 command uses only the first selected device.
+		// The HIP launcher maps a spanning layout to the first GPU.
 		if len(used) == 0 {
 			cf.err = fmt.Errorf("%s has no selected GPU", m.ID)
 			return st, cf
 		}
 		g := used[0]
 		peak := base[g.Index]
+		if m.Family == models.StrataNemoChonk {
+			// NCX reports expert counts but zero cache bytes. Keep the
+			// full peak; small changes on other GPUs are not placements.
+			if measCtx != cf.ctx || meas.Vision != m.VisionEnabled(st) || m.Slots(meas.Parallel) != 1 ||
+				peak == 0 || peak != slices.Max(meas.Bytes[len(meas.Bytes)-1]) {
+				cf.err = fmt.Errorf("%s needs a measurement on GPU %d at %d tokens with the same vision setting; measure it again", m.ID, g.Index, cf.ctx)
+			} else if free := int64(g.VRAMTotal) - held[g.Index]; free-peak < stackHeadroom {
+				cf.err = fmt.Errorf("%s needs %.1f GiB on GPU %d, and %.1f GiB is free before headroom", m.ID, gib(peak), g.Index, gib(free))
+			} else {
+				cf.perGPU = map[int]int64{g.Index: peak}
+			}
+			return st, cf
+		}
 		if measCtx != cf.ctx || m.Slots(meas.Parallel) != m.Slots(st.Parallel) ||
 			meas.Vision != m.VisionEnabled(st) || meas.ExpertCacheMiB <= 0 || meas.ExpertCacheMiB >= peak>>20 {
 			cf.err = fmt.Errorf("%s needs a matching expert cache measurement: set GPU %d, context %d, %d slots and the same vision setting on the model and measure it again",

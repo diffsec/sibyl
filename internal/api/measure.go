@@ -121,10 +121,14 @@ func strataKVFormat(m models.Model, st models.Settings) string {
 	return st.StrataKV
 }
 
-// Qwen4 trades expert slots for context, so two small peaks cannot give
+func singleCardCache(m models.Model) bool {
+	return m.Engine == models.EngineStrata && (m.Family == models.StrataQwen4 || m.Family == models.StrataNemoChonk)
+}
+
+// Qwen4 and NemoChonk trade expert slots for context, so two small peaks cannot give
 // a KV slope. Measure the actual configured context, as for voice models.
 func (s *Server) measureContexts(m models.Model, st models.Settings) []int {
-	if m.Engine == models.EngineStrata && m.Family == models.StrataQwen4 {
+	if singleCardCache(m) {
 		return []int{models.StrataContext(st.CtxSize)}
 	}
 	if m.Voice() {
@@ -246,6 +250,9 @@ func (s *Server) runMeasure(m models.Model, contexts []int) MeasureJob {
 	}
 	res.Parallel = orig.Parallel
 	res.StrataKV = strataKVFormat(m, orig)
+	if m.Family == models.StrataNemoChonk {
+		res.Vision = m.VisionEnabled(orig)
+	}
 	var merr error
 	for i, c := range contexts {
 		s.measures.set(m.ID, MeasureJob{Status: "running", Step: fmt.Sprintf("context %d (%d of %d)", c, i+1, len(contexts))})

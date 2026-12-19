@@ -134,6 +134,27 @@ func TestHFStrataVisionFit(t *testing.T) {
 	}
 }
 
+func TestNemoChonkFit(t *testing.T) {
+	const gib = 1 << 30
+	compact := hf.Variant{Name: "NemoChonk-Nano-95B-A7B-Compact", Size: 38 * gib, VisionSize: 2 * gib}
+	ultra := hf.Variant{Name: "NemoChonk-Nano-95B-A7B-Ultra", Size: 49 * gib, VisionSize: 2 * gib}
+	for _, tc := range []struct {
+		v          hf.Variant
+		first, ram int64
+		want       Fit
+	}{
+		{compact, 8, 64, FitNo},
+		{compact, 10, 32, FitSplit},
+		{compact, 24, 0, FitUnknown},
+		{ultra, 10, 32, FitNo},
+		{ultra, 24, 62, FitSplit},
+	} {
+		if got := nemoChonkFit(tc.v, tc.first*gib-kvReserve, tc.ram*gib); got != tc.want {
+			t.Errorf("%s on %d GiB GPU and %d GiB host = %s, want %s", tc.v.Name, tc.first, tc.ram, got, tc.want)
+		}
+	}
+}
+
 func TestQwenVisionFitNeedsOneCard(t *testing.T) {
 	f := newFixture(t)
 	const gib = 1 << 30

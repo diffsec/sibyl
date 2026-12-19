@@ -205,6 +205,15 @@ func (m Model) CheckSampling(s Sampling) error {
 	if m.Engine != EngineStrata {
 		return nil
 	}
+	if m.Family == StrataNemoChonk {
+		if s.RepeatPenalty != nil && *s.RepeatPenalty != 1 {
+			return errors.New("sampling.repeat_penalty: NemoChonk only supports 1 (disabled)")
+		}
+		if s.PresencePenalty != nil && *s.PresencePenalty != 0 {
+			return errors.New("sampling.presence_penalty: NemoChonk only supports 0 (disabled)")
+		}
+		return nil
+	}
 	if err := checkInt("sampling.top_k", s.TopK, 1, 64); err != nil {
 		return err
 	}
