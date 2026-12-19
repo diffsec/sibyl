@@ -50,8 +50,15 @@ func (v *fakeVRAM) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
 	case "/unload":
 		v.set(100, 200)
+	case "/upstream/qwen4-35b-a3b-balanced/metrics":
+		_, _ = w.Write([]byte(`{"engine":{"expert_cache_mib":4096,"max_context":12345,"kv":"fp16"}}`))
+		return
 	case "/v1/chat/completions":
-		v.set(100+1000+ctx*6, 200+500+ctx*4)
+		if strings.Contains(string(cfg), "--kv fp16") {
+			v.set(100+10<<30, 200)
+		} else {
+			v.set(100+1000+ctx*6, 200+500+ctx*4)
+		}
 		_, _ = w.Write([]byte(`{"timings":{"predicted_n":8,"predicted_ms":10}}`))
 		return
 	case "/v1/audio/speech":
@@ -208,7 +215,7 @@ func TestStackStrataKVMeasurement(t *testing.T) {
 	saveMeasurement := func(kv string) {
 		t.Helper()
 		m := Measurement{Model: id, ImageTag: f.server.ImageTag, StrataKV: kv,
-			Contexts: []int{32768}, Bytes: [][]int64{{1 << 30, 0}}}
+			Contexts: []int{32768}, Bytes: [][]int64{{8 << 30, 0}}, ExpertCacheMiB: 4096}
 		raw, err := json.Marshal(m)
 		if err != nil {
 			t.Fatal(err)
@@ -246,7 +253,8 @@ func TestStackStrataKVMeasurement(t *testing.T) {
 		t.Fatalf("remeasure stacked model = %d %s", code, raw)
 	}
 	job := waitMeasurement(t, f, id)
-	if job.Status != "done" || job.Measurement == nil || job.Measurement.StrataKV != "fp16" {
+	if job.Status != "done" || job.Measurement == nil || job.Measurement.StrataKV != "fp16" ||
+		job.Measurement.ExpertCacheMiB != 4096 || len(job.Measurement.Contexts) != 1 || job.Measurement.Contexts[0] != 12345 {
 		t.Fatalf("cache measurement = %+v", job)
 	}
 	settings, err := models.LoadSettings(f.paths.settingsFile())

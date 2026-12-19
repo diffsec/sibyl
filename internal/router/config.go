@@ -484,6 +484,9 @@ type LocalStack struct {
 	// Members are every entry of the stack, which the router loads
 	// together.
 	Members []string `json:"members"`
+	// Preload lists fixed entries, in load order, that must be ready
+	// before the elastic chat model may claim the remaining VRAM.
+	Preload []string `json:"preload,omitempty"`
 	// VoiceCloning lets a client send its own reference clip, when the
 	// client also allows it.
 	VoiceCloning bool `json:"voice_cloning,omitempty"`

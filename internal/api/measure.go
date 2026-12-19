@@ -11,6 +11,7 @@ import (
 	"math"
 	"mime/multipart"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -35,6 +36,10 @@ type Measurement struct {
 	// StrataKV is the measured native cache format. Empty is automatic for
 	// Inkling, but unrecorded for Qwen4, whose default is now int8.
 	StrataKV string `json:"strata_kv,omitempty"`
+	// Qwen4 fills spare VRAM with experts. Keep the observed peak intact
+	// and record the part that can shrink when companions load first.
+	ExpertCacheMiB int64 `json:"expert_cache_mib,omitempty"`
+	Vision         bool  `json:"vision,omitempty"`
 	// Contexts are the context sizes that the model ran with. Bytes[i][g]
 	// is the VRAM that it used on detected GPU g at Contexts[i]: the peak
 	// while it answered one request, less the GPU's use before it loaded.
@@ -116,10 +121,12 @@ func strataKVFormat(m models.Model, st models.Settings) string {
 	return st.StrataKV
 }
 
-// measureContexts returns the contexts that model m is measured at: its own
-// context for a voice model, and two contexts within its native context for
-// a chat model.
+// Qwen4 trades expert slots for context, so two small peaks cannot give
+// a KV slope. Measure the actual configured context, as for voice models.
 func (s *Server) measureContexts(m models.Model, st models.Settings) []int {
+	if m.Engine == models.EngineStrata && m.Family == models.StrataQwen4 {
+		return []int{models.StrataContext(st.CtxSize)}
+	}
 	if m.Voice() {
 		ctx := st.CtxSize
 		if ctx == 0 {
@@ -253,6 +260,9 @@ func (s *Server) runMeasure(m models.Model, contexts []int) MeasureJob {
 			break
 		}
 		res.Bytes = append(res.Bytes, used)
+		if m.Engine == models.EngineStrata && m.Family == models.StrataQwen4 {
+			merr = s.measureExperts(m, orig, &res)
+		}
 	}
 	if _, err := s.swapContext(m.ID, orig.CtxSize); err != nil {
 		s.Log.Error("restore the context after a measurement", "model", m.ID, "err", err)
@@ -315,6 +325,36 @@ func (s *Server) swapContext(id string, ctxSize int) (models.Settings, error) {
 	}
 	_, err = s.Apply()
 	return old, err
+}
+
+func (s *Server) measureExperts(m models.Model, st models.Settings, res *Measurement) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	raw, err := s.llamaSwapDo(ctx, http.MethodGet, "/upstream/"+url.PathEscape(m.ID)+"/metrics")
+	if err != nil {
+		return fmt.Errorf("read Strata expert cache: %w", err)
+	}
+	var metrics struct {
+		Engine struct {
+			Cache   int64  `json:"expert_cache_mib"`
+			Context int    `json:"max_context"`
+			Slots   int    `json:"batch_slots"`
+			KV      string `json:"kv"`
+			Images  bool   `json:"images"`
+		} `json:"engine"`
+	}
+	if err := json.Unmarshal(raw, &metrics); err != nil {
+		return fmt.Errorf("read Strata metrics: %w", err)
+	}
+	e := metrics.Engine
+	if e.Context != res.Contexts[0] || max(1, e.Slots) != m.Slots(st.Parallel) || e.KV != res.StrataKV || e.Images != m.VisionEnabled(st) {
+		return fmt.Errorf("%s: running Strata context, slots, KV or vision differ from the measurement settings", m.ID)
+	}
+	if e.Cache <= 0 || e.Cache >= slices.Max(res.Bytes[0])>>20 {
+		return fmt.Errorf("%s: missing or inconsistent Strata expert cache size", m.ID)
+	}
+	res.ExpertCacheMiB, res.Vision = e.Cache, e.Images
+	return nil
 }
 
 // measureOnce unloads llama-swap's models, reads the VRAM in use on each GPU,

@@ -123,7 +123,9 @@ The fit of a stack runs in three steps:
 
 The reservation of a voice member is its measured memory when a measurement exists (see [Measurement](#measurement)). Otherwise it is twice the size of its files, and 1 GiB (`voiceEstimate` in `internal/api/stacks.go`). The file sizes miss the compute buffers of the audio decoders: VoxCPM2 used 2.1 times its files at 4,096 tokens, Chatterbox Turbo 2.8 times, and Fish Audio S2 Pro 1.5 times.
 
-A GGUF chat model gets the context fit of `effective` with the voice members held on their GPUs. A Strata or Edge0 chat model has no estimate, so its measurement decides. Its context is its `ctx_size`, or else the larger of 32,768 tokens and `min_ctx`. The context beyond the measured one adds `bytes_per_token`, shared by the GPUs that the measurement used. The fit leaves 512 MiB free on each GPU.
+A GGUF chat model gets the context fit of `effective` with the voice members held on their GPUs. A Strata or Edge0 chat model needs a measurement. Where the engine has a fixed weight budget, the context beyond the measured one adds `bytes_per_token`, shared by the GPUs that the measurement used. The fit leaves 512 MiB free on each GPU.
+
+Strata Qwen4 uses spare GPU memory as an expert cache. Increasing the context can evict experts without changing the measured peak. Sibyl measures the configured context and records the engine's expert cache separately from that peak. The stack fit can reclaim only cache memory, keeping up to 1 GiB of the measured cache for prompt processing and allowing 1,536 MiB for the engine's reserve. The resulting reservation is an estimate, not a measurement of concurrent requests.
 
 On Sibyl on 2026-12-18, `inkling-2-mini-sq-20-abliterated` measured 7.7 GiB on GPU 0 and 10.8 GiB on GPU 1, at both 4,096 and 16,384 tokens. Its context costs 93 bytes per token, so the Strata engine allocates its cache when it starts.
 
@@ -142,7 +144,7 @@ Strata packs have no `meta` and no `fit` (`docs/reference/system-api.md`). The a
 3. It sends one request of the model's kind and samples the VRAM every 100 ms: a short chat completion, a speech request of about 7 s of audio, or a transcription of a 2 s tone.
 4. It records the peak less the first reading, for each GPU.
 
-A chat model runs at 4,096 and 16,384 tokens, or at its native context when that is smaller. A voice model runs once, at its own context. Afterwards the model's `ctx_size` setting comes back, and llama-swap unloads the model.
+Qwen4 and voice models run once at their own context. Other chat models run at 4,096 and 16,384 tokens, or at their native context when that is smaller. Afterwards the model's `ctx_size` setting comes back, and llama-swap unloads the model.
 
 The result is `/var/lib/sibyl/config/measurements/<id>.json`, not `models.yaml`, because `PUT /models/{id}` replaces the whole settings entry of a model:
 
@@ -158,7 +160,7 @@ The result is `/var/lib/sibyl/config/measurements/<id>.json`, not `models.yaml`,
 
 The numbers above show the shape only. They are not measured values. `bytes[i][g]` is the VRAM on detected GPU `g` at `contexts[i]`, and `bytes_per_token` is the growth over all GPUs. Other processes that use a GPU during the measurement, such as ComfyUI, add to the figure.
 
-A measurement is valid for one image tag, because a new engine build can change the memory. After an update, the fit uses the old figure with a warning until the owner runs the measurement again. A Strata stack needs a measurement for its model's KV cache format. A Qwen4 measurement from before the format was recorded cannot be used. Older Inkling measurements still apply to automatic precision.
+After an image update the fit uses the old figure with a warning until the owner measures again. A Strata stack needs a measurement for its model's KV cache format. For Qwen4, set the model to the stack's context, slots, GPU and vision settings before measuring. Older measurements without an expert cache size cannot establish a safe fit.
 
 The measurement stops the models that llama-swap runs, like the benchmark. The TUI (`m`) and the console (Measure memory) start it, and the console says so on the Models page. One measurement or drafter test runs at a time.
 
@@ -184,7 +186,7 @@ A stack whose fit fails, or that loses a member, gets no entries and no set. The
 The matrix router loads a model when a request names it. A stack must load all of its members, so that the first spoken reply does not wait for a load.
 
 - `POST /stacks/{name}/load` loads every member, through the same llama-swap path as `POST /models/{id}/load`.
-- A request can reach a stack member that is not loaded. The router then also asks llama-swap to load the other members in the background. The request does not wait for them.
+- For Qwen4, both the load route and the first routed request wait for embedding and voice models to be ready before starting chat. Otherwise the router loads the other members in the background.
 
 ## Router
 

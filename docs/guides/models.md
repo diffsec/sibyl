@@ -127,7 +127,7 @@ A stack runs a chat model and its voice models together under one name. A voice 
 
    If the members do not fit, the System API returns `422` with the reason, and keeps the old stack.
 
-5. Load the stack with `POST /system/stacks/hermes/load`. A request to a member that is not loaded also loads the other members in the background.
+5. Load the stack with `POST /system/stacks/hermes/load`. For Strata Qwen4, Sibyl loads embeddings and voice models before chat so the expert cache uses only the remaining space. A first request also waits for these loads. Other stacks load their remaining members in the background.
 
 A client then sends the stack name as `model`:
 
@@ -150,7 +150,7 @@ In **Stacks**, edit the stack and set **Parallel requests** separately for chat,
 
 Set a chat preset or individual sampling fields for this stack. A request's own value wins, then the stack's explicit value, then its preset, then the model's defaults. A temperature of `0` is a value, not an empty field. Clear the stack preset and the fields to go back to the model's defaults. Saving a stack does not edit the model or any other stack.
 
-Check the fit before saving. The minimum chat context is **per request**. With 4 explicit slots and a context size of 65,536, llama.cpp gives each request 16,384 tokens. Strata keeps 65,536 per request and can use more memory as slots fill. The memory measurement sends one request, not a full set of simultaneous requests. If the slot count differs from the measurement, the fit flags the estimate.
+Check the fit before saving. The minimum chat context is **per request**. With 4 explicit slots and a context size of 65,536, llama.cpp gives each request 16,384 tokens. Strata keeps 65,536 per request and can use more memory as slots fill. Measurement sends one request, not a full set of simultaneous requests. **For Strata Qwen4, set the model's context, slots, GPU, KV format and image input before measuring.** Measure again if you change them. For other models a different slot count flags the fit as an estimate.
 
 ## Download a gated or private model
 
@@ -373,7 +373,7 @@ The benchmark on the same host gave Vulkan 3,278 prompt and 87.7 generated token
 Sibyl estimates the GPU memory of a GGUF model from its file. It cannot estimate a Strata pack, or the audio buffers of a voice model. A measurement gives a figure for both.
 
 1. On the Models screen, select the model and press `m`. In the web console, choose Measure memory on the Models page.
-2. Wait. Sibyl unloads the running models and loads this model alone. A chat model loads twice, at 4,096 and 16,384 tokens of context. A voice model loads once.
+2. Wait. Sibyl unloads the running models and loads this model alone. Strata Qwen4 and voice models load once at their configured context. Other chat models load at 4,096 and 16,384 tokens or their smaller native limit.
 3. Read the result on the `Measured` line of the model's details, or at the top of its settings page in the web console.
 
 The result names the image that ran the model. After an update, the line says to measure again. Stop other GPU programs, such as ComfyUI, before you measure, because their memory counts too.

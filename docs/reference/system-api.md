@@ -152,7 +152,7 @@ A value that does not fit the variant or the detected GPUs returns `422`.
 | `GET /models/{id}/adapters?refresh=1` | None | The adapter search | Searches Hugging Face for GGUF LoRA adapters of the model and of the models that it was made from. A search is cached for 6 hours. `refresh=1` skips the cache. `422` for a drafter, an adapter, or an Edge0 or Strata model, `502` when Hugging Face fails. |
 | `POST /models/{id}/drafter-test` | The `speculative` settings to try | `202`, `{"status": "running"}` | Measures the model without and with the drafter, then restores the model's `speculative` settings. It unloads the running models. `409` while another test runs. |
 | `GET /models/{id}/drafter-test` | None | The drafter test | The progress or the result of the last drafter test. `404` if no test ran. |
-| `POST /models/{id}/measure` | None | `202`, `{"status": "running", "contexts": [...]}` | Loads the model alone through llama-swap at each context in `contexts`, and records the peak VRAM on each GPU while it answers one request. A chat model runs at 4,096 and 16,384 tokens, or at its native context when that is smaller. A voice model runs once at its own context. It unloads the running models, and it restores the model's `ctx_size`. `422` for a drafter, an adapter or an embedding model. `409` while a measurement or a drafter test runs. |
+| `POST /models/{id}/measure` | None | `202`, `{"status": "running", "contexts": [...]}` | Loads the model alone and records the peak VRAM on each GPU while it answers one request. Qwen4 Strata and voice models run once at their own context. Other chat models run at 4,096 and 16,384 tokens, or at their native context when smaller. It unloads the running models and restores `ctx_size`. `422` for a drafter, an adapter or an embedding model. `409` while a measurement or a drafter test runs. |
 | `GET /models/{id}/measure` | None | The measurement | `status` is `running` (with `step`), `failed` (with `error`) or `done` (with `measurement`). `404` if no measurement ran. |
 
 Each model in `GET /models` has these fields:
@@ -166,7 +166,7 @@ Each model in `GET /models` has these fields:
 | `fit` | The context size and KV cache types that the model runs with, where Sibyl chooses them |
 | `meta` | What the model file says about its context, and `base_repos`, the Hugging Face repositories in its `general.base_model.*` keys. Missing if the file header cannot be read. |
 | `benchmark` | The last benchmark, if one ran |
-| `measured` | The last measurement, if one ran: `image_tag`, `parallel` (if set), `strata_kv` (the measured Strata format, omitted for automatic Inkling), `contexts`, `bytes` (the VRAM on each detected GPU at each context) and `bytes_per_token` for a chat model. `stale` is `true` when the running image differs from `image_tag`. Stack fit checks the cache format separately. |
+| `measured` | The last measurement, if one ran: `image_tag`, `parallel` (if set), `strata_kv` (the measured Strata format, omitted for automatic Inkling), `contexts`, `bytes` (peak VRAM on each detected GPU at each context), and `bytes_per_token` for two-context measurements. Strata Qwen4 records `expert_cache_mib` within the peak and `vision` when enabled. `stale` is `true` when the running image differs from `image_tag`. |
 | `drafter` | `true` for a DFlash or EAGLE-3 drafter. llama-swap, the router and the Ollama list do not serve it, and it has no `fit`. |
 | `drafters` | The number of drafters on Hugging Face, from the last search. Missing until a search finishes. `GET /models` starts the searches in the background. |
 | `kind` | `speech` or `transcription` for a voice model, which Sibyl reads from its `mmproj` file. Missing for a chat or embedding model. A voice model has no `fit`, and it reports `vision` as `false`. |
@@ -225,7 +225,7 @@ A stack is a chat model and its voice models, which run together under one name.
 | `PUT /stacks/{name}` | The stack | The apply result | Checks the stack and its fit, saves it in `stacks.yaml`, and applies. `422` when a check or the fit fails, with the reason. A failed `PUT` leaves `stacks.yaml` as it was. |
 | `DELETE /stacks/{name}` | None | The apply result | Removes the stack and its llama-swap entries. `404` if it does not exist. |
 | `POST /stacks/{name}/fit` | The stack | A stack fit | Runs the checks and the fit of the stack, and saves nothing. A stack that fails a check comes back with `fits: false` and the reason, not `422`. The TUI and the console show it before the save. |
-| `POST /stacks/{name}/load` | None | `202`, `{"status": "loading", "members"}` | Loads every member, one after another. The first load stops the models that cannot run with the stack. `409` while the stack loads. |
+| `POST /stacks/{name}/load` | None | `202`, `{"status": "loading", "members"}` | Loads members sequentially. For Strata Qwen4, embedding and voice models load before chat. `409` while the stack loads, `422` when it no longer fits. |
 | `GET /voices` | None | A list of clips | Each reference clip: `name`, `format`, `bytes`, `seconds` and `used_by` (the stacks that speak with it). |
 | `PUT /voices/{name}` | The WAV or MP3 file | The clip | Stores a reference clip. `422` for a file that is not WAV or MP3, or that is shorter than 1 second or longer than 60 seconds. The body is at most 16 MiB. |
 | `DELETE /voices/{name}` | None | `{"status": "deleted"}` | Deletes a clip. `409` while a stack speaks with it. |
@@ -249,7 +249,7 @@ The fit runs in three steps:
 
 1. The embedding models keep their memory.
 2. Each voice member goes to the GPU with the most free memory. Its memory is its measurement (`POST /models/{id}/measure`), or else twice its files and 1 GiB.
-3. The chat model fits in what is left. A GGUF model gets the context fit, as when it runs alone. A Strata or Edge0 model needs a measurement. A Strata measurement must match the model's KV cache format. Its context is its `ctx_size`, or else 32,768 tokens or `min_ctx`, whichever is larger.
+3. The chat model fits in what is left. A GGUF model gets the context fit, as when it runs alone. A Strata or Edge0 model needs a measurement. Strata checks the KV cache format. Qwen4 also requires a measured expert cache at the stack's context, slot count, GPU and vision setting. Only that cache can shrink to make room for companions.
 
 The fit leaves 512 MiB free on each GPU. A stack fit has the fields `name`, `stack`, `members` (each with `entry`, `model`, `role`, `voice`, `speaker`, `parallel`, `slots`, `gpus`, `bytes` and `measured`), `gpus` (each with `index`, `total_bytes`, `embedding_bytes`, `voice_bytes` and `chat_bytes`), `chat_ctx`, `fits`, `error` and `notes`. `parallel` is the optional override; `slots` includes inheritance (0 for an engine-selected count). These are settings, not live occupancy. `chat_ctx` is per request. Notes flag missing measurements, a different image or slot count, and the extra memory concurrent Strata requests can use.
 

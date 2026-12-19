@@ -487,6 +487,11 @@ func (s *Server) do(ctx context.Context, cfg *Config, rt Route, path string, bod
 	}
 	switch p := cfg.Providers.Providers[rt.Provider]; {
 	case rt.Local():
+		if st, ok := s.elasticStack(rt.Model); ok {
+			if err := s.prepareStack(ctx, st, st.Chat); err != nil {
+				return nil, err
+			}
+		}
 		target = s.LocalURL + "/v1" + path
 	case p.Type == ProviderAnthropic:
 		switch path {
@@ -808,7 +813,7 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	e = entryFor(c, "chat", d)
-	if st, ok := s.stackOf(d); ok {
+	if st, ok := s.stackOf(d); ok && len(st.Preload) == 0 {
 		s.warmStack(st, st.Chat)
 	}
 	conv, _ := json.Marshal(req.Messages)
@@ -920,7 +925,7 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	e = entryFor(c, "messages", d)
-	if st, ok := s.stackOf(d); ok {
+	if st, ok := s.stackOf(d); ok && len(st.Preload) == 0 {
 		s.warmStack(st, st.Chat)
 	}
 	conv, _ := json.Marshal([]any{req.System, req.Messages})
@@ -1017,6 +1022,29 @@ func (s *Server) countTokens(w http.ResponseWriter, r *http.Request) {
 func (s *Server) passthrough(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	c := clientOf(r)
+	// Other inference endpoints (for example completions and responses)
+	// can name the chat entry directly. Metadata GETs must not load it.
+	if r.Method == http.MethodPost && slices.ContainsFunc(s.config().Stacks, func(st LocalStack) bool { return len(st.Preload) > 0 }) {
+		body, err := readBody(w, r)
+		if err != nil {
+			writeOpenAIError(w, errCode(err), err.Error())
+			return
+		}
+		var req struct {
+			Model string `json:"model"`
+		}
+		if json.Unmarshal(body, &req) == nil {
+			if st, ok := s.elasticStack(req.Model); ok {
+				if err := s.prepareStack(r.Context(), st, st.Chat); err != nil {
+					writeOpenAIError(w, errCode(err), err.Error())
+					return
+				}
+				body, _ = withModel(body, st.Chat)
+			}
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		r.ContentLength = int64(len(body))
+	}
 	u, err := url.Parse(s.LocalURL)
 	if err != nil {
 		writeOpenAIError(w, http.StatusInternalServerError, err.Error())

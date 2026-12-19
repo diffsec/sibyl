@@ -1,0 +1,119 @@
+package api
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/diffsec/sibyl/internal/router"
+)
+
+func TestElasticStack(t *testing.T) {
+	f := newFixture(t)
+	for _, addr := range []string{"0000:03:00.0", "0000:83:00.0"} {
+		dev := filepath.Join(f.paths.SysfsRoot, "devices", addr)
+		write(t, filepath.Join(dev, "mem_info_vram_total"), strconv.Itoa(24<<30))
+		write(t, filepath.Join(dev, "mem_info_vram_used"), "0")
+	}
+	const chat = "qwen4-35b-a3b-balanced"
+	write(t, filepath.Join(f.paths.Models, chat, "Qwen4-35B-A3B-Balanced.strata"), "pack")
+	write(t, filepath.Join(f.paths.Models, "voice", "voice-Q8_0.gguf"), ggufFile(t,
+		map[string]any{"general.architecture": "qwen3", "qwen3.block_count": 1, "qwen3.context_length": 32768}))
+	write(t, filepath.Join(f.paths.Models, "voice", "mmproj-voice-F16.gguf"),
+		ggufFile(t, map[string]any{"general.type": "mmproj", "clip.has_audio_encoder": true, "clip.has_gen_audio_encoder": true}))
+	put := func(path, data string) {
+		t.Helper()
+		if code, out := f.putBytes(t, path, []byte(data)); code != http.StatusOK {
+			t.Fatalf("%s: %d %s", path, code, out)
+		}
+	}
+	put("/hardware", `{"backend":"hip","gpus":[0,1],"layout":"span"}`)
+	put("/models/chat-14b", `{"embedding":true}`)
+	put("/models/"+chat, `{"layout":"gpu:0","parallel":2,"ctx_size":262144}`)
+	const stack = `{"chat":"` + chat + `","min_ctx":262144,"speech":[{"name":"default","model":"voice--voice-q8_0"}]}`
+	store := func(m Measurement) {
+		t.Helper()
+		b, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(t, f.paths.measureFile(m.Model), string(b))
+	}
+	store(Measurement{Model: "voice--voice-q8_0", ImageTag: "test", Contexts: []int{4096}, Bytes: [][]int64{{0, 4 << 30}}})
+	m := Measurement{Model: chat, ImageTag: "test", Contexts: []int{262144}, Parallel: 2, StrataKV: "int8",
+		Bytes: [][]int64{{23 << 30, 128 << 10}}, ExpertCacheMiB: 8192}
+	store(m)
+	put("/stacks/trial", stack)
+	_, raw := f.doRaw(t, "GET", "/stacks")
+	var fits []StackFit
+	if err := json.Unmarshal(raw, &fits); err != nil || len(fits) != 1 || !fits[0].Fits || fits[0].ChatCtx != 262144 {
+		t.Fatalf("fit: %s, %v", raw, err)
+	}
+	fit := fits[0]
+	if fit.GPUs[0].Voice != 4<<30 || fit.GPUs[0].Chat != 18<<30 || fit.GPUs[1].Chat != 0 || fit.Members[0].Measured {
+		t.Fatalf("fixed allocations or headroom lost: %+v", fit)
+	}
+	var list []router.LocalStack
+	raw, err := os.ReadFile(f.paths.routerFile(router.StacksName))
+	if err != nil || json.Unmarshal(raw, &list) != nil || len(list) != 1 || !slices.Equal(list[0].Preload, []string{"chat-14b", "trial.speech.default"}) {
+		t.Fatalf("cold start prerequisites: %s, %v", raw, err)
+	}
+	for _, failVoice := range []bool{true, false} {
+		calls := make(chan string, 4)
+		swap := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls <- r.URL.Path
+			if failVoice && strings.Contains(r.URL.Path, "speech") {
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}
+		}))
+		f.server.LlamaSwapURL = swap.URL
+		if code, out := f.doRaw(t, "POST", "/stacks/trial/load"); code != http.StatusAccepted {
+			t.Fatalf("load: %d %s", code, out)
+		}
+		var r Running
+		for range 500 {
+			r = Running{}
+			f.server.loads.view(&r)
+			if len(r.Loading) == 0 {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		swap.Close()
+		close(calls)
+		var got []string
+		for path := range calls {
+			got = append(got, path)
+		}
+		want := []string{"/upstream/chat-14b/health", "/upstream/trial.speech.default/health"}
+		if !failVoice {
+			want = append(want, "/upstream/trial.chat/health")
+		}
+		if !slices.Equal(got, want) || len(r.Loading) != 0 || (r.Errors["stack:trial"] != "") != failVoice {
+			t.Fatalf("failed voice %t: loads %v, status %+v", failVoice, got, r)
+		}
+	}
+	for why, change := range map[string]func(*Measurement){
+		"no cache evidence":      func(m *Measurement) { m.ExpertCacheMiB = 0 },
+		"too little reclaimable": func(m *Measurement) { m.ExpertCacheMiB = 5120 },
+		"larger than peak":       func(m *Measurement) { m.ExpertCacheMiB = 24576 },
+		"other GPU":              func(m *Measurement) { m.Bytes = [][]int64{{0, 23 << 30}} },
+		"other slots":            func(m *Measurement) { m.Parallel = 1 },
+		"other context":          func(m *Measurement) { m.Contexts = []int{16384} },
+		"other vision":           func(m *Measurement) { m.Vision = true },
+	} {
+		bad := m
+		change(&bad)
+		store(bad)
+		if code, out := f.putBytes(t, "/stacks/trial", []byte(stack)); code != http.StatusUnprocessableEntity {
+			t.Errorf("%s accepted: %d %s", why, code, out)
+		}
+	}
+}
