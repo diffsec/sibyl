@@ -44,7 +44,7 @@ Sibyl downloads one matching image file with the model when the repository offer
 ### Add image input to an installed model
 
 1. In **Models**, choose **Install vision companion** for the model. In the TUI press `3`, select the model and press `v`.
-2. For a model Sibyl downloaded, leave the source blank to use its original repository. For a manually copied Strata pack, leave it blank for the official Inkling or Qwen4 repository. For a manually copied GGUF or a custom Strata pack, enter the Hugging Face `owner/name` that supplied the weights.
+2. For a model Sibyl downloaded, leave the source blank to use its original repository. For a manually copied Strata pack, leave it blank for the official Inkling, Qwen4 or NemoChonk repository. For a manually copied GGUF or a custom Strata pack, enter the Hugging Face `owner/name` that supplied the weights.
 3. Confirm, then check **Downloads**. Sibyl checks the local pack or all GGUF shards against the repository before downloading the companion. Reading a large model can take a while. A different filename, changed weights or a missing companion can prevent a match.
 4. When the job finishes, check **Image input** in Models. Sibyl applies the configuration automatically, keeping the model ID, pool and settings. If image input was explicitly off, select **Automatic (on)** and save.
 
@@ -53,7 +53,7 @@ This needs no `sudo` and downloads no base weights. It never replaces an existin
 If you already have a companion and manage the files yourself, put it alongside the model and apply the configuration:
 
 - **llama.cpp:** use the `mmproj` GGUF from the same model repository. Keep each model in its own folder. Quantizations of one model can share a projector, but Sibyl does not assign a generic `mmproj-F16.gguf` to unrelated models in a shared folder.
-- **Strata on AMD:** use `Inkling-2-Mini-Vision-v2.strata` (the original `Inkling-2-Mini-Vision.strata` also works) or `Qwen4-35B-A3B-Vision.strata`. The vision file is not a separate model.
+- **Strata on AMD:** use `Inkling-2-Mini-Vision-v2.strata` (the original `Inkling-2-Mini-Vision.strata` also works), `Qwen4-35B-A3B-Vision.strata` or `NemoChonk-Nano-95B-A7B-Vision.strata`. The vision file is not a separate model.
 
 Select the local model in Open WebUI and attach a picture to a chat message. With the OpenAI-compatible API, send an `image_url` content part with a `data:image/png;base64,…` URL alongside your text. An image uses context tokens as well as memory for the image encoder. A router profile with a `has_images` rule can send pictures to a different model; use a local-only client to keep them on the host.
 
@@ -191,7 +191,7 @@ The table lists the settings in the form. [Configuration](../reference/configura
 | Preset | A sampling preset for the model's main use: `general`, `coding`, `agentic` or `writing`. See [Sampling presets](#sampling-presets). |
 | Sampling | Default temperature, top-k, top-p, min-p and penalties. An empty field shows in grey the value that applies: the preset's, the model file's recommendation, or llama.cpp's default. A value that you enter wins over the preset. A client can still override the values in each request. |
 | Reasoning | The default reasoning of the model. See [Reasoning](#reasoning). |
-| Parallel requests | How many requests the model can answer at once. Blank or `0` uses the engine default. llama.cpp (1–64, default automatic) shares the context across slots. Strata (Inkling 1–64, Qwen4 1–8, default 1) takes the context size per request. Requests wait when all slots are busy. |
+| Parallel requests | How many requests the model can answer at once. Blank or `0` uses the engine default. llama.cpp (1–64, default automatic) shares the context across slots. Strata (Inkling 1–64, Qwen4 1–8, NemoChonk 1, default 1) takes the context size per request. Requests wait when all slots are busy. |
 | Tensor split | For a model that spans GPUs, the share of its layers on each GPU, such as `3,2`. Empty lets Sibyl split by the memory that each GPU has left after the embedding models. |
 | KV cache | The precision of the context memory. In llama.cpp, `q8_0` roughly halves its size and an automatic context fits around the selected types. Strata has one setting for both keys and values. |
 | Speculative decoding | Speeds up generation with a small draft model or with n-gram lookup. |
@@ -349,6 +349,12 @@ These limits apply:
 
 On the AMD variant, the Strata engine runs the `.strata` packs of `strata-engine/Inkling-2-Mini-Strata`. Download `Inkling-2-Mini-SQ-20` from that repository. On one RX 7900 XTX it read a 4,825-token prompt at 2,174 tokens per second and generated at 67.7 to 79.6 tokens per second. The same prompt in llama.cpp with the IQ4_NL file ran at 702 and 26.2. A Strata model that spans the GPUs splits its experts across them. [The design](../design/overview.md#strata-models) gives the details.
 
+## NemoChonk Nano 95B
+
+On AMD, choose `Compact` (35.53 GiB) or `Ultra` (47.22 GiB) from [the Strata repository](https://huggingface.co/strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata). Start with Compact for less traffic between RAM and the GPU. The download includes the tokenizer and vision companion. The optional DMTP5 drafter is not enabled.
+
+The HIP engine runs one request at a time on one GPU. **Span does not pool the cards**: it selects GPU 0. Pin the model to choose another GPU. Experts that do not fit use system RAM or disk. The engine manages its own KV precision. Context defaults to 32,768 tokens; an explicit size must be between 4,096 and 1,048,576. Measure at the settings you intend to use before adding it to a stack.
+
 ## Qwen4-35B-A3B
 
 Qwen4-35B-A3B is a Mixture of Experts model with a 20B n-gram embedding table, which the GGUF files keep in a second file. Sibyl runs it in two ways:
@@ -373,7 +379,7 @@ The benchmark on the same host gave Vulkan 3,278 prompt and 87.7 generated token
 Sibyl estimates the GPU memory of a GGUF model from its file. It cannot estimate a Strata pack, or the audio buffers of a voice model. A measurement gives a figure for both.
 
 1. On the Models screen, select the model and press `m`. In the web console, choose Measure memory on the Models page.
-2. Wait. Sibyl unloads the running models and loads this model alone. Strata Qwen4 and voice models load once at their configured context. Other chat models load at 4,096 and 16,384 tokens or their smaller native limit.
+2. Wait. Sibyl unloads the running models and loads this model alone. Strata Qwen4, NemoChonk and voice models load once at their configured context. Other chat models load at 4,096 and 16,384 tokens or their smaller native limit.
 3. Read the result on the `Measured` line of the model's details, or at the top of its settings page in the web console.
 
 The result names the image that ran the model. After an update, the line says to measure again. Stop other GPU programs, such as ComfyUI, before you measure, because their memory counts too.

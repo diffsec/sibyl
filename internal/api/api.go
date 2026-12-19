@@ -484,6 +484,9 @@ func (s *Server) setModel(id string, set models.Settings) (int, error) {
 	if err := set.Validate(len(hw.GPUs)); err != nil {
 		return http.StatusUnprocessableEntity, err
 	}
+	if err := m.CheckStrataContext(set.CtxSize); err != nil {
+		return http.StatusUnprocessableEntity, err
+	}
 	if err := m.CheckStrataKV(set.StrataKV); err != nil {
 		return http.StatusUnprocessableEntity, err
 	}

@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/diffsec/sibyl/internal/models"
 	"github.com/diffsec/sibyl/internal/router"
 )
 
@@ -115,5 +116,56 @@ func TestElasticStack(t *testing.T) {
 		if code, out := f.putBytes(t, "/stacks/trial", []byte(stack)); code != http.StatusUnprocessableEntity {
 			t.Errorf("%s accepted: %d %s", why, code, out)
 		}
+	}
+}
+
+func TestNemoChonkStack(t *testing.T) {
+	f := newFixture(t)
+	for _, addr := range []string{"0000:03:00.0", "0000:83:00.0"} {
+		write(t, filepath.Join(f.paths.SysfsRoot, "devices", addr, "mem_info_vram_total"), strconv.Itoa(24<<30))
+	}
+	const id = "nemochonk-nano-95b-a7b-compact"
+	write(t, filepath.Join(f.paths.Models, id, "NemoChonk-Nano-95B-A7B-Compact.strata"), "pack")
+	write(t, filepath.Join(f.paths.Models, id, "tokenizer", "tokenizer.json"), "{}")
+	f.do(t, "PUT", "/hardware", `{"backend":"hip","gpus":[0,1],"layout":"span"}`, true)
+	for _, body := range []string{`{"parallel":2}`, `{"ctx_size":1048577}`, `{"ctx_size":4095}`, `{"strata_kv":"int8"}`} {
+		if code, out := f.putBytes(t, "/models/"+id, []byte(body)); code != http.StatusUnprocessableEntity {
+			t.Fatalf("invalid settings %s: %d %s", body, code, out)
+		}
+	}
+	if code, out := f.putBytes(t, "/models/"+id, []byte(`{"ctx_size":131072,"layout":"gpu:1"}`)); code != http.StatusOK {
+		t.Fatalf("model settings: %d %s", code, out)
+	}
+	m := models.Model{ID: id, Engine: models.EngineStrata, Family: models.StrataNemoChonk}
+	if got := f.server.measureContexts(m, models.Settings{CtxSize: 131072}); !slices.Equal(got, []int{131072}) {
+		t.Fatalf("measurement contexts: %v", got)
+	}
+	for _, tc := range []struct {
+		ctx    int
+		peaks  []int64
+		vision bool
+		want   int
+	}{
+		{32768, []int64{0, 22 << 30}, false, http.StatusUnprocessableEntity},
+		{131072, []int64{22 << 30, 65536}, false, http.StatusUnprocessableEntity},
+		{131072, []int64{0, 22 << 30}, true, http.StatusUnprocessableEntity},
+		{131072, []int64{0, 24 << 30}, false, http.StatusUnprocessableEntity},
+		{131072, []int64{65536, 22 << 30}, false, http.StatusOK},
+	} {
+		raw, err := json.Marshal(Measurement{Model: id, ImageTag: f.server.ImageTag, Vision: tc.vision,
+			Contexts: []int{tc.ctx}, Bytes: [][]int64{tc.peaks}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(t, f.paths.measureFile(id), string(raw))
+		if code, out := f.putBytes(t, "/stacks/nano", []byte(`{"chat":"`+id+`"}`)); code != tc.want {
+			t.Fatalf("measurement %+v: %d %s", tc, code, out)
+		}
+	}
+	_, raw := f.doRaw(t, "GET", "/stacks")
+	var fits []StackFit
+	if err := json.Unmarshal(raw, &fits); err != nil || len(fits) != 1 || !fits[0].Fits ||
+		fits[0].GPUs[0].Chat != 0 || fits[0].GPUs[1].Chat != 22<<30 {
+		t.Fatalf("stack did not reserve the peak on one GPU: %s", raw)
 	}
 }

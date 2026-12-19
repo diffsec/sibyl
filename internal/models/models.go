@@ -35,6 +35,8 @@ const (
 	// StrataQwen4 is Qwen4-35B-A3B. The executable is strata. The pack
 	// needs the PLE table, a GGUF file that the engine keeps in system RAM.
 	StrataQwen4 = "qwen4"
+	// StrataNemoChonk is NemoChonk Nano 95B A7B's NCX engine.
+	StrataNemoChonk = "nemochonk"
 )
 
 // strataPacks maps the file name prefix of a model pack to its family. The
@@ -51,6 +53,10 @@ var strataPacks = []struct {
 // StrataFamily returns the family of a .strata file name, or "" when the
 // file is not a model pack that the image can run.
 func StrataFamily(name string) string {
+	switch name {
+	case "NemoChonk-Nano-95B-A7B-Compact.strata", "NemoChonk-Nano-95B-A7B-Ultra.strata":
+		return StrataNemoChonk
+	}
 	if !strings.EqualFold(filepath.Ext(name), ".strata") {
 		return ""
 	}
@@ -78,6 +84,17 @@ var StrataPLEFiles = []string{"Qwen4-35B-A3B-PLE-Q4.gguf", "Qwen4-35B-A3B-PLE-Q8
 // its settings name none. Inkling 2 Mini and Qwen4-35B-A3B were measured
 // with it on one RX 7900 XTX.
 const StrataDefaultContext = 32768
+
+// NemoChonkMaxContext is the largest context supported by the NCX engine.
+const NemoChonkMaxContext = 1048576
+
+// CheckStrataContext checks NCX's context bounds. Zero uses Sibyl's default.
+func (m Model) CheckStrataContext(ctx int) error {
+	if m.Engine == EngineStrata && m.Family == StrataNemoChonk && ctx != 0 && (ctx < 4096 || ctx > NemoChonkMaxContext) {
+		return fmt.Errorf("ctx_size: must be 0 or 4096 to %d for NemoChonk", NemoChonkMaxContext)
+	}
+	return nil
+}
 
 // StrataContext returns the context that a Strata model runs with for the
 // ctx_size setting.
@@ -556,6 +573,8 @@ func (m Model) MaxSlots() int {
 	switch {
 	case m.Engine == EngineEdge0 || m.Part():
 		return 0
+	case m.Engine == EngineStrata && m.Family == StrataNemoChonk:
+		return 1
 	case m.Engine == EngineStrata && m.Family == StrataQwen4:
 		return 8
 	default:
@@ -567,6 +586,9 @@ func (m Model) MaxSlots() int {
 func (m Model) SlotHint() string {
 	if m.MaxSlots() == 0 {
 		return "Parallel requests are not configurable."
+	}
+	if m.Engine == EngineStrata && m.Family == StrataNemoChonk {
+		return "1 slot only. Context is per request."
 	}
 	if m.Engine == EngineStrata {
 		return fmt.Sprintf("1–%d slots. Strata defaults to 1. Context is per request.", m.MaxSlots())

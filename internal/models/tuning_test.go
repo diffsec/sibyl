@@ -112,6 +112,7 @@ func TestStrataKVFamilies(t *testing.T) {
 	}{
 		{"qwen4", Model{Engine: EngineStrata, Family: StrataQwen4}, []string{"int8", "fp16", "k8v4", "q4_0"}},
 		{"inkling", Model{Engine: EngineStrata, Family: StrataInkling}, []string{"fp16", "fp8"}},
+		{"nemochonk", Model{Engine: EngineStrata, Family: StrataNemoChonk}, nil},
 		{"unknown family", Model{Engine: EngineStrata, Family: "unknown"}, nil},
 		{"llama.cpp", Model{Family: StrataQwen4}, nil},
 		{"edge0", Model{Engine: EngineEdge0}, nil},

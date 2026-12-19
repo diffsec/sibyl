@@ -101,9 +101,13 @@ func (s *Server) hfRepo(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		case v.Engine == models.EngineStrata && known:
-			// Only Inkling can spread the pack across cards. Qwen4's
-			// default placement is the first selected GPU, not the sum.
+			// Only Inkling can spread the pack across cards. NemoChonk
+			// can split the experts between one card and system RAM.
 			family := models.StrataFamily(v.Name + ".strata")
+			if family == models.StrataNemoChonk {
+				f = nemoChonkFit(v, firstGPU, ram)
+				break
+			}
 			budget := vram
 			if family == models.StrataQwen4 {
 				budget = firstGPU
@@ -122,6 +126,34 @@ func (s *Server) hfRepo(w http.ResponseWriter, r *http.Request) {
 		out.Variants = append(out.Variants, variantView{Variant: v, Fit: f})
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+func nemoChonkFit(v hf.Variant, firstGPU, ram int64) Fit {
+	// The model card's 10 GB minimum is for the whole card, before
+	// gpuMemory holds back space for the cache and compute buffers.
+	if firstGPU+kvReserve < 10_000_000_000 {
+		return FitNo
+	}
+	if ram == 0 {
+		return FitUnknown
+	}
+	host := models.StrataRAM(0, models.VisionBudget(models.StrataNemoChonk, v.VisionSize))
+	if host > ram/2 {
+		return FitNo
+	}
+	if v.Size-v.VisionSize <= firstGPU && host == 0 {
+		return FitGPU
+	}
+	// The publisher recommends 32 GB for Compact and 48 GB for Ultra
+	// on the minimum card. A larger card can keep more experts resident.
+	recommended := int64(32_000_000_000)
+	if strings.HasSuffix(v.Name, "-Ultra") {
+		recommended = 48_000_000_000
+	}
+	if ram < recommended && v.Size-v.VisionSize-firstGPU+host > ram/2 {
+		return FitNo
+	}
+	return FitSplit
 }
 
 // tensorFits rates the GGUF variants that do not fit in VRAM by file size

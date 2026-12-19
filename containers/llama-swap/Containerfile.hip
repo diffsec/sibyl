@@ -106,14 +106,16 @@ RUN /usr/local/bin/collect-rocm-libs.sh /out "${EDGE0_GPU_TARGETS}" build/strata
 # strata-launch.py.
 FROM docker.io/ubuntu:24.04 AS strata-dl
 
-# Strata 0.2.34 reuses the 0.2.33 Inkling package. The q4-lite package
-# now contains the main `strata` program and a separate image reader.
+# Strata 0.2.35 reuses the 0.2.33 Inkling package. The q4-lite package
+# contains the main `strata` program and separate image readers.
 ARG STRATA_INKLING=v0.2.33/strata-inkling-0.1.83-linux-x86_64-hip-rx7900.tar.gz
 ARG STRATA_INKLING_SHA256=c5cf87f2140573d1b0e33fcfc914cadf47b52ed5efbd32f714b8471f65d8edba
-ARG STRATA_Q4_LITE=v0.2.34/strata-q4-lite-0.1.84-linux-x86_64-hip-rx7900.tar.gz
-ARG STRATA_Q4_LITE_SHA256=16896eda789ff3ceb2361a8b30bd20389fd883dccfe1b0fcbf3101a8d00670ce
-ARG STRATA_REF=eb6613fa60b2cf8ce565bd240950988ff67baf22
-ARG STRATA_SRC_SHA256=f24f603368fe218bbf78b1c5e893aa6900817e2e1006e5b5e39c106878941c0e
+ARG STRATA_Q4_LITE=v0.2.35/strata-q4-lite-0.1.85-linux-x86_64-hip-rx7900.tar.gz
+ARG STRATA_Q4_LITE_SHA256=4cbae6f237f2743205b81242712ecf49fb681a8082daff6509346dbeb5bf3267
+ARG STRATA_NEMOCHONK=v0.2.35/strata-nemochonk-0.1.85-linux-x86_64-hip-rx7900.tar.gz
+ARG STRATA_NEMOCHONK_SHA256=149d099c5fba5a69d3ef47fd7d376aead912cc55686f82c5223b6905301ba50e
+ARG STRATA_REF=1503ce9f3b2b175c7b1feb74c1f2dd5cf58656e2
+ARG STRATA_SRC_SHA256=23806e98ed22d45a1ac15c50409c9c676ca53eb58a6ad5d6278c045da161d749
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
@@ -123,12 +125,15 @@ RUN set -eu; \
     base=https://github.com/Niko1221/Strata; \
     curl -fsSL -o inkling.tgz "$base/releases/download/${STRATA_INKLING}"; \
     curl -fsSL -o q4.tgz "$base/releases/download/${STRATA_Q4_LITE}"; \
+    curl -fsSL -o nemochonk.tgz "$base/releases/download/${STRATA_NEMOCHONK}"; \
     curl -fsSL -o src.tgz "$base/archive/${STRATA_REF}.tar.gz"; \
-    printf '%s  %s\n' "${STRATA_INKLING_SHA256}" inkling.tgz "${STRATA_Q4_LITE_SHA256}" q4.tgz "${STRATA_SRC_SHA256}" src.tgz \
+    printf '%s  %s\n' "${STRATA_INKLING_SHA256}" inkling.tgz "${STRATA_Q4_LITE_SHA256}" q4.tgz \
+        "${STRATA_NEMOCHONK_SHA256}" nemochonk.tgz "${STRATA_SRC_SHA256}" src.tgz \
         | sha256sum -c -; \
-    mkdir -p /out/opt/strata/inkling /out/opt/strata/q4-lite; \
+    mkdir -p /out/opt/strata/inkling /out/opt/strata/q4-lite /out/opt/strata/nemochonk; \
     tar -xzf inkling.tgz -C /out/opt/strata/inkling; \
     tar -xzf q4.tgz -C /out/opt/strata/q4-lite; \
+    tar -xzf nemochonk.tgz -C /out/opt/strata/nemochonk; \
     tar -xzf src.tgz -C /out/opt/strata --strip-components=1 --wildcards \
         '*/terminal' '*/engine/third_party/strata-gguf-py'; \
     mkdir -p /out/opt/strata/components/shapes/q4_lite/engine; \
@@ -136,6 +141,7 @@ RUN set -eu; \
     test -x /out/opt/strata/inkling/strata-inkling; \
     test -x /out/opt/strata/q4-lite/strata; \
     test -x /out/opt/strata/q4-lite/strata-vision; \
+    test -x /out/opt/strata/nemochonk/strata-nemochonk; \
     test -f /out/opt/strata/terminal/serve/server.py
 
 # The Vulkan build of llama-server. It builds on the same Ubuntu release as
@@ -208,7 +214,9 @@ RUN python3 -m venv /opt/strata/venv \
     && /opt/strata/venv/bin/pip install --no-cache-dir -r /opt/strata/terminal/requirements.txt \
     && STRATA_COMPONENTS_DIR=/opt/strata/components /opt/strata/venv/bin/python -I -c \
        "import sys; sys.path.insert(0, '/opt/strata/terminal'); import setup; from serve import server; \
-        from strata_control import qwen4_family as f; from _paths import add_gguf_py; add_gguf_py(); import gguf; \
+        from strata_control import qwen4_family as f, nemochonk_fit as n; from _paths import add_gguf_py; add_gguf_py(); import gguf; \
+        from tools import nemochonk_tokenizer; \
+        assert n.PACK_ENGINE_FLAGS['vision'] == '--vision'; \
         assert f.engine_has('hip_linux_kv_grow'); assert all((setup.ROOT / p).is_file() for p in f.MAIN_TOOLS.values())" \
     && LD_LIBRARY_PATH=/opt/strata/inkling /opt/strata/inkling/strata-inkling --help \
        | grep -q -- '--vision-reader auto|gpu|cpu.*--kv auto|fp16|fp8'
@@ -219,7 +227,8 @@ COPY check-libs.sh /usr/local/bin/check-libs.sh
 RUN LD_LIBRARY_PATH=/opt/rocm/lib:/opt/llama/lib /usr/local/bin/check-libs.sh /opt/llama/bin /opt/llama/lib /opt/rocm/lib \
     && LD_LIBRARY_PATH=/opt/llama-vulkan/lib /usr/local/bin/check-libs.sh /opt/llama-vulkan/bin /opt/llama-vulkan/lib \
     && LD_LIBRARY_PATH=/opt/strata/inkling /usr/local/bin/check-libs.sh /opt/strata/inkling \
-    && LD_LIBRARY_PATH=/opt/strata/q4-lite /usr/local/bin/check-libs.sh /opt/strata/q4-lite
+    && LD_LIBRARY_PATH=/opt/strata/q4-lite /usr/local/bin/check-libs.sh /opt/strata/q4-lite \
+    && LD_LIBRARY_PATH=/opt/strata/nemochonk /usr/local/bin/check-libs.sh /opt/strata/nemochonk
 
 # GPU_MAX_HW_QUEUES=1: with the default of 4 queues per process, two idle
 # llama-server processes on one RX 7900 XTX kept it 100% busy at its top

@@ -195,18 +195,19 @@ Only the Q3_K folders run. The NVFP4 folders need kernels that the fork has for 
 
 ### Strata models
 
-A Strata model is one `.strata` pack from the Strata project (`github.com/Niko1221/Strata`, MIT). The `strata-engine` organization on Hugging Face publishes the packs. llama.cpp cannot run them. Sibyl runs two families:
+A Strata model is one `.strata` pack from the Strata project (`github.com/Niko1221/Strata`, MIT). The `strata-engine` organization on Hugging Face publishes the packs. llama.cpp cannot run them. Sibyl runs three families:
 
 | Family | Repository | Engine | Packs |
 |---|---|---|---|
 | `inkling` | `strata-engine/Inkling-2-Mini-Strata` | `strata-inkling` | `Inkling-2-Mini-SQ-10`, `-SQ-15`, `-SQ-20` |
 | `qwen4` | `strata-engine/Qwen4-35B-A3B-Strata` | `strata` | `Qwen4-35B-A3B-Compact`, `-Balanced`, `-Ultra` |
+| `nemochonk` | `strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata` | `strata-nemochonk` | `NemoChonk-Nano-95B-A7B-Compact`, `-Ultra` |
 
 Hy4-Flash is not supported. Its engine needs 64 GiB of RAM and a 67.6 GB Engram file, and the test host has 62 GiB. The DFlash2 drafter for Inkling (`strata-engine/Inkling-2-Mini-DFlash2`) is not wired in yet.
 
 The scanner lists each pack as one model, with `engine` set to `strata` and `family` set to the family (`models.Scan`, `models.StrataFamily`). The file name decides the family. The other `.strata` files of a repository, such as Vision, MTP and Engram, are parts of a model and are not listed. A GGUF file in a folder that holds a pack is also a part, such as the Qwen4 PLE table, so the scanner does not list it as a llama.cpp model.
 
-The project publishes prebuilt engines for the RX 7900 cards only. The `strata-dl` stage of `Containerfile.hip` downloads one tarball for each engine and the server source, and it checks the SHA-256 of each one. A Strata release ships only the engines that changed, so `STRATA_INKLING` and `STRATA_Q4_LITE` name their own release tags. `STRATA_REF` pins the server's commit. Each tarball holds its own HIP runtime. The server has its own venv in `/opt/strata/venv`, from the project's `terminal/requirements.txt`.
+Sibyl uses the project's prebuilt engines for RX 7900 cards. The `strata-dl` stage of `Containerfile.hip` downloads one tarball for each engine and the server source, and checks their SHA-256 digests. A Strata release ships only the engines that changed, so each package has its own release tag. `STRATA_REF` pins the server's commit. Each tarball holds its own HIP runtime. The server has its own venv in `/opt/strata/venv`, from the project's `terminal/requirements.txt`.
 
 The model's llama-swap command is `containers/llama-swap/strata-launch.py`. It writes the server configuration to `/tmp/strata/<model>` and replaces itself with `serve/server.py --engine strata`:
 
@@ -214,10 +215,11 @@ The model's llama-swap command is `containers/llama-swap/strata-launch.py`. It w
 - `inkling` runs `strata-inkling --native <pack> --max-context <ctx>`. The server builds the tokenizer from `tokenizer.json` and `chat_template.jinja` beside the pack.
 - `qwen4` uses the main `strata` engine. On first load Strata converts the dense weights, tokenizer and any MTP head for that engine. It reads experts from the original pack and the n-gram table from the PLE file. The conversion runs offline in `/app/.cache/strata`, not in the read-only model folder or the small `/tmp` filesystem. Stack aliases share the conversion.
 - Inkling reads the native vision pack directly. For Qwen4 the launcher converts the vision pack for Strata's CPU image reader. Neither family needs a separate projector download.
-- `strata_kv` selects a single cache format for the engine. Unlike llama.cpp, Strata does not take independent K and V settings.
+- `nemochonk` uses one GPU with cold experts in host RAM or on disk. It reads the Tekken tokenizer beside the pack and uses the CPU for images. The native pack engine controls its own KV format.
+- `strata_kv` selects a single cache format for Inkling or Qwen4. Unlike llama.cpp, Strata does not take independent K and V settings.
 - The context comes from the model's `ctx_size`. With no setting it is 32768 (`models.StrataDefaultContext`).
 - It removes `GPU_MAX_HW_QUEUES` from the environment, for the same reason as for Edge0.
-- On two GPUs, `inkling` gets a list of GPUs, which gives the engine's expert parallel mode. Sibyl runs Qwen4 on one GPU, so the generator places a spanning Qwen4 model on GPU 0 and reports it.
+- On two GPUs, `inkling` gets a list of GPUs for expert parallelism. Qwen4 and NemoChonk run on one GPU, so the generator places a spanning model on GPU 0 and reports it.
 
 The Strata load check budgets for the Qwen4 PLE table and, with image input, twice the vision file size for the CPU reader. It leaves another 2 GiB free. The load route and the launcher refuse a load when `MemAvailable` is lower. The TUI and the console offer the layout, context size, KV cache format, parallel requests, sampling defaults, hidden flag and, when the vision pack is installed, image input. The benchmark and the optimizer refuse a Strata model.
 
@@ -445,7 +447,7 @@ The fit subtracts each embedding model's weights and context from the budget of 
 
 #### Parallel slots
 
-Strata defaults to one slot. Sibyl accepts up to 64 slots for Inkling and 8 for Qwen4. Context is per request, not divided by the number of slots. A stack can override each member's slot count and the chat member's sampling defaults independently of the model's own settings.
+Strata defaults to one slot. Sibyl accepts up to 64 slots for Inkling, 8 for Qwen4 and 1 for NemoChonk. Context is per request, not divided by the number of slots. A stack can override each member's slot count and the chat member's sampling defaults independently of the model's own settings.
 
 `parallel` sets llama-server's `--parallel`: the number of requests that it answers at once. The slots share one KV cache, so `--ctx-size` is the context of all slots together. With `parallel` set and no `ctx_size`, the fit aims for the native context for each slot, and else the largest multiple of 4,096 tokens per slot that fits. `GET /models` reports `slots` and `slot_ctx`. The router's `models.json` gets `slot_ctx` as the local context, because a request is sure of only its share when every slot is busy. With no `parallel`, llama-server picks its own slot count, and the router uses the whole context.
 

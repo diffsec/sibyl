@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"path"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -352,6 +353,10 @@ func edge0Variant(name string, tree []treeEntry) (Variant, bool) {
 // tokenizer/ go with every pack.
 var strataParts = map[string][]string{
 	models.StrataQwen4: {models.StrataPLEFiles[0], "Qwen4-35B-A3B-MTP.strata"},
+	models.StrataNemoChonk: {
+		"tokenizer/tekken.json", "tokenizer/tokenizer.json",
+		"tokenizer/generation_config.json", "tokenizer/chat_template.jinja",
+	},
 }
 
 // strataVariants returns one variant for each .strata pack at the root of a
@@ -402,7 +407,11 @@ func strataVariants(tree []treeEntry) []Variant {
 				break
 			}
 		}
-		v.Files = append(v.Files, shared...)
+		for _, sf := range shared {
+			if !slices.Contains(strataParts[family], sf.Path) {
+				v.Files = append(v.Files, sf)
+			}
+		}
 		for _, vf := range v.Files {
 			v.Size += vf.Size
 		}

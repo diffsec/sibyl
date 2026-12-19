@@ -319,6 +319,25 @@ func TestVisionCommands(t *testing.T) {
 	}
 }
 
+func TestNemoChonkPlacement(t *testing.T) {
+	m := models.Model{ID: "nano", Path: "nano/NemoChonk-Nano-95B-A7B-Compact.strata", Engine: models.EngineStrata, Family: models.StrataNemoChonk}
+	for _, tc := range []struct {
+		layout, gpu string
+		notes       int
+	}{
+		{"span", "0", 1},
+		{"gpu:1", "1", 0},
+	} {
+		cfg, issues := Generate(twoGPUs(hardware.LayoutSpan), []models.Model{m},
+			map[string]models.Settings{m.ID: {Layout: tc.layout, CtxSize: 65536}})
+		cmd := cfg.Models[m.ID].Cmd
+		if len(issues) != tc.notes || !strings.Contains(cmd, "--family nemochonk --alias nano --gpus "+tc.gpu+" --context 65536 ") ||
+			strings.Contains(cmd, "--kv ") {
+			t.Errorf("layout %s: cmd = %q, issues = %+v", tc.layout, cmd, issues)
+		}
+	}
+}
+
 func TestGenerateStrata(t *testing.T) {
 	ink := models.Model{ID: "inkling-2-mini-sq-20", Path: "Inkling-2-Mini-SQ-20/Inkling-2-Mini-SQ-20.strata", Engine: models.EngineStrata, Family: models.StrataInkling}
 	q4 := models.Model{ID: "qwen4-35b-a3b-balanced", Path: "Qwen4-35B-A3B-Balanced/Qwen4-35B-A3B-Balanced.strata", Engine: models.EngineStrata, Family: models.StrataQwen4}

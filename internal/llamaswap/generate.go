@@ -218,6 +218,10 @@ func build(hw hardware.Config, m models.Model, s models.Settings, byID map[strin
 		b.issues = append(b.issues, Issue{ID: m.ID, Reason: err.Error(), Skipped: true})
 		return b, false
 	}
+	if err := m.CheckStrataContext(s.CtxSize); err != nil {
+		b.issues = append(b.issues, Issue{ID: m.ID, Reason: err.Error(), Skipped: true})
+		return b, false
+	}
 	if err := m.CheckStrataKV(s.StrataKV); err != nil {
 		b.issues = append(b.issues, Issue{ID: m.ID, Reason: err.Error(), Skipped: true})
 		return b, false
