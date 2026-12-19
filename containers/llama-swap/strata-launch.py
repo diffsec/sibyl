@@ -31,6 +31,9 @@ FAMILIES = {
 # in internal/models (StrataPLEFiles).
 QWEN4_PLE = ("Qwen4-35B-A3B-PLE-Q4.gguf", "Qwen4-35B-A3B-PLE-Q8_0.gguf")
 QWEN4_MTP = "Qwen4-35B-A3B-MTP.strata"
+# Keep room beyond the model for concurrent voice and embedding work. This
+# is the main engine's native reserve, not the retired lite-engine flag.
+QWEN4_VRAM_RESERVE_MIB = 1536
 # The engine keeps the PLE table in system RAM, plus about this much.
 RAM_OVERHEAD = 2 << 30
 
@@ -140,6 +143,14 @@ def configure_qwen4(cfg, opt, ple):
 
     cfg["args"] = q4.main_engine_args(paths, ple, ctx=opt.context, kv=opt.kv or "int8",
                                       vision=bool(vision), build=build, backend="hip")
+    # An explicit native reserve also prevents the engine from shrinking its
+    # default reserve to fit more experts. Keep any larger upstream setting.
+    args = cfg["args"]
+    if "--vram-reserve-mib" in args:
+        reserve = args.index("--vram-reserve-mib") + 1
+        args[reserve] = str(max(QWEN4_VRAM_RESERVE_MIB, int(args[reserve])))
+    else:
+        args += ["--vram-reserve-mib", str(QWEN4_VRAM_RESERVE_MIB)]
     cfg["tokenizer"] = str(paths["pack"] / "tokenizer")
     cfg["env"] = dict(q4.MAIN_ENV)
     cfg["drafting"] = "off"  # Qwen4's own MTP head is separate from the generic drafter.

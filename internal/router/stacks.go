@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"mime"
 	"mime/multipart"
@@ -60,6 +61,7 @@ func (st LocalStack) voice(sel, voice string) (v LocalVoice, byVoice bool, ok bo
 type stackLoads struct {
 	mu      sync.Mutex
 	loading map[string]bool
+	ordered map[string]chan struct{}
 }
 
 // warmStack loads the members of stack st that llama-swap does not run,
@@ -113,6 +115,134 @@ func (s *Server) warmStack(st LocalStack, entry string) {
 			_ = resp.Body.Close()
 		}
 	}()
+}
+
+// elasticStack finds an ordered stack by its public name or chat entry.
+func (s *Server) elasticStack(model string) (LocalStack, bool) {
+	for _, st := range s.config().Stacks {
+		if len(st.Preload) > 0 && (st.Name == model || st.Chat == model) {
+			return st, true
+		}
+	}
+	return LocalStack{}, false
+}
+
+// audioStack also recognizes direct voice and transcription entries.
+func (s *Server) audioStack(model string) (LocalStack, bool) {
+	for _, st := range s.config().Stacks {
+		if len(st.Preload) > 0 && (st.Transcription == model ||
+			slices.ContainsFunc(st.Speech, func(v LocalVoice) bool { return v.Entry == model })) {
+			return st, true
+		}
+	}
+	return LocalStack{}, false
+}
+
+// prepareStack reserves the fixed members before loading elastic chat.
+// The gate covers chat readiness too: releasing it before the first chat
+// request reached llama-swap would let an audio request race that load.
+func (s *Server) prepareStack(ctx context.Context, st LocalStack, entry string) error {
+	if len(st.Preload) == 0 {
+		s.warmStack(st, entry)
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, stackLoadTimeout)
+	defer cancel()
+	s.stackLoads.mu.Lock()
+	if s.stackLoads.ordered == nil {
+		s.stackLoads.ordered = make(map[string]chan struct{})
+	}
+	gate := s.stackLoads.ordered[st.Name]
+	if gate == nil {
+		gate = make(chan struct{}, 1)
+		s.stackLoads.ordered[st.Name] = gate
+	}
+	s.stackLoads.mu.Unlock()
+	select {
+	case gate <- struct{}{}:
+		defer func() { <-gate }()
+	case <-ctx.Done():
+		return refuse(http.StatusBadGateway, "load stack %s: %v", st.Name, ctx.Err())
+	}
+	running, err := s.stackRunning(ctx)
+	if err != nil {
+		return refuse(http.StatusBadGateway, "load stack %s: %v", st.Name, err)
+	}
+	for i := 0; i <= len(st.Preload); i++ {
+		model := st.Chat
+		if i < len(st.Preload) {
+			model = st.Preload[i]
+		}
+		if slices.Contains(running, runningModel{Model: model, State: stateReady}) {
+			continue
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.LocalURL+"/upstream/"+url.PathEscape(model)+"/health", nil)
+		if err == nil {
+			var resp *http.Response
+			resp, err = s.stackRequest(req)
+			if err == nil {
+				_, err = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+				_ = resp.Body.Close()
+				if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+					err = fmt.Errorf("health returned HTTP %d", resp.StatusCode)
+				}
+			}
+		}
+		if err != nil {
+			return refuse(http.StatusBadGateway, "load stack %s member %s: %v", st.Name, model, err)
+		}
+		for {
+			running, err = s.stackRunning(ctx)
+			if err != nil {
+				return refuse(http.StatusBadGateway, "load stack %s member %s: %v", st.Name, model, err)
+			}
+			if slices.Contains(running, runningModel{Model: model, State: stateReady}) {
+				break
+			}
+			if !slices.Contains(running, runningModel{Model: model, State: stateStarting}) {
+				return refuse(http.StatusBadGateway, "stack %s member %s did not become ready", st.Name, model)
+			}
+			timer := time.NewTimer(100 * time.Millisecond)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return refuse(http.StatusBadGateway, "load stack %s member %s: %v", st.Name, model, ctx.Err())
+			}
+		}
+	}
+	return nil
+}
+
+// stackRunning is fail-closed and follows the waiting request's lifetime.
+func (s *Server) stackRunning(ctx context.Context) ([]runningModel, error) {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.LocalURL+"/running", nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := s.stackRequest(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("running returned HTTP %d", resp.StatusCode)
+	}
+	var body struct {
+		Running []runningModel `json:"running"`
+	}
+	err = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&body)
+	return body.Running, err
+}
+
+// Redirects are failed readiness checks, not permission to load another
+// endpoint. Keep the configured transport and timeout for these requests.
+func (s *Server) stackRequest(req *http.Request) (*http.Response, error) {
+	client := *s.HTTP
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return client.Do(req)
 }
 
 // stackOf returns the stack that a decision routes to, if any.
@@ -294,7 +424,15 @@ func (s *Server) speech(w http.ResponseWriter, r *http.Request) {
 	}
 	if isStack {
 		e.Rule = "stack"
-		s.warmStack(st, entry)
+		if err := s.prepareStack(r.Context(), st, entry); err != nil {
+			fail(err)
+			return
+		}
+	} else if st, ok := s.audioStack(entry); ok {
+		if err := s.prepareStack(r.Context(), st, entry); err != nil {
+			fail(err)
+			return
+		}
 	}
 	e.Status = s.forwardLocal(w, r, "/v1/audio/speech", body, ctype)
 	s.record(e, start)
@@ -338,7 +476,15 @@ func (s *Server) transcription(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		e.Rule = "stack"
-		s.warmStack(st, st.Transcription)
+		if err := s.prepareStack(r.Context(), st, st.Transcription); err != nil {
+			fail(err)
+			return
+		}
+	} else if st, ok := s.audioStack(model); ok {
+		if err := s.prepareStack(r.Context(), st, model); err != nil {
+			fail(err)
+			return
+		}
 	}
 	e.Status = s.forwardLocal(w, r, "/v1/audio/transcriptions", body, ctype)
 	s.record(e, start)

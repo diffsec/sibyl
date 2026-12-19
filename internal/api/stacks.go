@@ -48,6 +48,7 @@ type StackFit struct {
 	Error   string           `json:"error,omitempty"`
 	Notes   []string         `json:"notes,omitempty"`
 	plan    llamaswap.StackPlan
+	preload []string // fixed entries that must be ready before elastic chat
 }
 
 // StackMemberFit is one member of a stack in its fit. GPUs are detected
@@ -261,6 +262,16 @@ func (s *Server) fitStack(name string, st stacks.Stack, installed []models.Model
 		chatGPUs = append(chatGPUs, idx)
 	}
 	sort.Ints(chatGPUs)
+	if chat.Engine == models.EngineStrata && chat.Family == models.StrataQwen4 {
+		for _, m := range installed {
+			if eff[m.ID].Embedding {
+				fit.preload = append(fit.preload, m.ID)
+			}
+		}
+		for _, member := range fit.Members {
+			fit.preload = append(fit.preload, member.Entry)
+		}
+	}
 	fit.Members = append([]StackMemberFit{{Member: members[0], Slots: chat.Slots(cs.Parallel),
 		GPUs: chatGPUs, Bytes: chatBytes, Measured: cfit.measured}}, fit.Members...)
 	fit.plan.Members = append([]llamaswap.StackMember{{Entry: members[0].Entry, Model: chat.ID, Settings: cs}}, fit.plan.Members...)
@@ -356,6 +367,40 @@ func (s *Server) stackChat(m models.Model, own models.Settings, minCtx int, hw h
 		}
 	}
 	st.CtxSize = cf.ctx
+	if m.Engine == models.EngineStrata && m.Family == models.StrataQwen4 {
+		used := hardware.ModelGPUs(st.Layout, false, hw, gpus)
+		// A spanning Qwen4 command uses only the first selected device.
+		if len(used) == 0 {
+			cf.err = fmt.Errorf("%s has no selected GPU", m.ID)
+			return st, cf
+		}
+		g := used[0]
+		peak := base[g.Index]
+		if measCtx != cf.ctx || m.Slots(meas.Parallel) != m.Slots(st.Parallel) ||
+			meas.Vision != m.VisionEnabled(st) || meas.ExpertCacheMiB <= 0 || meas.ExpertCacheMiB >= peak>>20 {
+			cf.err = fmt.Errorf("%s needs a matching expert cache measurement: set GPU %d, context %d, %d slots and the same vision setting on the model and measure it again",
+				m.ID, g.Index, cf.ctx, m.Slots(st.Parallel))
+			return st, cf
+		}
+		// Keep the runtime reserve (--vram-reserve-mib) in addition to
+		// stack headroom and retain a working cache for prompt processing.
+		const reserve = 1536 << 20
+		const workingCache = 1 << 30
+		cache := meas.ExpertCacheMiB << 20
+		minimum := peak - cache + min(cache, workingCache)
+		budget := int64(g.VRAMTotal) - held[g.Index] - stackHeadroom - reserve
+		if minimum > budget {
+			cf.err = fmt.Errorf("%s needs at least %.1f GiB on GPU %d at %d tokens, and %.1f GiB is free after reserves",
+				m.ID, gib(minimum), g.Index, cf.ctx, gib(max(budget, 0)))
+			return st, cf
+		}
+		cf.perGPU = map[int]int64{g.Index: min(peak, budget)}
+		if peak > budget {
+			cf.measured = false
+			cf.notes = append(cf.notes, fmt.Sprintf("%s loads last so its %.1f GiB standalone expert cache can shrink to fit the stack", m.ID, gib(cache)))
+		}
+		return st, cf
+	}
 	// The context beyond the measured one adds bytes_per_token, shared by
 	// the GPUs that the measurement used.
 	extra := int64(0)
@@ -451,6 +496,7 @@ func (s *Server) writeRouterStacks(fits []StackFit, served map[string]bool) erro
 			continue
 		}
 		ls := router.LocalStack{Name: f.Name, ChatModel: f.Stack.Chat, Context: f.ChatCtx, VoiceCloning: f.Stack.VoiceCloning}
+		ls.Preload = f.preload
 		for _, m := range f.Members {
 			ls.Members = append(ls.Members, m.Entry)
 			switch m.Role {
@@ -610,18 +656,30 @@ func (s *Server) saveStacks(f stacks.File) error {
 func (s *Server) loadStack(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	s.mu.Lock()
-	f, err := stacks.Load(s.Paths.stacksFile())
+	_, fits, err := s.stackState()
 	s.mu.Unlock()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	st, ok := f.Stacks[name]
-	if !ok {
+	i := slices.IndexFunc(fits, func(f StackFit) bool { return f.Name == name })
+	if i < 0 {
 		writeError(w, http.StatusNotFound, fmt.Errorf("no stack %q", name))
 		return
 	}
-	members := st.Members(name)
+	fit := fits[i]
+	if !fit.Fits {
+		writeError(w, http.StatusUnprocessableEntity, errors.New(fit.Error))
+		return
+	}
+	entries := fit.preload
+	if len(entries) != 0 {
+		entries = append(entries, fit.Members[0].Entry)
+	} else {
+		for _, member := range fit.Members {
+			entries = append(entries, member.Entry)
+		}
+	}
 	key := "stack:" + name
 	if !s.loads.start(key) {
 		writeError(w, http.StatusConflict, errString("the stack is already loading"))
@@ -631,15 +689,15 @@ func (s *Server) loadStack(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(context.Background(), loadTimeout)
 		defer cancel()
 		var err error
-		for _, m := range members {
-			if _, err = s.llamaSwapDo(ctx, http.MethodGet, "/upstream/"+url.PathEscape(m.Entry)+"/health"); err != nil {
-				s.Log.Warn("load stack member", "stack", name, "entry", m.Entry, "err", err)
+		for _, entry := range entries {
+			if _, err = s.llamaSwapDo(ctx, http.MethodGet, "/upstream/"+url.PathEscape(entry)+"/health"); err != nil {
+				s.Log.Warn("load stack member", "stack", name, "entry", entry, "err", err)
 				break
 			}
 		}
 		s.loads.finish(key, err)
 	}()
-	writeJSON(w, http.StatusAccepted, map[string]any{"status": "loading", "members": len(members)})
+	writeJSON(w, http.StatusAccepted, map[string]any{"status": "loading", "members": len(fit.Members)})
 }
 
 // The reference clips. Each is voices/<name>.wav or voices/<name>.mp3.
