@@ -1,0 +1,52 @@
+Strata v0.2.35 renders one [IMG] per picture but NCX consumes one per
+merged patch plus a row separator. Remove when upstream expands these
+before checking the context. See ncx_vision_img.cpp and ncx_vision.cu.
+
+--- a/terminal/serve/nemochonk_kind.py
++++ b/terminal/serve/nemochonk_kind.py
+@@ -147,6 +147,34 @@
+     return hy4_kind.write_images(sources, load, normalize, cancel, folder or Path(tempfile.gettempdir()) / "strata-nemochonk-images")
+ 
+ 
++def expand_images(ids, paths):
++    """Match ncx_load_image_rgb and ncx_vision_image_tokens on normalized files."""
++    from PIL import Image
++
++    if ids.count(10) != len(paths):
++        raise ValueError("the prompt and its images do not match")
++    out = []
++    start = 0
++    for path in paths:
++        pos = ids.index(10, start)
++        out.extend(ids[start:pos])
++        start = pos + 1
++        try:
++            with Image.open(path, formats=("JPEG", "PNG", "BMP", "GIF")) as image:
++                w, h = image.size
++        except (OSError, Image.DecompressionBombError) as exc:
++            raise ValueError("the image could not be read") from exc
++        ratio = max(w, h) / 1540
++        if ratio > 1:
++            # C++ std::round on positive dimensions, not ties-to-even.
++            w, h = int(w / ratio + 0.5), int(h / ratio + 0.5)
++        cols, rows = max(1, (w + 27) // 28), max(1, (h + 27) // 28)
++        out.extend(([10] * cols + [12]) * rows)
++        out[-1] = 13
++    out.extend(ids[start:])
++    return out
++
++
+ def _drop(args: list[str], flag: str) -> list[str]:
+     """`args` without `flag` and its value."""
+     out, i = [], 0
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -6246,6 +6246,8 @@
+                           f"this request may stay silent for up to {allow:.0f} s", flush=True)
+             else:
+                 self.embeddings.hy4 = written
++                if self.nemochonk:
++                    ids = nemochonk_kind.expand_images(ids, written)
+             images = []
+         if images:
+             if self.offline and any(src.startswith(("http://", "https://")) for src in images):
