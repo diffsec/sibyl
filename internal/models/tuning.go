@@ -113,6 +113,42 @@ func DrafterSpecType(arch string) string {
 // CacheTypes are the KV cache types that llama-server accepts.
 var CacheTypes = []string{"f32", "f16", "bf16", "q8_0", "q4_0", "q4_1", "iq4_nl", "q5_0", "q5_1"}
 
+var (
+	strataQwen4KVTypes   = []string{"int8", "fp16", "k8v4", "q4_0"}
+	strataInklingKVTypes = []string{"fp16", "fp8"}
+)
+
+// StrataKVTypes lists the cache formats supported by this native Strata engine.
+// A model run by another engine has no Strata KV setting.
+func (m Model) StrataKVTypes() []string {
+	if m.Engine != EngineStrata {
+		return nil
+	}
+	switch m.Family {
+	case StrataQwen4:
+		return strataQwen4KVTypes
+	case StrataInkling:
+		return strataInklingKVTypes
+	default:
+		return nil
+	}
+}
+
+// CheckStrataKV checks a cache format against the model's engine and family.
+func (m Model) CheckStrataKV(kv string) error {
+	if kv == "" {
+		return nil
+	}
+	types := m.StrataKVTypes()
+	if len(types) == 0 {
+		return errors.New("strata_kv: only Strata Inkling and Qwen4 support KV cache formats")
+	}
+	if !slices.Contains(types, kv) {
+		return fmt.Errorf("strata_kv %q: %s supports %s", kv, m.Family, strings.Join(types, ", "))
+	}
+	return nil
+}
+
 // typedFlags are the llama-server flags, with every alias, that the typed
 // settings own. Raw args must not set them, so each value has one source.
 var typedFlags = []string{

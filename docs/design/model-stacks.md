@@ -158,7 +158,7 @@ The result is `/var/lib/sibyl/config/measurements/<id>.json`, not `models.yaml`,
 
 The numbers above show the shape only. They are not measured values. `bytes[i][g]` is the VRAM on detected GPU `g` at `contexts[i]`, and `bytes_per_token` is the growth over all GPUs. Other processes that use a GPU during the measurement, such as ComfyUI, add to the figure.
 
-A measurement is valid for one image tag, because a new engine build can change the memory. After an update, the fit uses the old figure with a warning until the owner runs the measurement again. A stack with a Strata chat model and no measurement cannot be applied.
+A measurement is valid for one image tag, because a new engine build can change the memory. After an update, the fit uses the old figure with a warning until the owner runs the measurement again. A Strata stack needs a measurement for its model's KV cache format. A Qwen4 measurement from before the format was recorded cannot be used. Older Inkling measurements still apply to automatic precision.
 
 The measurement stops the models that llama-swap runs, like the benchmark. The TUI (`m`) and the console (Measure memory) start it, and the console says so on the Models page. One measurement or drafter test runs at a time.
 

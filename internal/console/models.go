@@ -149,7 +149,10 @@ func (c *Console) modelsPage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (c *Console) modelPage(w http.ResponseWriter, r *http.Request) {
-	id := r.URL.Query().Get("id")
+	c.modelForm(w, r, r.URL.Query().Get("id"), nil, nil)
+}
+
+func (c *Console) modelForm(w http.ResponseWriter, r *http.Request, id string, posted *modelform.Form, saveErr error) {
 	list, err := c.client.Models(r.Context())
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
@@ -223,6 +226,9 @@ func (c *Console) modelPage(w http.ResponseWriter, r *http.Request) {
 	}
 	spec := slices.DeleteFunc(slices.Clone(models.SpecTypes), func(s string) bool { return s == "none" })
 	form := modelform.FromSettings(m.Settings)
+	if posted != nil {
+		form = *posted
+	}
 	type adapterRow struct {
 		ID, Size, Scale string
 		On              bool
@@ -236,6 +242,9 @@ func (c *Console) modelPage(w http.ResponseWriter, r *http.Request) {
 		advisors = client.AdvisorChoices(rc)
 	}
 	data := pageData(r)
+	if saveErr != nil {
+		data["FlashError"] = saveErr.Error()
+	}
 	for k, v := range map[string]any{
 		"Model": m, "Head": head, "Fit": fitText(&m), "Form": form, "Adapters": adapters,
 		"AdapterExample": models.AdapterName(m.ID, "<adapter>"),
@@ -243,10 +252,15 @@ func (c *Console) modelPage(w http.ResponseWriter, r *http.Request) {
 		"SpecTypes": spec, "MoE": moe, "Reasoning": reasoningControl(m), "Advisors": advisors,
 		"VisionMemory":  gib(m.VisionWeights(models.Settings{})),
 		"EngineContext": engineCtx, "EngineNote": engineNote,
+		"StrataKVTypes": m.StrataKVTypes(), "StrataKVHelp": modelform.StrataKVHelp(m.Model),
 	} {
 		data[k] = v
 	}
-	c.render(w, r, http.StatusOK, "model", data)
+	status := http.StatusOK
+	if saveErr != nil {
+		status = http.StatusUnprocessableEntity
+	}
+	c.render(w, r, status, "model", data)
 }
 
 // formFromPost reads the settings form. The field names are the
@@ -263,6 +277,7 @@ func formFromPost(r *http.Request) modelform.Form {
 		RepeatPenalty: sampling.RepeatPenalty, PresencePenalty: sampling.PresencePenalty,
 		SpecTypes: r.PostForm["spectypes"], DraftModel: v("draftmodel"), DraftMax: v("draftmax"), DraftMin: v("draftmin"),
 		NgramModMin: v("ngrammodmin"), NgramModMax: v("ngrammodmax"), KVTypeK: v("kvtypek"), KVTypeV: v("kvtypev"),
+		StrataKV:  v("stratakv"),
 		MoELayers: v("moelayers"), MoECacheMiB: v("moecachemib"), Fit: v("fit"), Preset: sampling.Preset, Args: v("args"),
 		ReasoningVar: v("reasoningvar"), Reasoning: v("reasoning"),
 		Adapters: r.PostForm["adapters"], AdapterScales: adapterScales(r, r.PostForm["adapters"]),
@@ -302,12 +317,17 @@ func (c *Console) saveModel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PostFormValue("id")
-	s, err := formFromPost(r).Settings()
+	form := formFromPost(r)
+	s, err := form.Settings()
 	if err != nil {
-		c.back(w, r, "models/edit?"+url.Values{"id": {id}}.Encode(), "", err)
+		c.modelForm(w, r, id, &form, err)
 		return
 	}
 	res, err := c.client.SetModel(r.Context(), id, s)
+	if err != nil {
+		c.modelForm(w, r, id, &form, err)
+		return
+	}
 	done := "saved " + id
 	for _, is := range res.Issues {
 		done += "; " + is.ID + ": " + is.Reason

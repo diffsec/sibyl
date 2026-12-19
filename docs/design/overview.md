@@ -200,7 +200,7 @@ A Strata model is one `.strata` pack from the Strata project (`github.com/Niko12
 | Family | Repository | Engine | Packs |
 |---|---|---|---|
 | `inkling` | `strata-engine/Inkling-2-Mini-Strata` | `strata-inkling` | `Inkling-2-Mini-SQ-10`, `-SQ-15`, `-SQ-20` |
-| `qwen4` | `strata-engine/Qwen4-35B-A3B-Strata` | `strata-q4-lite` | `Qwen4-35B-A3B-Compact`, `-Balanced`, `-Ultra` |
+| `qwen4` | `strata-engine/Qwen4-35B-A3B-Strata` | `strata` | `Qwen4-35B-A3B-Compact`, `-Balanced`, `-Ultra` |
 
 Hy4-Flash is not supported. Its engine needs 64 GiB of RAM and a 67.6 GB Engram file, and the test host has 62 GiB. The DFlash2 drafter for Inkling (`strata-engine/Inkling-2-Mini-DFlash2`) is not wired in yet.
 
@@ -212,17 +212,18 @@ The model's llama-swap command is `containers/llama-swap/strata-launch.py`. It w
 
 - The server listens on loopback. Its `allowed_hosts` includes `llama-swap` because llama-swap forwards `Host: llama-swap:8080` from the router and the System API.
 - `inkling` runs `strata-inkling --native <pack> --max-context <ctx>`. The server builds the tokenizer from `tokenizer.json` and `chat_template.jinja` beside the pack.
-- `qwen4` runs `strata-q4-lite --model <pack> --ple-gguf <PLE> --max-ctx <ctx>`, and adds `--mtp <MTP> --spec 2` when the MTP head is in the folder. The launcher converts `tokenizer/` with the project's `strata_tokenizer.extract_hf`, because the server reads `vocab.json`, `merges.txt` and `token_type.json`, which the repository does not ship.
-- For image input both engines take `--vision` and the path of the family's native vision pack. Inkling prefers the aligned v2 file and can also use the original. No separate llama.cpp projector is needed.
+- `qwen4` uses the main `strata` engine. On first load Strata converts the dense weights, tokenizer and any MTP head for that engine. It reads experts from the original pack and the n-gram table from the PLE file. The conversion runs offline in `/app/.cache/strata`, not in the read-only model folder or the small `/tmp` filesystem. Stack aliases share the conversion.
+- Inkling reads the native vision pack directly. For Qwen4 the launcher converts the vision pack for Strata's CPU image reader. Neither family needs a separate projector download.
+- `strata_kv` selects a single cache format for the engine. Unlike llama.cpp, Strata does not take independent K and V settings.
 - The context comes from the model's `ctx_size`. With no setting it is 32768 (`models.StrataDefaultContext`).
 - It removes `GPU_MAX_HW_QUEUES` from the environment, for the same reason as for Edge0.
-- On two GPUs, `inkling` gets a list of GPUs, which gives the engine's expert parallel mode. `strata-q4-lite` runs on one GPU, so the generator places a spanning Qwen4 model on GPU 0 and reports it.
+- On two GPUs, `inkling` gets a list of GPUs, which gives the engine's expert parallel mode. Sibyl runs Qwen4 on one GPU, so the generator places a spanning Qwen4 model on GPU 0 and reports it.
 
-`strata-q4-lite` keeps the PLE table in system RAM. The Strata load check budgets for the table and, with image input, twice the vision file size for the CPU reader. It leaves another 2 GiB free. The load route and the launcher refuse a load when `MemAvailable` is lower. The TUI and the console offer the layout, context size, parallel requests, sampling defaults, hidden flag and, when the vision pack is installed, image input. The benchmark and the optimizer refuse a Strata model.
+The Strata load check budgets for the Qwen4 PLE table and, with image input, twice the vision file size for the CPU reader. It leaves another 2 GiB free. The load route and the launcher refuse a load when `MemAvailable` is lower. The TUI and the console offer the layout, context size, KV cache format, parallel requests, sampling defaults, hidden flag and, when the vision pack is installed, image input. The benchmark and the optimizer refuse a Strata model.
 
 The download picker offers one variant for each pack at the root of a Strata repository (`hf.strataVariants`). A variant holds the pack, the JSON and Jinja files at the root and in `tokenizer/`, the matching vision pack if present and, for `qwen4`, the Q4 PLE table and the MTP head. A Qwen4 pack without the table or MTP head is not offered. The fit estimate budgets for the vision weights and the reader's working memory. The search asks Hugging Face for the `gguf` and the `strata` tags.
 
-On the test host, through the launcher in the llama-swap container, at 32768 tokens of context:
+On the test host, before the move to the main Qwen4 engine, at 32768 tokens of context:
 
 | Model | GPUs | Prompt | Decode |
 |---|---|---|---|

@@ -16,6 +16,13 @@
     {{template "slots" .}}
   </div>
   <p class="muted">{{.Model.SlotHint}}</p>
+  {{if .StrataKVTypes}}
+  <label>Strata KV cache <select name="stratakv" aria-describedby="strata-kv-help">
+    <option value=""{{if eq $f.StrataKV ""}} selected{{end}}>{{if eq .Model.Family "qwen4"}}Default (int8, recommended){{else}}Automatic (Strata default){{end}}</option>
+    {{range .StrataKVTypes}}<option value="{{.}}"{{if eq . $f.StrataKV}} selected{{end}}>{{.}}</option>{{end}}
+  </select></label>
+  <p class="muted" id="strata-kv-help">{{.StrataKVHelp}}</p>
+  {{end}}
   {{template "vision" .}}
   <label class="check"><input type="checkbox" name="hidden"{{if $f.Hidden}} checked{{end}}> Hide from the model list</label>
 </section>

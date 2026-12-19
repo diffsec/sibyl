@@ -41,6 +41,7 @@ type Form struct {
 	NgramModMax     string
 	KVTypeK         string
 	KVTypeV         string
+	StrataKV        string // empty = the Strata family default
 	MoELayers       string // empty, "all", or a number of layers
 	MoECacheMiB     string
 	Fit             string // quality (or empty) or context
@@ -90,6 +91,7 @@ func FromSettings(s models.Settings) Form {
 		NgramModMax:     FmtInt(s.Speculative.NgramModMax),
 		KVTypeK:         s.KVCache.TypeK,
 		KVTypeV:         s.KVCache.TypeV,
+		StrataKV:        s.StrataKV,
 		MoELayers:       FmtMoELayers(s.MoE.CPULayers),
 		Fit:             string(s.Fit),
 		Preset:          s.Preset,
@@ -199,6 +201,7 @@ func (f Form) Settings() (models.Settings, error) {
 		Preset:    f.Preset,
 		SplitMode: f.SplitMode,
 		Backend:   f.Backend,
+		StrataKV:  f.StrataKV,
 	}
 	if f.Vision != "" {
 		switch f.Vision {
@@ -314,6 +317,15 @@ func (f Form) Settings() (models.Settings, error) {
 		s.Speculative.DraftModel = f.DraftModel
 	}
 	return s, nil
+}
+
+// StrataKVHelp describes the cache precision choices supported by this pack.
+func StrataKVHelp(m models.Model) string {
+	const stacks = " Changing the format disables stacks with existing memory measurements until you measure the model again."
+	if m.Family == models.StrataInkling {
+		return "Empty uses Strata's automatic cache choice. fp16 keeps full cache precision and uses more GPU memory; fp8 reduces cache memory with a precision tradeoff." + stacks
+	}
+	return "Empty uses Strata's recommended int8 cache. fp16 keeps full cache precision and uses more GPU memory; k8v4 uses 8-bit keys and 4-bit values, and q4_0 uses 4-bit keys and values. Lower precision saves cache memory but can reduce answer quality." + stacks
 }
 
 // NumberCheck is a form validator for optional numbers.

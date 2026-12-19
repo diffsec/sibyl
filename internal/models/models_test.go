@@ -122,7 +122,10 @@ func TestSettingsValidate(t *testing.T) {
 
 func TestSettingsRoundTrip(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "models.yaml")
-	in := map[string]Settings{"a": {Layout: "gpu:0", CtxSize: 8192, Args: []string{"--temp=0.7"}}}
+	in := map[string]Settings{
+		"a":      {Layout: "gpu:0", CtxSize: 8192, Args: []string{"--temp=0.7"}},
+		"strata": {StrataKV: "k8v4", KVCache: KVCache{TypeK: "q8_0"}},
+	}
 	if err := SaveSettings(path, in); err != nil {
 		t.Fatal(err)
 	}
@@ -132,6 +135,9 @@ func TestSettingsRoundTrip(t *testing.T) {
 	}
 	if out["a"].Layout != "gpu:0" || out["a"].CtxSize != 8192 || out["a"].Args[0] != "--temp=0.7" {
 		t.Errorf("round trip = %+v", out)
+	}
+	if out["a"].StrataKV != "" || out["strata"].StrataKV != "k8v4" || out["strata"].KVCache.TypeK != "q8_0" {
+		t.Errorf("separate cache settings round trip = %+v", out)
 	}
 }
 

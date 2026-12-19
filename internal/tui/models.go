@@ -17,6 +17,7 @@ import (
 	"github.com/diffsec/sibyl/internal/download"
 	"github.com/diffsec/sibyl/internal/gpu"
 	"github.com/diffsec/sibyl/internal/hardware"
+	"github.com/diffsec/sibyl/internal/modelform"
 	"github.com/diffsec/sibyl/internal/models"
 )
 
@@ -302,6 +303,18 @@ func (v *modelsView) engineForm(m client.Model, layouts []huh.Option[string]) te
 		fields = append(fields, parallelField(m, &f.Parallel))
 	}
 	fields = append(fields, contextSize, huh.NewConfirm().Title("Hide from the model list").Value(&f.Hidden))
+	if types := m.StrataKVTypes(); len(types) > 0 {
+		label := "Default (int8, recommended)"
+		if m.Family == models.StrataInkling {
+			label = "Automatic (Strata default)"
+		}
+		choices := []huh.Option[string]{huh.NewOption(label, "")}
+		for _, value := range types {
+			choices = append(choices, huh.NewOption(value, value))
+		}
+		fields = append(fields, huh.NewSelect[string]().Title("Strata KV cache").Inline(true).
+			Options(choices...).Value(&f.StrataKV).Description(modelform.StrataKVHelp(m.Model)))
+	}
 	groups := []*huh.Group{modelGroup(m, f, fields...)}
 	if m.Engine == models.EngineStrata {
 		groups = append(groups, modelSamplingGroup(m, f))
@@ -475,6 +488,9 @@ func (v *modelsView) update(msg tea.Msg) tea.Cmd {
 		return nil
 	case modelSaved:
 		if msg.err != nil {
+			if i := slices.IndexFunc(v.list, func(m client.Model) bool { return m.ID == msg.id }); i >= 0 {
+				return tea.Batch(v.editFormWith(v.list[i], v.fields), note(false, "save %s: %v", msg.id, msg.err))
+			}
 			return note(false, "save %s: %v", msg.id, msg.err)
 		}
 		text := "saved " + msg.id
@@ -649,6 +665,9 @@ func summary(s models.Settings) string {
 	if s.KVCache.TypeK != "" {
 		parts = append(parts, "kv "+s.KVCache.TypeK)
 	}
+	if s.StrataKV != "" {
+		parts = append(parts, "Strata KV "+s.StrataKV)
+	}
 	if r := s.Reasoning; r != nil {
 		parts = append(parts, r.Var+" "+r.Value)
 	}
@@ -768,6 +787,16 @@ func (v *modelsView) details(m client.Model) string {
 			parallel = strconv.Itoa(m.Settings.Parallel)
 		}
 		fmt.Fprintf(&b, "Parallel requests  %s\n", parallel)
+	}
+	if len(m.StrataKVTypes()) > 0 {
+		cache := m.Settings.StrataKV
+		if cache == "" {
+			cache = "int8 (Strata default)"
+			if m.Family == models.StrataInkling {
+				cache = "automatic (Strata default)"
+			}
+		}
+		fmt.Fprintf(&b, "Strata KV cache  %s\n", cache)
 	}
 	if f := m.Fit; f != nil {
 		ctx := fmt.Sprintf("%s tokens", thousands(f.Ctx))

@@ -166,15 +166,16 @@ Each model in `GET /models` has these fields:
 | `fit` | The context size and KV cache types that the model runs with, where Sibyl chooses them |
 | `meta` | What the model file says about its context, and `base_repos`, the Hugging Face repositories in its `general.base_model.*` keys. Missing if the file header cannot be read. |
 | `benchmark` | The last benchmark, if one ran |
-| `measured` | The last measurement, if one ran: `image_tag`, `parallel` (if set), `contexts`, `bytes` (the VRAM on each detected GPU at each context) and `bytes_per_token` for a chat model. `stale` is `true` when the running image differs from `image_tag`. |
+| `measured` | The last measurement, if one ran: `image_tag`, `parallel` (if set), `strata_kv` (the measured Strata format, omitted for automatic Inkling), `contexts`, `bytes` (the VRAM on each detected GPU at each context) and `bytes_per_token` for a chat model. `stale` is `true` when the running image differs from `image_tag`. Stack fit checks the cache format separately. |
 | `drafter` | `true` for a DFlash or EAGLE-3 drafter. llama-swap, the router and the Ollama list do not serve it, and it has no `fit`. |
 | `drafters` | The number of drafters on Hugging Face, from the last search. Missing until a search finishes. `GET /models` starts the searches in the background. |
 | `kind` | `speech` or `transcription` for a voice model, which Sibyl reads from its `mmproj` file. Missing for a chat or embedding model. A voice model has no `fit`, and it reports `vision` as `false`. |
 | `adapter` | `true` for a GGUF file with `general.type` `adapter`. llama-swap, the router and the Ollama list do not serve it alone, and it has no `fit` and no settings. `meta.adapter` gives its `type`, its `alpha`, and `alora` for an activated LoRA. |
 
-The settings body of `PUT /models/{id}` has these fields: `layout`, `ctx_size`, `embedding`, `hidden`, `vision`, `sampling`, `speculative`, `kv_cache`, `moe`, `fit`, `preset`, `reasoning`, `parallel`, `tensor_split`, `batch`, `ubatch`, `split_mode`, `backend`, `lora` and `args`. [Configuration](configuration.md) describes each field and its range. The route returns `404` for a model that is not installed. It returns `422` in these cases:
+The settings body of `PUT /models/{id}` has these fields: `layout`, `ctx_size`, `embedding`, `hidden`, `vision`, `sampling`, `speculative`, `kv_cache`, `strata_kv`, `moe`, `fit`, `preset`, `reasoning`, `parallel`, `tensor_split`, `batch`, `ubatch`, `split_mode`, `backend`, `lora` and `args`. [Configuration](configuration.md) describes each field and its range. The route returns `404` for a model that is not installed. It returns `422` in these cases:
 
 - A value is out of range.
+- `strata_kv` is set on a non-Strata model or names a format unsupported by the pack's family.
 - `vision` is `true` without a matching companion, or for an embedding model, a drafter or a voice model.
 - `embedding` is `true` for a voice model.
 - `moe` is set, but the model file has no experts.
@@ -248,7 +249,7 @@ The fit runs in three steps:
 
 1. The embedding models keep their memory.
 2. Each voice member goes to the GPU with the most free memory. Its memory is its measurement (`POST /models/{id}/measure`), or else twice its files and 1 GiB.
-3. The chat model fits in what is left. A GGUF model gets the context fit, as when it runs alone. A Strata or Edge0 model needs a measurement. Its context is its `ctx_size`, or else 32,768 tokens or `min_ctx`, whichever is larger.
+3. The chat model fits in what is left. A GGUF model gets the context fit, as when it runs alone. A Strata or Edge0 model needs a measurement. A Strata measurement must match the model's KV cache format. Its context is its `ctx_size`, or else 32,768 tokens or `min_ctx`, whichever is larger.
 
 The fit leaves 512 MiB free on each GPU. A stack fit has the fields `name`, `stack`, `members` (each with `entry`, `model`, `role`, `voice`, `speaker`, `parallel`, `slots`, `gpus`, `bytes` and `measured`), `gpus` (each with `index`, `total_bytes`, `embedding_bytes`, `voice_bytes` and `chat_bytes`), `chat_ctx`, `fits`, `error` and `notes`. `parallel` is the optional override; `slots` includes inheritance (0 for an engine-selected count). These are settings, not live occupancy. `chat_ctx` is per request. Notes flag missing measurements, a different image or slot count, and the extra memory concurrent Strata requests can use.
 

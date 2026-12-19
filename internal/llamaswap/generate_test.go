@@ -341,6 +341,31 @@ func TestGenerateStrata(t *testing.T) {
 		t.Errorf("qwen4 cmd = %q, want %q", cmd, want)
 	}
 
+	for _, m := range both {
+		for _, kv := range m.StrataKVTypes() {
+			cfg, issues := Generate(twoGPUs(hardware.LayoutPin), []models.Model{m},
+				map[string]models.Settings{m.ID: {StrataKV: kv}})
+			if len(issues) != 0 || !strings.Contains(cfg.Models[m.ID].Cmd, " --kv "+kv) {
+				t.Errorf("%s cache %s: config = %+v, issues = %+v", m.ID, kv, cfg.Models, issues)
+			}
+		}
+	}
+	for _, tc := range []struct {
+		m  models.Model
+		kv string
+	}{
+		{q4, "fp8"}, {q4, "unknown"}, {ink, "int8"},
+		{models.Model{ID: "gguf", Path: "model.gguf"}, "fp16"},
+		{models.Model{ID: "edge0", Path: "edge0", Engine: models.EngineEdge0}, "fp16"},
+		{models.Model{ID: "unknown", Engine: models.EngineStrata, Family: "unknown"}, "int8"},
+	} {
+		cfg, issues := Generate(twoGPUs(hardware.LayoutPin), []models.Model{tc.m},
+			map[string]models.Settings{tc.m.ID: {StrataKV: tc.kv}})
+		if len(cfg.Models) != 0 || len(issues) != 1 || !issues[0].Skipped || !strings.Contains(issues[0].Reason, "strata_kv") {
+			t.Errorf("%s cache %s: config = %+v, issues = %+v", tc.m.ID, tc.kv, cfg.Models, issues)
+		}
+	}
+
 	settings[ink.ID] = models.Settings{Parallel: 64}
 	settings[q4.ID] = models.Settings{Parallel: 9}
 	cfg, issues = Generate(twoGPUs(hardware.LayoutSpan), both, settings)
@@ -553,12 +578,15 @@ func TestGenerateStacks(t *testing.T) {
 	settings := map[string]models.Settings{"embed": {Embedding: true}}
 	plans := []StackPlan{
 		{Name: "hermes", Members: []StackMember{
-			{Entry: "hermes.chat", Model: "inkling", Settings: models.Settings{CtxSize: 65536}},
+			{Entry: "hermes.chat", Model: "inkling", Settings: models.Settings{CtxSize: 65536, StrataKV: "fp8"}},
 			{Entry: "hermes.speech.default", Model: "vox", Settings: models.Settings{Layout: "gpu:0", CtxSize: 4096}},
 		}},
 		{Name: "broken", Members: []StackMember{
 			{Entry: "broken.chat", Model: "inkling"},
 			{Entry: "broken.speech.default", Model: "gone"},
+		}},
+		{Name: "invalid-cache", Members: []StackMember{
+			{Entry: "invalid-cache.chat", Model: "inkling", Settings: models.Settings{StrataKV: "int8"}},
 		}},
 	}
 	cfg, issues := GenerateStacks(twoGPUs(hardware.LayoutSpan), ms, settings, plans)
@@ -570,6 +598,9 @@ func TestGenerateStacks(t *testing.T) {
 	if !strings.Contains(chat.Cmd, "--alias hermes.chat ") {
 		t.Errorf("stack shares the standalone Strata work directory: %s", chat.Cmd)
 	}
+	if !strings.Contains(chat.Cmd, " --kv fp8") || strings.Contains(cfg.Models["inkling"].Cmd, " --kv ") {
+		t.Errorf("stack cache setting leaked or was lost: stack = %q, standalone = %q", chat.Cmd, cfg.Models["inkling"].Cmd)
+	}
 	vox := cfg.Models["hermes.speech.default"]
 	if !vox.Unlisted || !strings.Contains(vox.Cmd, "--device ROCm0") || !strings.Contains(vox.Cmd, "--ctx-size 4096") {
 		t.Errorf("speech entry = %+v", vox)
@@ -579,6 +610,9 @@ func TestGenerateStacks(t *testing.T) {
 	}
 	if _, ok := cfg.Models["broken.chat"]; ok {
 		t.Error("a stack with a missing member got entries")
+	}
+	if _, ok := cfg.Models["invalid-cache.chat"]; ok {
+		t.Error("a stack with an unsupported cache format got an entry")
 	}
 	var lost bool
 	for _, is := range issues {
