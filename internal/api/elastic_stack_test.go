@@ -12,8 +12,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/diffsec/sibyl/internal/gpu"
+	"github.com/diffsec/sibyl/internal/hardware"
 	"github.com/diffsec/sibyl/internal/models"
 	"github.com/diffsec/sibyl/internal/router"
+	"github.com/diffsec/sibyl/internal/stacks"
 )
 
 func TestElasticStack(t *testing.T) {
@@ -167,5 +170,42 @@ func TestNemoChonkStack(t *testing.T) {
 	if err := json.Unmarshal(raw, &fits); err != nil || len(fits) != 1 || !fits[0].Fits ||
 		fits[0].GPUs[0].Chat != 0 || fits[0].GPUs[1].Chat != 22<<30 {
 		t.Fatalf("stack did not reserve the peak on one GPU: %s", raw)
+	}
+}
+
+func TestNemoChonkReservesCardBeforeVoices(t *testing.T) {
+	f := newFixture(t)
+	const gib = 1 << 30
+	hw := hardware.Config{Backend: hardware.BackendHIP, GPUs: []int{0, 1}, Layout: hardware.LayoutSpan}
+	gpus := []gpu.GPU{{Index: 0, VRAMTotal: 24 * gib}, {Index: 1, VRAMTotal: 24 * gib}}
+	installed := []models.Model{
+		{ID: "nano", Engine: models.EngineStrata, Family: models.StrataNemoChonk},
+		{ID: "vox", Kind: models.KindSpeech},
+		{ID: "box", Kind: models.KindSpeech},
+	}
+	st := stacks.Stack{Chat: "nano", Speech: []stacks.Voice{{Name: "default", Model: "vox"}, {Name: "expressive", Model: "box"}}}
+	settings := map[string]models.Settings{"nano": {Layout: "gpu:0", CtxSize: 262144}}
+	for id, peak := range map[string][]int64{"nano": {22 * gib, 65536}, "vox": {0, 7 * gib}, "box": {0, 3 * gib}} {
+		raw, err := json.Marshal(Measurement{Model: id, ImageTag: f.server.ImageTag, Contexts: []int{262144}, Bytes: [][]int64{peak}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(t, f.paths.measureFile(id), string(raw))
+	}
+	resident := map[int]int64{1: 2 * gib}
+	fit := f.server.fitStack("trial", st, installed, settings, settings, hw, gpus, resident)
+	if !fit.Fits || fit.GPUs[0].Chat != 22*gib || fit.GPUs[0].Voice != 0 ||
+		fit.GPUs[1].Voice != 10*gib || fit.GPUs[1].Embedding != 2*gib {
+		t.Fatalf("unexpected reservation: %+v", fit)
+	}
+	for _, member := range fit.plan.Members[1:] {
+		if member.Settings.Layout != "gpu:1" {
+			t.Errorf("%s assigned %s", member.Entry, member.Settings.Layout)
+		}
+	}
+	// The second voice must not consume chat memory or the 512 MiB margin.
+	resident[1] = 14 * gib
+	if fit := f.server.fitStack("trial", st, installed, settings, settings, hw, gpus, resident); fit.Fits {
+		t.Fatal("admitted two voices without headroom")
 	}
 }

@@ -110,9 +110,8 @@ func (s *Server) fitStacks(f stacks.File, installed []models.Model, settings, ef
 	return out
 }
 
-// fitStack runs the fit of one stack, in three steps: the embedding
-// models keep their memory, each voice member goes to the GPU with the
-// most free memory, and the chat model fits in what is left.
+// fitStack reserves fixed placements before distributing voices. Chat
+// models with adjustable memory budgets fit around the resulting placement.
 func (s *Server) fitStack(name string, st stacks.Stack, installed []models.Model, settings, eff map[string]models.Settings,
 	hw hardware.Config, gpus []gpu.GPU, resident map[int]int64) StackFit {
 	fit := StackFit{Name: name, Stack: st, plan: llamaswap.StackPlan{Name: name}}
@@ -160,6 +159,47 @@ func (s *Server) fitStack(name string, st stacks.Stack, installed []models.Model
 	}
 
 	members := st.Members(name)
+	chat := byID[st.Chat]
+	own := settings[chat.ID]
+	if st.Parallel != 0 {
+		own.Parallel = st.Parallel
+	}
+	if err := chat.CheckStrataKV(own.StrataKV); err != nil {
+		return fail("%s: %v", members[0].Entry, err)
+	}
+	if err := chat.CheckSlots(own.Parallel); err != nil {
+		return fail("%s: %v", members[0].Entry, err)
+	}
+	defaults := st.Sampling
+	if st.Preset != "" {
+		preset, err := models.PresetSampling(st.Preset, s.modelMeta(chat))
+		if err != nil {
+			return fail("%s: %v", members[0].Entry, err)
+		}
+		defaults = defaults.Merge(preset)
+	}
+	// The model's own preset is already resolved in eff. Do not change the
+	// standalone entry or any other stack that uses this model.
+	own.Sampling = defaults.Merge(eff[chat.ID].Sampling)
+	own.Preset = ""
+	if err := chat.CheckSampling(own.Sampling); err != nil {
+		return fail("%s: %v", members[0].Entry, err)
+	}
+	// NCX cannot lend its measured peak to a voice. Reserve it on its
+	// selected card now, even though the engine itself still loads last.
+	fixed := chat.Family == models.StrataNemoChonk
+	var cs models.Settings
+	var cfit chatFit
+	if fixed {
+		cs, cfit = s.stackChat(chat, own, st.MinCtx, hw, gpus, held, byID)
+		if cfit.err != nil {
+			return fail("stack %s: %v", name, cfit.err)
+		}
+		for idx, b := range cfit.perGPU {
+			held[idx] += b
+		}
+	}
+
 	for _, mem := range members {
 		if mem.Role == stacks.RoleChat {
 			continue
@@ -215,35 +255,11 @@ func (s *Server) fitStack(name string, st stacks.Stack, installed []models.Model
 		fit.plan.Members = append(fit.plan.Members, llamaswap.StackMember{Entry: mem.Entry, Model: m.ID, Settings: ms})
 	}
 
-	chat := byID[st.Chat]
-	own := settings[chat.ID]
-	if st.Parallel != 0 {
-		own.Parallel = st.Parallel
-	}
-	if err := chat.CheckStrataKV(own.StrataKV); err != nil {
-		return fail("%s: %v", members[0].Entry, err)
-	}
-	if err := chat.CheckSlots(own.Parallel); err != nil {
-		return fail("%s: %v", members[0].Entry, err)
-	}
-	defaults := st.Sampling
-	if st.Preset != "" {
-		preset, err := models.PresetSampling(st.Preset, s.modelMeta(chat))
-		if err != nil {
-			return fail("%s: %v", members[0].Entry, err)
+	if !fixed {
+		cs, cfit = s.stackChat(chat, own, st.MinCtx, hw, gpus, held, byID)
+		if cfit.err != nil {
+			return fail("stack %s: %v%s", name, cfit.err, biggest(fit.Members))
 		}
-		defaults = defaults.Merge(preset)
-	}
-	// The model's own preset is already resolved in eff. Do not change the
-	// standalone entry or any other stack that uses this model.
-	own.Sampling = defaults.Merge(eff[chat.ID].Sampling)
-	own.Preset = ""
-	if err := chat.CheckSampling(own.Sampling); err != nil {
-		return fail("%s: %v", members[0].Entry, err)
-	}
-	cs, cfit := s.stackChat(chat, own, st.MinCtx, hw, gpus, held, byID)
-	if cfit.err != nil {
-		return fail("stack %s: %v%s", name, cfit.err, biggest(fit.Members))
 	}
 	fit.Notes = append(fit.Notes, cfit.notes...)
 	if st.MinCtx > 0 && cfit.ctx < st.MinCtx {
