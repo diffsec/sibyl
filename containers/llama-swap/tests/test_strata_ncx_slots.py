@@ -320,9 +320,12 @@ class NativeSlots(unittest.TestCase):
         args = nemochonk_kind.engine_args(cfg, announce=False)
         self.assertIn("--dynamic-prefill", args)
         self.assertNotIn("--tmax", args)
-        for flag, key in (("--no-weighted-prefill", "NCX_WEIGHTED_PREFILL"), ("--no-tail-cache", "NCX_TAIL_CACHE")):
+        self.assertNotIn("NCX_BATCH_MOE", cfg["env"])
+        for flag, key, value in (("--no-weighted-prefill", "NCX_WEIGHTED_PREFILL", "0"),
+                                 ("--no-tail-cache", "NCX_TAIL_CACHE", "0"),
+                                 ("--batch-moe", "NCX_BATCH_MOE", "1")):
             policy = json.loads(subprocess.check_output([*cmd, "nemochonk", "--dynamic-prefill", flag]))
-            self.assertEqual(policy["env"], {**cfg["env"], key: "0"})
+            self.assertEqual(policy["env"], {**cfg["env"], key: value})
             for invalid in ([flag], ["--dynamic-prefill", "--parallel", "1", flag]):
                 bad = subprocess.run([*cmd, "nemochonk", *invalid], capture_output=True)
                 self.assertNotEqual(bad.returncode, 0)

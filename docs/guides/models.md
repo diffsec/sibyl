@@ -369,6 +369,8 @@ Two Dynamic text readers give the chat with less uncached work up to three reads
 
 To compare these policies independently, add `--no-weighted-prefill` or `--no-tail-cache` to the model's `args` list. Both switches apply only to two-slot Dynamic mode. Remove both for the defaults.
 
+Add `--batch-moe` to `args` to run two text replies or two similarly sized prompt reads in one expert batch. Each request keeps its own attention cache, recurrent state and sampler. The two readers share the existing chunk budget, not two full chunks. Images, interrupted chunks and a reply competing with a prompt use the normal scheduler. With weighted reads on, substantially different prompt lengths still favor the shorter read. Batching is off by default; remove the flag to switch it off.
+
 Each slot reserves a full cache. Choose `int8` under **Strata KV cache** to reduce key and value storage; the attention index stays at BF16. Two INT8 slots still use more memory than one BF16 slot and can displace experts from the GPU. Measure again after an image update or a change to context, slot count, GPU, vision or cache format before using a stack.
 
 ## Qwen4-35B-A3B
