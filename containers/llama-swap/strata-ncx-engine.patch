@@ -1,5 +1,5 @@
-Strata v0.2.35: enable Q8_0 K/V and interleaved BGEN for the HIP pack runtime.
-Remove together with the server patch when upstream NCX supports both options.
+Strata v0.2.35: interleaved NCX reads, INT8 KV and optional shared prefill scratch on HIP.
+Apply to the pinned engine together with the corresponding server patch.
 
 --- a/engine/src/nemochonk/ncx/ncx_main.cu
 +++ b/engine/src/nemochonk/ncx/ncx_main.cu
@@ -41,7 +41,44 @@ Remove together with the server patch when upstream NCX supports both options.
      ncx::KvArena kv_arena;      // elastic KV (NCX_ELASTIC_KV=1): mapped as the context grows, unmapped by reset()
      bool kv_elastic = false;
      size_t kv_logged = 0;
-@@ -502,24 +519,23 @@
+@@ -299,6 +316,16 @@
+     int pp_max = []() { const char* v = std::getenv("NCX_PP_CHUNK"); return v ? std::atoi(v) : 4096; }();  // 0 / <= Tmax: off
+ #endif
+     bool pp_on = false;
++    bool dynamic_prefill = false;
++    unsigned long long pp_borrows = 0, pp_returns = 0;
++    void pp_report() const {
++        if (!dynamic_prefill) return;
++        // The server consumes INFO expert_slots updates outside the token stream.
++        std::printf("INFO expert_slots=%d prefill_active=%d prefill_borrows=%llu prefill_returns=%llu prefill_borrowed_mib=%zu\n",
++                    tier.nslots - (pp_on ? pp_evicted : 0), pp_on ? pp_T : 0, pp_borrows, pp_returns,
++                    pp_on ? pp_arena_bytes >> 20 : (size_t)0);
++        std::fflush(stdout);
++    }
+ #if defined(STRATA_USE_HIP)
+     bool pp_defer = []() { const char* v = std::getenv("NCX_PP_DEFER"); return v != nullptr && std::atoi(v) != 0; }();
+ #else
+@@ -473,10 +500,19 @@
+     int dmode = 0;
+     uint8_t* d_arena = nullptr;
+     size_t arena_used = 0, arena_cap = 0;
++    // Repack whole buffers into the permanent row arena first. Counting and
++    // carving must make identical choices; only overflow uses expert memory.
++    uint8_t* row_base = nullptr;
++    size_t row_cap = 0, row_used = 0;
+     template <typename T>
+     T* dalloc(size_t n, size_t* acct = nullptr) {
+         if (dmode) {
+             const size_t b = (n * sizeof(T) + 255) & ~(size_t)255;
++            if (row_base && b <= row_cap - row_used) {
++                T* q = reinterpret_cast<T*>(row_base + row_used);
++                row_used += b;
++                return q;
++            }
+             void* q = nullptr;
+             if (dmode == 2) {
+                 if (arena_used + b > arena_cap) { std::fprintf(stderr, "[pp-pool] arena overflow (%zu + %zu > %zu)\n", arena_used, b, arena_cap); std::exit(2); }
+@@ -502,24 +538,23 @@
      bool elastic_kv = false;
      size_t ekv_logged = 0;
  #endif
@@ -74,7 +111,7 @@ Remove together with the server patch when upstream NCX supports both options.
          return pk;
      }
      void kv_ensure(int upto) {
-@@ -805,8 +821,8 @@
+@@ -805,8 +840,8 @@
              else if (pack.find(pre + "attention.wq.weight")) ++ndsa;
          }
          if (want_hist) state += ngdp * (double)HIST_SLOTS * ((double)(DQ + DK + DV) * 3 * 2 + (double)GDP_HEADS * GDP_V * GDP_QK * 4);  // nc-fastmtp: verify-window state history
@@ -85,7 +122,7 @@ Remove together with the server patch when upstream NCX supports both options.
          const double T = Tmax;
          double sc = 0;
          sc += T * R * H * 4 + T * 4;
-@@ -898,11 +914,29 @@
+@@ -898,11 +933,33 @@
  };
  
  bool Engine::load(const std::string& path, int ctx, int tmax) {
@@ -104,7 +141,11 @@ Remove together with the server patch when upstream NCX supports both options.
 +    if (slots > 1) {
 +        use_graph = false;  // captured GDP kernels bind the active slot's recurrent pointers
 +        spec_on = false;
-+        pp_max = 0;        // shared row scratch must never borrow from the expert pool between slots
++        pp_max = 0;
++        pp_defer = false;
++    }
++    if (dynamic_prefill) {
++        pp_max = 4096;
 +        pp_defer = false;
 +    }
      max_ctx = ctx;
@@ -116,7 +157,7 @@ Remove together with the server patch when upstream NCX supports both options.
          CK(cudaSetDevice(0));
          kv_elastic = kv_arena.init(0, (size_t)ctx);
          std::fprintf(stderr, "[ncx] elastic KV %s (granule %.1f MiB)\n", kv_elastic ? "ON" : "unavailable: CUDA VMM not supported here, using a fixed allocation",
-@@ -932,8 +966,7 @@
+@@ -932,8 +989,7 @@
      CK(cudaSetDevice(0));
  #if defined(STRATA_USE_HIP)
      {
@@ -126,7 +167,7 @@ Remove together with the server patch when upstream NCX supports both options.
          std::fprintf(stderr, "[ncx] KV cache: %s\n", elastic_kv ? "elastic (hipMemAddressReserve + 2 MiB chunks mapped as the context grows)" : "plain allocation");
      }
  #endif
-@@ -1026,6 +1059,7 @@
+@@ -1026,6 +1082,7 @@
              } else {
                  l.mixer = 2;
                  Dsa& d = l.dsa;
@@ -134,7 +175,7 @@ Remove together with the server patch when upstream NCX supports both options.
                  d.wq = up_q(p + "attention.wq.weight", ATT_HEADS * ATT_HD, H);
                  d.wk = up_bf16(p + "attention.wk.weight", ATT_HD, H);
                  d.wv = up_bf16(p + "attention.wv.weight", ATT_HD, H);
-@@ -1037,15 +1071,18 @@
+@@ -1037,15 +1094,18 @@
                  d.kn_w = up_bf16(p + "attention.indexer.k_norm.weight", 1, IDX_HD);
                  d.kn_b = up_bf16(p + "attention.indexer.k_norm.bias", 1, IDX_HD);
                  d.idx_wp = up_bf16(p + "attention.indexer.weights_proj.weight", IDX_HEADS, H);
@@ -159,11 +200,10 @@ Remove together with the server patch when upstream NCX supports both options.
                  }
              }
          }
-@@ -1091,6 +1128,30 @@
-     if (moe_slot != (int)pack.moe_ids.size()) {
+@@ -1092,12 +1152,48 @@
          std::fprintf(stderr, "moe layer count mismatch: found %d, manifest says %d\n", moe_slot, (int)pack.moe_ids.size());
          return false;
-+    }
+     }
 +    // Both device state sets must exist before setup_experts() sizes the shared expert pool.
 +    if (slots > 1) {
 +        for (int s = 0; s < slots; ++s) {
@@ -187,18 +227,94 @@ Remove together with the server patch when upstream NCX supports both options.
 +        }
 +        for (int s = 0; s < slots; ++s) { select_slot(s); reset(); }
 +        select_slot(0);
-     }
++    }
      pack.release_sec1();
      double t1 = now_s();
-@@ -1511,6 +1572,7 @@
+     std::fprintf(stderr, "[ncx] trunk uploaded: %.2f GiB in %.1fs\n", bytes_trunk / 1073741824.0, t1 - t0);
+ 
+     // ---------------- scratch ----------------
+-    alloc_row_scratch((size_t)Tmax);
++    if (dynamic_prefill) {
++        dmode = 1;
++        alloc_row_scratch((size_t)Tmax);
++        dmode = 0;
++        row_cap = arena_used;
++        row_base = dalloc<uint8_t>(row_cap);
++        arena_used = 0;
++        dmode = 2;
++        alloc_row_scratch((size_t)Tmax);
++        dmode = 0;
++    } else {
++        alloc_row_scratch((size_t)Tmax);
++    }
+     Tcap = Tmax;
+     gdp_wy_bytes = nc_gdp_wy_workspace_bytes(wy_sub(), GDP_HEADS);
+     CK(cudaMalloc(&d_gdp_wy, gdp_wy_bytes));
+@@ -1511,19 +1607,23 @@
  
  // sp-pp-pool: borrow the row scratch of a big prefill chunk from the coldest hot expert slots (see the members of Engine). Returns the chunk the caller should use.
  int Engine::pp_begin(int n_tokens, int tmax) {
-+    if (slots > 1) return tmax;
++    if (slots > 1 && !dynamic_prefill) return tmax;
      if (pp_on) return pp_T;
++    // Amortize the restore across at least two wide chunks. A short
++    // uncached suffix does not qualify just because its prefix is large.
++    if (dynamic_prefill && n_tokens < 2 * pp_max) return tmax;
      if (!std::getenv("NCX_PP_CHUNK") && (double)arch.vram_bytes < 10.5 * 1073741824.0) return tmax;  // sp-pp: the chunk-shrink logic was never run on an 8 GiB card (3070 etc.): cards under ~12 GB nominal keep the old prefill
-     if (tmax <= 8 || !pp_cls_ok("NCX_PP_CHUNK") || tier.full || pp_max <= tmax || n_tokens <= tmax || peer || !taps_dir.empty() || sub_cb || tier.nhot < 8) return tmax;
-@@ -1963,8 +2025,36 @@
+-    if (tmax <= 8 || !pp_cls_ok("NCX_PP_CHUNK") || tier.full || pp_max <= tmax || n_tokens <= tmax || peer || !taps_dir.empty() || sub_cb || tier.nhot < 8) return tmax;
++    if (tmax <= 8 || (!dynamic_prefill && !pp_cls_ok("NCX_PP_CHUNK")) || tier.full || pp_max <= tmax || n_tokens <= tmax || peer || !taps_dir.empty() || sub_cb || tier.nhot < 8) return tmax;
+     static const double frac = std::getenv("NCX_PP_FRAC") ? std::atof(std::getenv("NCX_PP_FRAC")) : 0.8;  // at most this share of the hot region is borrowed
+     const size_t hot_end = tier.slot_off[(size_t)tier.nhot - 1] + tier.slot_cap[(size_t)tier.nhot - 1];
+-    static const int stage_n = std::getenv("NCX_PP_STAGE") ? std::atoi(std::getenv("NCX_PP_STAGE")) : 64;  // extra uniform staging slots for the missing experts of a layer
++    const int stage_n = dynamic_prefill ? 0 : (std::getenv("NCX_PP_STAGE") ? std::atoi(std::getenv("NCX_PP_STAGE")) : 64);
+     const size_t extra = (size_t)std::max(0, stage_n) * tier.slot_bytes;
+     int T = std::min(pp_max, n_tokens);
+     size_t need = 0;
+     pp_saved.clear();
+     row_ptrs([&](auto& q) { pp_saved.push_back((void*)q); });  // the counting pass below assigns nullptr to the members: put the real ones back right after it
+     for (;;) {
+-        dmode = 1; arena_used = 0;
++        dmode = 1; row_used = arena_used = 0;
+         alloc_row_scratch((size_t)T);
+         dmode = 0;
+         need = arena_used + 512 + extra;
+@@ -1531,7 +1631,7 @@
+         T = std::max(2 * tmax, (T * 3 / 4) & ~63);
+     }
+     { size_t i = 0; row_ptrs([&](auto& q) { q = (std::remove_reference_t<decltype(q)>)pp_saved[i++]; }); }
+-    if (T <= tmax || (double)need > frac * (double)hot_end) return tmax;
++    if (T <= tmax || (double)need > (dynamic_prefill ? 0.25 : frac) * (double)hot_end) return tmax;
+     int k = tier.nhot - 1;  // evict the tail slots [k, nhot): the largest k whose tail holds the arena
+     while (k > 0 && hot_end - ((tier.slot_off[(size_t)k] + 255) & ~(size_t)255) < need) --k;
+     const size_t start = (tier.slot_off[(size_t)k] + 255) & ~(size_t)255;
+@@ -1557,7 +1657,7 @@
+     tier.nscratch += std::max(0, stage_n);
+     d_arena = tier.d_pool + start + extra;
+     arena_cap = hot_end - start - extra;
+-    arena_used = 0;
++    row_used = arena_used = 0;
+     dmode = 2;
+     alloc_row_scratch((size_t)T);
+     dmode = 0;
+@@ -1568,6 +1668,8 @@
+     pp_t_begin = now_s();
+     pp_fb0 = tier.fetch_bytes;
+     pp_miss0 = (long)tier.misses;
++    ++pp_borrows;
++    pp_report();
+     std::fprintf(stderr, "[pp-pool] prefill chunk %d (decode chunk %d): %.2f GiB of row scratch borrowed from %d hot slots (%d experts evicted, %.0f%% of the hot region), %.0f ms\n", T, tmax,
+                  pp_arena_bytes / 1073741824.0, pp_evicted, (int)pp_ev.size(), 100.0 * (double)(hot_end - start) / (double)hot_end, 1e3 * (now_s() - t0));
+     std::fprintf(stderr, "[pp-pool] + %d staging slots (%.2f GiB), scratch region now %d slots\n", std::max(0, stage_n), (double)extra / 1073741824.0, tier.nscratch);
+@@ -1603,6 +1705,9 @@
+     tier.fetch_bytes = fb;
+     CK(cudaEventRecord(ev_copy, stc));
+     CK(cudaStreamWaitEvent(st, ev_copy, 0));  // everything queued on the compute stream from here on sees the restored slots
++    if (dynamic_prefill) CK(cudaStreamSynchronize(stc));  // never report restored capacity before DMA completes
++    ++pp_returns;
++    pp_report();
+     pp_t_end = now_s();
+     std::fprintf(stderr, "[pp-pool] restored %zu experts into their hot slots, %.0f ms issue (prefill %.2fs since begin)\n", pp_ev.size(), 1e3 * (now_s() - t0), pp_t_end - pp_t_begin);
+     std::fprintf(stderr, "[pp-pool] PCIe during the prefill: %.2f GiB of expert slabs uploaded in %.2fs = %.2f GiB/s (%.2f GB/s) average, %ld expert copies\n", pf_gib, pf_s, pf_gib / pf_s, pf_gib * 1.073741824 / pf_s, (long)tier.misses - pp_miss0);
+@@ -1963,8 +2068,36 @@
      ncx::launch_expert_combine(xs.y, d_topk_wts, T, TOPK, d_zroute, st);
  }
  
@@ -235,7 +351,7 @@ Remove together with the server patch when upstream NCX supports both options.
      for (auto& l : L) {
          if (l.mixer == 1) {
              CK(cudaMemsetAsync(l.gdp.q_conv, 0, (size_t)DQ * 3 * 2, st));
-@@ -2041,7 +2131,7 @@
+@@ -2041,7 +2174,7 @@
      nc_bf16_linear(cb, d_normed, d.wk, d_dsa_k, T, ATT_HD, H, st);
      nc_bf16_linear(cb, d_normed, d.wv, d_dsa_v, T, ATT_HD, H, st);
      nc_bf16_linear(cb, d_normed, d.idx_wk, d_idx_k, T, IDX_HD, H, st);
@@ -244,7 +360,7 @@ Remove together with the server patch when upstream NCX supports both options.
      nc_layernorm_bf16(d_idx_k, d.kn_w, d.kn_b, d_idx_kn, T, IDX_HD, DSA_EPS, st);
      nc_idx_k_cache_append(d_idx_kn, d.ikc, p0, T, IDX_HD, st);
      const int32_t* sparse = nullptr;
-@@ -2062,7 +2152,7 @@
+@@ -2062,7 +2195,7 @@
      }
      if (sub_cb) { sub_cb("dsa_q", d_dsa_q, (size_t)T * ATT_HEADS * ATT_HD * 2); sub_cb("idx_scoresW", d_idx_w, (size_t)T * IDX_HEADS * 2); if (sparse) { sub_cb("idx_topk", d_idx_topk, (size_t)T * DSA_TOPK * 4); } }
      nc_mqa_attention(d_dsa_q, d.kc, d.vc, sparse, DSA_TOPK, d_dsa_o, d_split_o, d_split_ml, p0, T, ATT_HEADS, ATT_HD, st, nullptr,
@@ -253,7 +369,7 @@ Remove together with the server patch when upstream NCX supports both options.
      if (sub_cb) sub_cb("dsa_o", d_dsa_o, (size_t)T * ATT_HEADS * ATT_HD * 2);
      if (skip_wo) return;
      qlin(d.wo, d_dsa_o, T, d_mixer);
-@@ -2314,7 +2404,7 @@
+@@ -2314,7 +2447,7 @@
      };
      // T == 1 decode in FULL mode: the position-independent runs of layers (everything but the DSA layers, whose kernels take
      // the KV position as an argument) are captured once as CUDA graphs and replayed with one launch per run
@@ -262,16 +378,17 @@ Remove together with the server patch when upstream NCX supports both options.
      const int nl = (int)L.size();
      for (int i = 0; i < nl;) {
          if (graphs && L[(size_t)i].mixer != 2) {
-@@ -2597,6 +2687,8 @@
+@@ -2597,6 +2730,9 @@
      bool info_kv = false;
      bool vision_gpu = false;
      int gen = 0, max_prompts = 1 << 30, ctx = 8192, tmax = -1, first = 0;
 +    int slots_arg = 1;
++    bool dynamic_arg = false;
 +    NcKvType kv_type_arg = NcKvType::BF16;
      double vram_cap = 0, ram_gib_arg = -1, plan_total = 0, vram_cap1 = 0, peer_share0_arg = -1;
      int peer_dev_arg = -1;
      bool peer_staged_arg = false;
-@@ -2622,6 +2714,17 @@
+@@ -2622,7 +2758,19 @@
          else if (a == "--max-prompts") max_prompts = std::atoi(nx().c_str());
          else if (a == "--first-prompt") first = std::atoi(nx().c_str());
          else if (a == "--ctx") ctx = std::atoi(nx().c_str());
@@ -287,12 +404,21 @@ Remove together with the server patch when upstream NCX supports both options.
 +            else { std::fprintf(stderr, "ncx: --kv-type must be bf16 or int8\n"); return 1; }
 +        }
          else if (a == "--tmax") tmax = std::atoi(nx().c_str());
++        else if (a == "--dynamic-prefill") dynamic_arg = true;
          else if (a == "--vram-gib") vram_cap = std::atof(nx().c_str());
          else if (a == "--gpu-total-gib") plan_total = std::atof(nx().c_str());
-@@ -2638,6 +2741,17 @@
+         else if (a == "--ram-gib") ram_gib_arg = std::atof(nx().c_str());
+@@ -2638,6 +2786,24 @@
          else if (a == "--peer-share0") peer_share0_arg = std::atof(nx().c_str());
          else if (a == "--vram-gib1") vram_cap1 = std::atof(nx().c_str());
      }
++    if (dynamic_arg) {
++        if (cmd != "serve" || tmax != -1 || peer_dev_arg != -1 || !dmtp_path.empty() || elastic_kv_requested()) {
++            std::fprintf(stderr, "ncx: --dynamic-prefill requires single-GPU serve without --tmax, elastic KV or MTP\n");
++            return 1;
++        }
++        tmax = 2048;
++    }
 +    if (slots_arg > 1) {
 +        if (elastic_kv_requested() || peer_dev_arg != -1 || !dmtp_path.empty() || spec_arg > 0 || cmd == "spec" || cmd == "spec2") {
 +            std::fprintf(stderr, "ncx: --slots 2 is incompatible with elastic KV, peer devices and speculative/MTP decoding\n");
@@ -307,7 +433,7 @@ Remove together with the server patch when upstream NCX supports both options.
      if (peer_dev_arg == -2) {  // --peer-auto: the next visible CUDA device (the primary is the first one CUDA lists = the fastest)
          int nd = 0;
          cudaGetDeviceCount(&nd);
-@@ -2656,6 +2770,8 @@
+@@ -2656,6 +2822,8 @@
          if (!pe.pack.open(model, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
          pe.max_ctx = ctx;
          pe.Tmax = tmax;
@@ -316,11 +442,12 @@ Remove together with the server patch when upstream NCX supports both options.
          pe.want_golden = (taps == "golden");
          Engine::Plan p = pe.plan(plan_total > 0 ? plan_total : 94.97, vram_cap);
          std::printf("{\"context_gib\":%.3f,\"trunk_gib\":%.3f,\"state_gib\":%.3f,\"scratch_gib\":%.3f,\"experts_gib\":%.3f,\"expert_mode\":\"%s\",\"pool_slots\":%d,\"planned_start_vram_gib\":%.3f,\"budget_gib\":%.2f}\n",
-@@ -2663,6 +2779,8 @@
+@@ -2663,6 +2831,9 @@
          return 0;
      }
      Engine e;
 +    e.slots = slots_arg;
++    e.dynamic_prefill = dynamic_arg;
 +    e.kv_type = kv_type_arg;
      e.taps_dir = taps;
      e.cpu_threads = cpu_experts_arg;
@@ -336,7 +463,7 @@ Remove together with the server patch when upstream NCX supports both options.
  //
  // Prefix reuse. The attention KV (DSA k/v/indexer keys) is positional and append-only, so a prefix of length L is reused by
  // setting pos = L. The recurrent GDP state (conv tails + SSM, ~28 MiB for all 32 layers) cannot be rolled back, so the engine keeps
-@@ -116,45 +118,76 @@
+@@ -116,45 +118,77 @@
          bool eof = false;
          // STOP cancels the GEN it follows: stop_for = number of GEN lines queued when the STOP arrived (a later GEN has a higher number and is not cancelled)
          std::atomic<uint64_t> stop_for{0};
@@ -381,11 +508,12 @@ Remove together with the server patch when upstream NCX supports both options.
 -    std::printf("INFO engine=ncx-serve-0 arch=nemochonk backend=cuda gpus=1 blocks=44 vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d "
 -                "expert_cache_mib=%d mtp=%d images=%d prefix_cache=%d\n",
 +    std::printf("INFO engine=ncx-serve-0 arch=nemochonk backend=hip gpus=1 blocks=44 vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d "
-+                "expert_cache_mib=%d mtp=%d images=%d prefix_cache=%d kv=%s batch_slots=%d slot_read=%d\n",
++                "expert_cache_mib=%d mtp=%d images=%d prefix_cache=%d kv=%s batch_slots=%d slot_read=%d dynamic_prefill=%d "
++                "prefill_active=0 prefill_borrows=0 prefill_returns=0 prefill_borrowed_mib=0\n",
                  VOCAB, tmax, e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots, (int)e.pack.experts.size(), e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots,
 -                (int)e.pack.experts.size(), 0, e.mtp.loaded ? 1 : 0, vis ? 1 : 0, prefix_cache ? 1 : 0);
 +                (int)e.pack.experts.size(), 0, e.mtp.loaded ? 1 : 0, vis ? 1 : 0, prefix_cache ? 1 : 0,
-+                e.kv_type == NcKvType::Q8_0 ? "int8" : "bf16", batch ? 2 : 0, batch ? 1 : 0);
++                e.kv_type == NcKvType::Q8_0 ? "int8" : "bf16", batch ? 2 : 0, batch ? 1 : 0, (int)e.dynamic_prefill);
      std::printf("READY %d stop\n", e.max_ctx);
      std::fflush(stdout);
  
@@ -429,11 +557,11 @@ Remove together with the server patch when upstream NCX supports both options.
          if (!prefix_cache || cur_img || e.pos < 16 || live.size() < (size_t)e.pos) return;
          for (auto& c : cks) if (c.toks.size() == (size_t)e.pos && ncx_lcp(c.toks, live, c.toks.size()) == c.toks.size()) { c.used = ++clock; return; }
          if ((int)cks.size() >= max_ckpts) {
-@@ -167,23 +200,134 @@
-         ncx_ckpt_save(e, c);
+@@ -168,22 +202,140 @@
          c.used = ++clock;
          cks.push_back(std::move(c));
-+    };
+     };
+-
 +    // Use the engine's full prefill width unless a reply is streaming.
 +    // Only then trade prefill throughput for shorter gaps between bursts.
 +    constexpr int mixed_chunk = 512, decode_burst = 8;
@@ -444,6 +572,7 @@ Remove together with the server patch when upstream NCX supports both options.
 +        const Slot& peer = slots[1 - b];
 +        auto cancelled = [&]() { return q.cancel[b].load() >= s.seq; };
 +        auto finish = [&](const char* reason) {
++            e.pp_end();  // cancellation, zero output or early stop
 +            const double elapsed = (now_s() - s.started) * 1000.;
 +            if (s.reading) {
 +                s.live.resize((size_t)e.pos);  // never advertise an unprocessed suffix
@@ -463,7 +592,12 @@ Remove together with the server patch when upstream NCX supports both options.
 +        if (s.reading) {
 +            if (cancelled()) return finish("cancel");
 +            const int n = (int)s.live.size();
-+            const int budget = peer.seq && !peer.reading ? std::min(tmax, mixed_chunk) : tmax;
++            // One shared arena for both readers. The final reader step
++            // consumes its logits before restoring the decode pointers.
++            const bool replying = peer.seq && !peer.reading;
++            int budget = replying ? std::min(tmax, mixed_chunk) : tmax;
++            if (e.dynamic_prefill && !replying && !s.cur_img && !(peer.seq && peer.cur_img))
++                budget = e.pp_begin(n - e.pos, tmax);
 +            const int count = std::min({budget, n - e.pos, 4096 - e.pos % 4096});
 +            if (s.cur_img) {
 +                e.img_active = true;
@@ -485,6 +619,7 @@ Remove together with the server patch when upstream NCX supports both options.
 +            if (!s.limit) return finish("length");
 +            e.logits(count - 1, 1);
 +            s.next = pick_token(s);  // sample before yielding shared logits
++            e.pp_end();
 +            s.read_ms = (now_s() - s.started) * 1000.;
 +            s.reading = false;
 +        }
@@ -501,8 +636,8 @@ Remove together with the server patch when upstream NCX supports both options.
 +            e.logits(0, 1);
 +            s.next = pick_token(s);
 +        }
-     };
- 
++    };
++
 +    // Keep the order through decode so the change of phase cannot give
 +    // the reader two consecutive chunks between bursts.
 +    int first = 0;
@@ -569,11 +704,18 @@ Remove together with the server patch when upstream NCX supports both options.
          int max_new = 128;
          std::string mn;
          if (!(iss >> mn)) { std::printf("ERR invalid_max_new\n"); std::fflush(stdout); continue; }
-@@ -291,6 +435,36 @@
-             e.mtp.mpos = 0;
+@@ -237,6 +389,7 @@
+         cur_img = has_img;
+         e.img_active = false;
+         if (has_img) {
++            e.pp_end();  // do not overlap an image admission with a text borrow
+             // vision: every image -> merged-grid embeddings, concatenated in the order of the [IMG] (id 10) placeholders of the prompt
+             if (!vis) { std::printf("ERR images_not_enabled (start with --vision PACK)\n"); std::fflush(stdout); continue; }
+             std::vector<uint16_t> all;
+@@ -292,13 +445,43 @@
              live.clear();
              cks.clear();
-+        }
+         }
 +        s.temp = temp;
 +        s.top_p = top_p;
 +        s.min_p = min_p;
@@ -603,10 +745,10 @@ Remove together with the server patch when upstream NCX supports both options.
 +            std::printf("DONE 0 %zu 0 0 length 0 0 %d 0 0\nBADM %d 1\n", live.size(), reused, b);
 +            std::fflush(stdout);
 +            continue;
-         }
++        }
          live.insert(live.end(), ids.begin() + reused, ids.end());
          // ---- prefill ----
-@@ -298,7 +472,7 @@
+         const int n = (int)ids.size();
          int o = reused;
          bool stopped = false;
          double last_pp = t0;
@@ -615,15 +757,16 @@ Remove together with the server patch when upstream NCX supports both options.
          while (o < n) {
              int T = std::min(ppc, n - o);
              const int to4k = 4096 - (o % 4096);
-@@ -323,6 +497,7 @@
+@@ -323,6 +506,8 @@
              }
              if (stop_req()) { stopped = true; break; }
          }
 +        e.img_active = false;
++        e.pp_end();  // logits live outside row scratch; also release on STOP or max_new=0
          const double pp_ms = (now_s() - t0) * 1000.0;
          if (stopped) {
              live.resize((size_t)o);
-@@ -332,18 +507,15 @@
+@@ -332,18 +517,15 @@
              continue;
          }
          add_ckpt();  // end of prompt
@@ -646,3 +789,11 @@ Remove together with the server patch when upstream NCX supports both options.
          int next = pick();
          int gen_cnt = 0;
          const char* finish = "length";
+@@ -424,6 +606,7 @@
+                          gen_cnt, tg_ms);
+         std::fflush(stdout);
+     }
++    e.pp_end();
+     rd.detach();
+     return 0;
+ }

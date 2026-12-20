@@ -132,7 +132,8 @@ func TestNemoChonkStack(t *testing.T) {
 	write(t, filepath.Join(f.paths.Models, id, "tokenizer", "tokenizer.json"), "{}")
 	f.do(t, "PUT", "/hardware", `{"backend":"hip","gpus":[0,1],"layout":"span"}`, true)
 	for _, body := range []string{`{"parallel":3}`, `{"ctx_size":1048577}`, `{"ctx_size":4095}`, `{"strata_kv":"bf16"}`, `{"strata_kv":"fp16"}`,
-		`{"strata_prefill":1024}`, `{"strata_prefill":-2048}`, `{"strata_prefill":8192}`} {
+		`{"strata_prefill":1024}`, `{"strata_prefill":-2048}`, `{"strata_prefill":8192}`,
+		`{"strata_dynamic_prefill":true,"strata_prefill":2048}`, `{"strata_dynamic_prefill":true,"strata_prefill":4096}`} {
 		if code, out := f.putBytes(t, "/models/"+id, []byte(body)); code != http.StatusUnprocessableEntity {
 			t.Fatalf("invalid settings %s: %d %s", body, code, out)
 		}
@@ -219,18 +220,19 @@ func TestNemoChonkPrefillStack(t *testing.T) {
 	const id = "nemochonk-nano-95b-a7b-compact"
 	write(t, filepath.Join(f.paths.Models, id, "NemoChonk-Nano-95B-A7B-Compact.strata"), "pack")
 	const stack = `{"chat":"` + id + `"}`
-	putModel := func(size int) string {
+	putModel := func(size int, dynamic bool) string {
 		t.Helper()
-		code, out := f.putBytes(t, "/models/"+id, []byte(`{"layout":"gpu:0","ctx_size":32768,"strata_prefill":`+strconv.Itoa(size)+`}`))
+		code, out := f.putBytes(t, "/models/"+id, []byte(`{"layout":"gpu:0","ctx_size":32768,"strata_prefill":`+strconv.Itoa(size)+`,"strata_dynamic_prefill":`+strconv.FormatBool(dynamic)+`}`))
 		if code != http.StatusOK {
 			t.Fatalf("set prefill %d: %d %s", size, code, out)
 		}
 		return out
 	}
-	store := func(requested, effective int) {
+	store := func(requested, effective int, dynamic bool) {
 		t.Helper()
 		raw, err := json.Marshal(Measurement{Model: id, ImageTag: f.server.ImageTag, StrataKV: "bf16",
-			StrataPrefill: effective, StrataPrefillRequested: requested, Contexts: []int{32768}, Bytes: [][]int64{{20 << 30, 0}}})
+			StrataPrefill: effective, StrataPrefillRequested: requested, StrataDynamicPrefill: dynamic,
+			Contexts: []int{32768}, Bytes: [][]int64{{20 << 30, 0}}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -252,13 +254,13 @@ func TestNemoChonkPrefillStack(t *testing.T) {
 			t.Fatalf("matching prefill measurement: %d %s", code, out)
 		}
 	}
-	putModel(0)
-	store(0, 0)
+	putModel(0, false)
+	store(0, 0, false)
 	reject() // A legacy peak does not identify its effective width.
-	store(0, 2048)
+	store(0, 2048, false)
 	accept()
 	for _, size := range []int{4096, 2048, 0} {
-		if out := putModel(size); !strings.Contains(out, "prefill chunk measurement") {
+		if out := putModel(size, false); !strings.Contains(out, "prefill chunk measurement") {
 			t.Fatalf("width change did not invalidate the stack: %s", out)
 		}
 		cfg, err := os.ReadFile(f.paths.llamaSwapFile())
@@ -271,17 +273,17 @@ func TestNemoChonkPrefillStack(t *testing.T) {
 			if size == 2048 {
 				wrong = 4096
 			}
-			store(size, wrong) // A matching request is not enough without the effective width.
+			store(size, wrong, false) // A matching request is not enough without the effective width.
 			reject()
 		}
 		effective := size
 		if effective == 0 {
 			effective = 2048
 		}
-		store(size, effective)
+		store(size, effective, false)
 		accept()
 		settings, err := models.LoadSettings(f.paths.settingsFile())
-		if err != nil || settings[id].StrataPrefill != size {
+		if err != nil || settings[id].StrataPrefill != size || settings[id].StrataDynamicPrefill {
 			t.Fatalf("stack changed the inherited prefill setting: %+v, %v", settings[id], err)
 		}
 		if size != 0 {
@@ -290,6 +292,35 @@ func TestNemoChonkPrefillStack(t *testing.T) {
 		} else if cfg, err := os.ReadFile(f.paths.llamaSwapFile()); err != nil || strings.Contains(string(cfg), " --prefill ") {
 			t.Fatalf("automatic width became pinned: %s, %v", cfg, err)
 		}
+	}
+	for _, size := range []int{0, 2048, 4096} {
+		if out := putModel(0, true); !strings.Contains(out, "prefill chunk measurement") {
+			t.Fatalf("dynamic mode reused a static peak: %s", out)
+		}
+		reject()
+		store(0, 2048, false)
+		reject() // Equal base widths do not make the modes interchangeable.
+		for _, base := range []int{0, 4096} {
+			store(0, base, true)
+			reject()
+		}
+		store(0, 2048, true)
+		accept()
+		checkSlotCommands(t, f, map[string]string{id: "--dynamic-prefill", "prefill.chat": "--dynamic-prefill"})
+		settings, err := models.LoadSettings(f.paths.settingsFile())
+		if err != nil || !settings[id].StrataDynamicPrefill || settings[id].StrataPrefill != 0 {
+			t.Fatalf("stack changed dynamic prefill settings: %+v, %v", settings[id], err)
+		}
+		if out := putModel(size, false); !strings.Contains(out, "prefill chunk measurement") {
+			t.Fatalf("static mode reused a dynamic peak: %s", out)
+		}
+		reject()
+		effective := size
+		if effective == 0 {
+			effective = 2048
+		}
+		store(size, effective, false)
+		accept()
 	}
 }
 

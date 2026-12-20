@@ -361,6 +361,8 @@ This favors responsiveness over total throughput. Two long prompts can both take
 
 **Prefill chunk** sets how many prompt tokens the engine normally reads at a time. **Automatic** uses the GPU default. Try `2048` or `4096` for long prompts. A larger chunk can reduce transfers from system RAM but needs more GPU memory, leaving room for fewer experts. It can also make a second chat wait longer. The engine still uses smaller chunks while another chat is replying. Measure again after changing this setting, including when returning to **Automatic**.
 
+**Dynamic** keeps the 2048-token workspace and borrows up to a quarter of the GPU expert pool for 4096-token chunks when at least 8192 uncached text tokens remain. If there is not enough space, it stays at 2048. Both prompt readers can share the temporary space. The engine restores the displaced experts before replying, when a read is cancelled or when an image arrives. This trades extra copy time for more space for experts during replies. It does not change the context limit.
+
 Each slot reserves a full cache. Choose `int8` under **Strata KV cache** to reduce key and value storage; the attention index stays at BF16. Two INT8 slots still use more memory than one BF16 slot and can displace experts from the GPU. Measure again after an image update or a change to context, slot count, GPU, vision or cache format before using a stack.
 
 ## Qwen4-35B-A3B

@@ -42,7 +42,7 @@ type Form struct {
 	KVTypeK         string
 	KVTypeV         string
 	StrataKV        string // empty = the Strata family default
-	StrataPrefill   string // empty = the NemoChonk native default
+	StrataPrefill   string // empty = the NemoChonk native default; "dynamic" = adaptive scratch
 	MoELayers       string // empty, "all", or a number of layers
 	MoECacheMiB     string
 	Fit             string // quality (or empty) or context
@@ -107,7 +107,9 @@ func FromSettings(s models.Settings) Form {
 	if s.CtxSize > 0 {
 		f.CtxSize = strconv.Itoa(s.CtxSize)
 	}
-	if s.StrataPrefill != 0 {
+	if s.StrataDynamicPrefill {
+		f.StrataPrefill = "dynamic"
+	} else if s.StrataPrefill != 0 {
 		f.StrataPrefill = strconv.Itoa(s.StrataPrefill)
 	}
 	if s.Reasoning != nil {
@@ -238,7 +240,9 @@ func (f Form) Settings() (models.Settings, error) {
 	} else if n != nil {
 		s.Parallel = *n
 	}
-	if n, e := ParseInt("prefill chunk", f.StrataPrefill); e != nil {
+	if f.StrataPrefill == "dynamic" {
+		s.StrataDynamicPrefill = true
+	} else if n, e := ParseInt("prefill chunk", f.StrataPrefill); e != nil {
 		return s, e
 	} else if n != nil {
 		s.StrataPrefill = *n
@@ -353,7 +357,7 @@ func StrataKVHelp(m models.Model) string {
 }
 
 // StrataPrefillHelp explains NemoChonk's native prompt chunk tradeoff.
-const StrataPrefillHelp = "Automatic uses the native engine default. Larger chunks can improve prompt throughput but use more GPU memory, leaving less room for cached experts. Compare 2048 and 4096 on your workload. Changing the chunk disables stacks with existing memory measurements until you measure the model again; stacks inherit the model's choice."
+const StrataPrefillHelp = "Automatic uses the GPU default. Fixed 4096 leaves less GPU memory for experts. Dynamic uses 2048 and borrows expert memory for 4096 on long text prompts, returning it before replies. Measure again after a change to use this model in stacks."
 
 // NumberCheck is a form validator for optional numbers.
 func NumberCheck(whole bool) func(string) error {

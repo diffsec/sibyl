@@ -97,7 +97,7 @@ func TestStrataPrefillModelSettings(t *testing.T) {
 			h := newHarness(t)
 			m := client.Model{Model: models.Model{ID: "chat", Engine: tc.engine, Family: tc.family}}
 			if ncx {
-				m.Settings = models.Settings{StrataPrefill: 4096, StrataKV: "int8"}
+				m.Settings = models.Settings{StrataDynamicPrefill: true, StrataKV: "int8"}
 			}
 			var saved models.Settings
 			h.con.client.HTTP.Transport = inProcess{http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -140,30 +140,28 @@ func TestStrataPrefillModelSettings(t *testing.T) {
 				return selectHTML
 			}
 			selectHTML := selector(page)
-			for _, text := range []string{`value=""`, `value="2048"`, `value="4096" selected`, "Automatic"} {
+			for _, text := range []string{`value=""`, `value="2048"`, `value="4096"`, `value="dynamic" selected`, "Automatic", "Dynamic (2048–4096)"} {
 				if !strings.Contains(selectHTML, text) {
 					t.Fatalf("prefill selector missing %q: %s", text, selectHTML)
 				}
 			}
 			for _, choice := range []struct {
-				form string
-				size int
-			}{{"2048", 2048}, {"4096", 4096}, {"", 0}} {
+				form    string
+				size    int
+				dynamic bool
+				label   string
+			}{{"2048", 2048, false, "2048"}, {"dynamic", 0, true, "Dynamic (2048–4096)"}, {"4096", 4096, false, "4096"}, {"dynamic", 0, true, "Dynamic (2048–4096)"}, {"", 0, false, "Automatic"}} {
 				form := url.Values{"id": {"chat"}, "strataprefill": {choice.form}, "stratakv": {"int8"}, "layout": {"gpu:0"}, "parallel": {"2"}, "ctxsize": {"32768"}, "hidden": {"on"}}
 				w := h.do("POST", "/console/models/edit", form, true)
-				if w.Code != http.StatusSeeOther || saved.StrataPrefill != choice.size || saved.StrataKV != "int8" || saved.Layout != "gpu:0" || saved.Parallel != 2 || saved.CtxSize != 32768 || !saved.Hidden {
+				if w.Code != http.StatusSeeOther || saved.StrataPrefill != choice.size || saved.StrataDynamicPrefill != choice.dynamic || saved.StrataKV != "int8" || saved.Layout != "gpu:0" || saved.Parallel != 2 || saved.CtxSize != 32768 || !saved.Hidden {
 					t.Fatalf("save %q: %d %+v %s", choice.form, w.Code, saved, w.Body)
 				}
 				page = h.do("GET", "/console/models/edit?id=chat", nil, false).Body.String()
 				if !strings.Contains(selector(page), `value="`+choice.form+`" selected`) {
 					t.Fatalf("prefill %q did not roundtrip", choice.form)
 				}
-				label := choice.form
-				if label == "" {
-					label = "Automatic"
-				}
-				if !strings.Contains(fitText(&m), "Prefill chunk "+label) {
-					t.Fatalf("prefill %q missing from model summary", label)
+				if !strings.Contains(fitText(&m), "Prefill chunk "+choice.label) {
+					t.Fatalf("prefill %q missing from model summary", choice.label)
 				}
 				form.Set("parallel", "9")
 				w = h.do("POST", "/console/models/edit", form, true)

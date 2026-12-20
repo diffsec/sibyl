@@ -23,22 +23,27 @@ func TestStrataKVSettingsRoundTrip(t *testing.T) {
 }
 
 func TestStrataPrefillSettingsRoundTrip(t *testing.T) {
-	for _, tc := range []struct {
-		size int
-		form string
-	}{{0, ""}, {2048, "2048"}, {4096, "4096"}} {
-		f := FromSettings(models.Settings{StrataPrefill: tc.size, StrataKV: "int8", Parallel: 2, CtxSize: 32768})
+	choices := []struct {
+		size    int
+		dynamic bool
+		form    string
+	}{{0, false, ""}, {2048, false, "2048"}, {4096, false, "4096"}, {0, true, "dynamic"}}
+	for _, tc := range choices {
+		f := FromSettings(models.Settings{StrataPrefill: tc.size, StrataDynamicPrefill: tc.dynamic, StrataKV: "int8", Parallel: 2, CtxSize: 32768})
 		if f.StrataPrefill != tc.form {
-			t.Fatalf("prefill %d form = %q", tc.size, f.StrataPrefill)
+			t.Fatalf("prefill %q form = %q", tc.form, f.StrataPrefill)
 		}
 		s, err := f.Settings()
-		if err != nil || s.StrataPrefill != tc.size || s.StrataKV != "int8" || s.Parallel != 2 || s.CtxSize != 32768 {
-			t.Fatalf("prefill %d roundtrip: %+v, %v", tc.size, s, err)
+		if err != nil || s.StrataPrefill != tc.size || s.StrataDynamicPrefill != tc.dynamic || s.StrataKV != "int8" || s.Parallel != 2 || s.CtxSize != 32768 {
+			t.Fatalf("prefill %q roundtrip: %+v, %v", tc.form, s, err)
 		}
-		f.StrataPrefill = ""
-		s, err = f.Settings()
-		if err != nil || s.StrataPrefill != 0 || FromSettings(s).StrataPrefill != "" {
-			t.Fatalf("prefill %d reset: %+v, %v", tc.size, s, err)
+		for _, next := range choices {
+			edited := FromSettings(s)
+			edited.StrataPrefill = next.form
+			got, err := edited.Settings()
+			if err != nil || got.StrataPrefill != next.size || got.StrataDynamicPrefill != next.dynamic || got.StrataKV != "int8" || got.Parallel != 2 || got.CtxSize != 32768 || FromSettings(got).StrataPrefill != next.form {
+				t.Fatalf("prefill %q to %q: %+v, %v", tc.form, next.form, got, err)
+			}
 		}
 	}
 	for _, invalid := range []string{"automatic", "2048.5", "999999999999999999999999999999"} {

@@ -28,6 +28,7 @@
     <option value=""{{if eq $f.StrataPrefill ""}} selected{{end}}>Automatic</option>
     <option value="2048"{{if eq $f.StrataPrefill "2048"}} selected{{end}}>2048</option>
     <option value="4096"{{if eq $f.StrataPrefill "4096"}} selected{{end}}>4096</option>
+    <option value="dynamic"{{if eq $f.StrataPrefill "dynamic"}} selected{{end}}>Dynamic (2048–4096)</option>
   </select></label>
   <p class="muted" id="strata-prefill-help">{{.StrataPrefillHelp}}</p>
   {{end}}

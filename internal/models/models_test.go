@@ -127,9 +127,10 @@ func TestSettingsValidate(t *testing.T) {
 func TestSettingsRoundTrip(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "models.yaml")
 	in := map[string]Settings{
-		"a":      {Layout: "gpu:0", CtxSize: 8192, Args: []string{"--temp=0.7"}},
-		"strata": {StrataKV: "k8v4", KVCache: KVCache{TypeK: "q8_0"}},
-		"ncx":    {StrataPrefill: 4096},
+		"a":       {Layout: "gpu:0", CtxSize: 8192, Args: []string{"--temp=0.7"}},
+		"strata":  {StrataKV: "k8v4", KVCache: KVCache{TypeK: "q8_0"}},
+		"ncx":     {StrataPrefill: 4096},
+		"dynamic": {StrataDynamicPrefill: true},
 	}
 	if err := SaveSettings(path, in); err != nil {
 		t.Fatal(err)
@@ -144,7 +145,8 @@ func TestSettingsRoundTrip(t *testing.T) {
 	if out["a"].StrataKV != "" || out["strata"].StrataKV != "k8v4" || out["strata"].KVCache.TypeK != "q8_0" {
 		t.Errorf("separate cache settings round trip = %+v", out)
 	}
-	if out["a"].StrataPrefill != 0 || out["ncx"].StrataPrefill != 4096 {
+	if out["a"].StrataPrefill != 0 || out["ncx"].StrataPrefill != 4096 ||
+		out["a"].StrataDynamicPrefill || !out["dynamic"].StrataDynamicPrefill || out["dynamic"].StrataPrefill != 0 {
 		t.Errorf("prefill settings round trip = %+v", out)
 	}
 }
@@ -177,20 +179,24 @@ func TestStrataPrefillSerialization(t *testing.T) {
 		{"yaml", yaml.Marshal, yaml.Unmarshal},
 	} {
 		t.Run(codec.name, func(t *testing.T) {
-			for _, size := range []int{0, 2048, 4096} {
-				data, err := codec.marshal(Settings{StrataPrefill: size})
+			for _, st := range []Settings{{}, {StrataPrefill: 2048}, {StrataPrefill: 4096}, {StrataDynamicPrefill: true}} {
+				size := st.StrataPrefill
+				data, err := codec.marshal(st)
 				if err != nil {
 					t.Fatal(err)
 				}
 				if strings.Contains(string(data), "strata_prefill") != (size != 0) {
 					t.Errorf("prefill %d: unexpected field presence in %s", size, data)
 				}
+				if strings.Contains(string(data), "strata_dynamic_prefill") != st.StrataDynamicPrefill {
+					t.Errorf("dynamic %t: unexpected field presence in %s", st.StrataDynamicPrefill, data)
+				}
 				var out Settings
 				if err := codec.unmarshal(data, &out); err != nil {
 					t.Fatal(err)
 				}
-				if out.StrataPrefill != size {
-					t.Errorf("prefill %d: round trip = %d", size, out.StrataPrefill)
+				if out.StrataPrefill != size || out.StrataDynamicPrefill != st.StrataDynamicPrefill {
+					t.Errorf("prefill %+v: round trip = %+v", st, out)
 				}
 			}
 		})

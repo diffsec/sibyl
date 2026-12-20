@@ -167,7 +167,7 @@ func (s *Server) fitStack(name string, st stacks.Stack, installed []models.Model
 	if err := chat.CheckStrataKV(own.StrataKV); err != nil {
 		return fail("%s: %v", members[0].Entry, err)
 	}
-	if err := chat.CheckStrataPrefill(own.StrataPrefill); err != nil {
+	if err := chat.CheckStrataPrefill(own.StrataPrefill, own.StrataDynamicPrefill); err != nil {
 		return fail("%s: %v", members[0].Entry, err)
 	}
 	if err := chat.CheckSlots(own.Parallel); err != nil {
@@ -215,7 +215,7 @@ func (s *Server) fitStack(name string, st stacks.Stack, installed []models.Model
 		if err := m.CheckStrataKV(ms.StrataKV); err != nil {
 			return fail("%s: %v", mem.Entry, err)
 		}
-		if err := m.CheckStrataPrefill(ms.StrataPrefill); err != nil {
+		if err := m.CheckStrataPrefill(ms.StrataPrefill, ms.StrataDynamicPrefill); err != nil {
 			return fail("%s: %v", mem.Entry, err)
 		}
 		if err := m.CheckSlots(ms.Parallel); err != nil {
@@ -403,12 +403,14 @@ func (s *Server) stackChat(m models.Model, own models.Settings, minCtx int, hw h
 		g := used[0]
 		peak := base[g.Index]
 		if m.Family == models.StrataNemoChonk {
-			// A width change alters fixed buffers. Automatic is its own
-			// mode: never infer the native default from a previous override.
+			// Prefill modes have different reservations, even at the same
+			// base width. Never reuse a peak across mode changes.
 			if meas.StrataPrefill <= 0 || meas.StrataPrefillRequested != st.StrataPrefill ||
+				meas.StrataDynamicPrefill != st.StrataDynamicPrefill ||
+				(st.StrataDynamicPrefill && meas.StrataPrefill != 2048) ||
 				(st.StrataPrefill != 0 && meas.StrataPrefill != st.StrataPrefill) {
-				cf.err = fmt.Errorf("%s needs a matching prefill chunk measurement (requested %d, measured %d with request %d); measure it again",
-					m.ID, st.StrataPrefill, meas.StrataPrefill, meas.StrataPrefillRequested)
+				cf.err = fmt.Errorf("%s needs a matching prefill chunk measurement (requested %d dynamic %t, measured %d with request %d dynamic %t); measure it again",
+					m.ID, st.StrataPrefill, st.StrataDynamicPrefill, meas.StrataPrefill, meas.StrataPrefillRequested, meas.StrataDynamicPrefill)
 				return st, cf
 			}
 			// NCX reports expert counts but zero cache bytes. Keep the

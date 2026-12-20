@@ -293,25 +293,36 @@ func TestNemoChonkMeasurement(t *testing.T) {
 		images   bool
 		chunk    int
 		fail     bool
+		dynamic  int
 	}{
-		{"bf16 default", models.Settings{}, 32768, 0, "bf16", false, 4096, false},
-		{"native smaller chunk", models.Settings{}, 32768, 0, "bf16", false, 2048, false},
-		{"single int8", models.Settings{Parallel: 1, StrataKV: "int8"}, 32768, 0, "int8", false, 4096, false},
-		{"two bf16", models.Settings{Parallel: 2}, 32768, 2, "bf16", false, 4096, false},
-		{"two int8", models.Settings{Parallel: 2, StrataKV: "int8"}, 32768, 2, "int8", false, 4096, false},
-		{"explicit 2048", models.Settings{StrataPrefill: 2048}, 32768, 0, "bf16", false, 2048, false},
-		{"explicit 4096", models.Settings{StrataPrefill: 4096}, 32768, 0, "bf16", false, 4096, false},
-		{"refused width", models.Settings{StrataPrefill: 2048}, 32768, 0, "bf16", false, 4096, true},
-		{"wrong explicit width", models.Settings{StrataPrefill: 4096}, 32768, 0, "bf16", false, 2048, true},
-		{"unreported explicit width", models.Settings{StrataPrefill: 2048}, 32768, 0, "bf16", false, 0, true},
-		{"unreported native width", models.Settings{}, 32768, 0, "bf16", false, 0, true},
-		{"negative width", models.Settings{}, 32768, 0, "bf16", false, -1, true},
-		{"wrong slots", models.Settings{Parallel: 2, StrataKV: "int8"}, 32768, 0, "int8", false, 4096, true},
-		{"wrong cache", models.Settings{Parallel: 2, StrataKV: "int8"}, 32768, 2, "bf16", false, 4096, true},
-		{"unreported cache", models.Settings{}, 32768, 0, "", false, 4096, true},
-		{"negative slots", models.Settings{}, 32768, -1, "bf16", false, 4096, true},
-		{"wrong context", models.Settings{Parallel: 2}, 65536, 2, "bf16", false, 4096, true},
-		{"wrong vision", models.Settings{Parallel: 2}, 32768, 2, "bf16", true, 4096, true},
+		{"bf16 default", models.Settings{}, 32768, 0, "bf16", false, 4096, false, 0},
+		{"native smaller chunk", models.Settings{}, 32768, 0, "bf16", false, 2048, false, 0},
+		{"explicit zero mode", models.Settings{}, 32768, 0, "bf16", false, 2048, false, 0},
+		{"single int8", models.Settings{Parallel: 1, StrataKV: "int8"}, 32768, 0, "int8", false, 4096, false, 0},
+		{"two bf16", models.Settings{Parallel: 2}, 32768, 2, "bf16", false, 4096, false, 0},
+		{"two int8", models.Settings{Parallel: 2, StrataKV: "int8"}, 32768, 2, "int8", false, 4096, false, 0},
+		{"explicit 2048", models.Settings{StrataPrefill: 2048}, 32768, 0, "bf16", false, 2048, false, 0},
+		{"explicit 4096", models.Settings{StrataPrefill: 4096}, 32768, 0, "bf16", false, 4096, false, 0},
+		{"refused width", models.Settings{StrataPrefill: 2048}, 32768, 0, "bf16", false, 4096, true, 0},
+		{"wrong explicit width", models.Settings{StrataPrefill: 4096}, 32768, 0, "bf16", false, 2048, true, 0},
+		{"unreported explicit width", models.Settings{StrataPrefill: 2048}, 32768, 0, "bf16", false, 0, true, 0},
+		{"unreported native width", models.Settings{}, 32768, 0, "bf16", false, 0, true, 0},
+		{"negative width", models.Settings{}, 32768, 0, "bf16", false, -1, true, 0},
+		{"wrong slots", models.Settings{Parallel: 2, StrataKV: "int8"}, 32768, 0, "int8", false, 4096, true, 0},
+		{"wrong cache", models.Settings{Parallel: 2, StrataKV: "int8"}, 32768, 2, "bf16", false, 4096, true, 0},
+		{"unreported cache", models.Settings{}, 32768, 0, "", false, 4096, true, 0},
+		{"negative slots", models.Settings{}, 32768, -1, "bf16", false, 4096, true, 0},
+		{"wrong context", models.Settings{Parallel: 2}, 65536, 2, "bf16", false, 4096, true, 0},
+		{"wrong vision", models.Settings{Parallel: 2}, 32768, 2, "bf16", true, 4096, true, 0},
+		{"dynamic single", models.Settings{StrataDynamicPrefill: true}, 32768, 0, "bf16", false, 2048, false, 1},
+		{"dynamic two int8", models.Settings{Parallel: 2, StrataKV: "int8", StrataDynamicPrefill: true}, 32768, 2, "int8", false, 2048, false, 1},
+		{"dynamic wrong base", models.Settings{StrataDynamicPrefill: true}, 32768, 0, "bf16", false, 4096, true, 1},
+		{"dynamic missing base", models.Settings{StrataDynamicPrefill: true}, 32768, 0, "bf16", false, 0, true, 1},
+		{"dynamic missing mode", models.Settings{StrataDynamicPrefill: true}, 32768, 0, "bf16", false, 2048, true, 0},
+		{"dynamic invalid mode", models.Settings{StrataDynamicPrefill: true}, 32768, 0, "bf16", false, 2048, true, 2},
+		{"automatic unexpected dynamic", models.Settings{}, 32768, 0, "bf16", false, 2048, true, 1},
+		{"explicit unexpected dynamic", models.Settings{StrataPrefill: 2048}, 32768, 0, "bf16", false, 2048, true, 1},
+		{"automatic invalid mode", models.Settings{}, 32768, 0, "bf16", false, 2048, true, -1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFixture(t)
@@ -326,9 +337,16 @@ func TestNemoChonkMeasurement(t *testing.T) {
 			if code, out := f.putBytes(t, "/models/"+id, raw); code != http.StatusOK {
 				t.Fatalf("settings: %d %s", code, out)
 			}
-			metrics, err := json.Marshal(map[string]any{"engine": map[string]any{
-				"max_context": tc.context, "batch_slots": tc.slots, "kv": tc.kv, "images": tc.images, "chunk": tc.chunk,
-			}})
+			engine := map[string]any{
+				"max_context": tc.context, "batch_slots": tc.slots, "images": tc.images, "chunk": tc.chunk,
+			}
+			if tc.kv != "" {
+				engine["kv"] = tc.kv
+			}
+			if tc.dynamic != 0 || tc.name == "explicit zero mode" {
+				engine["dynamic_prefill"] = tc.dynamic
+			}
+			metrics, err := json.Marshal(map[string]any{"engine": engine})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -356,12 +374,14 @@ func TestNemoChonkMeasurement(t *testing.T) {
 			if job.Status != "done" || job.Measurement == nil || job.Measurement.StrataKV != tc.kv ||
 				job.Measurement.Parallel != tc.settings.Parallel || job.Measurement.ExpertCacheMiB != 0 ||
 				job.Measurement.StrataPrefill != tc.chunk || job.Measurement.StrataPrefillRequested != tc.settings.StrataPrefill ||
+				job.Measurement.StrataDynamicPrefill != tc.settings.StrataDynamicPrefill ||
 				!equal2(job.Measurement.Bytes, [][]int64{{1000 + 32768*6, 500 + 32768*4}}) {
 				t.Fatalf("measurement lost native configuration or full peak: %+v", job)
 			}
 			settings, err := models.LoadSettings(f.paths.settingsFile())
 			if err != nil || settings[id].CtxSize != tc.settings.CtxSize || settings[id].Parallel != tc.settings.Parallel ||
-				settings[id].StrataKV != tc.settings.StrataKV || settings[id].StrataPrefill != tc.settings.StrataPrefill {
+				settings[id].StrataKV != tc.settings.StrataKV || settings[id].StrataPrefill != tc.settings.StrataPrefill ||
+				settings[id].StrataDynamicPrefill != tc.settings.StrataDynamicPrefill {
 				t.Fatalf("measurement changed model settings: %+v %v", settings[id], err)
 			}
 		})

@@ -217,7 +217,7 @@ The model's llama-swap command is `containers/llama-swap/strata-launch.py`. It w
 - Inkling reads the native vision pack directly. For Qwen4 the launcher converts the vision pack for Strata's CPU image reader. Neither family needs a separate projector download.
 - `nemochonk` uses one GPU with cold experts in host RAM or on disk. It reads the Tekken tokenizer beside the pack and uses the CPU for images. Sibyl builds the native HIP pack engine with support for two interleaved chats and optional INT8 keys and values. Each chat has its own cache, recurrent state and prefix checkpoints.
 - `strata_kv` selects a single cache format. Unlike llama.cpp, Strata does not take independent K and V settings.
-- `strata_prefill` sets NemoChonk's base prompt chunk in tokens. The model form offers Automatic (the engine's GPU default), 2048 and 4096. Stacks inherit it and need a matching measurement.
+- `strata_prefill` sets NemoChonk's fixed prompt chunk in tokens. The model form offers Automatic (the engine's GPU default), 2048, 4096 and Dynamic. Dynamic sets `strata_dynamic_prefill` instead of a fixed width. The engine shares one temporary workspace across prompt readers and returns it to the expert cache before decoding. Stacks inherit the choice and need a matching measurement.
 - The context comes from the model's `ctx_size`. With no setting it is 32768 (`models.StrataDefaultContext`).
 - It removes `GPU_MAX_HW_QUEUES` from the environment, for the same reason as for Edge0.
 - On two GPUs, `inkling` gets a list of GPUs for expert parallelism. Qwen4 and NemoChonk run on one GPU, so the generator places a spanning model on GPU 0 and reports it.

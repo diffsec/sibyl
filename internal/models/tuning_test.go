@@ -40,6 +40,9 @@ func TestTuningValidate(t *testing.T) {
 		{"strata prefill too small", Settings{StrataPrefill: 1024}, true},
 		{"strata prefill arbitrary", Settings{StrataPrefill: 2049}, true},
 		{"strata prefill too large", Settings{StrataPrefill: 8192}, true},
+		{"strata dynamic prefill", Settings{StrataDynamicPrefill: true}, false},
+		{"strata dynamic explicit base", Settings{StrataDynamicPrefill: true, StrataPrefill: 2048}, true},
+		{"strata dynamic explicit large", Settings{StrataDynamicPrefill: true, StrataPrefill: 4096}, true},
 		{"raw temp blocked", Settings{Args: []string{"--temp", "0.5"}}, true},
 		{"raw spec-type blocked", Settings{Args: []string{"--spec-type=ngram-mod"}}, true},
 		{"raw ctx blocked", Settings{Args: []string{"-c", "4096"}}, true},
@@ -153,9 +156,11 @@ func TestStrataPrefillFamilies(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, size := range []int{0, 2048, 4096, -1, 1024, 2049, 8192} {
-				wantErr := size != 0 && (!tc.supported || (size != 2048 && size != 4096))
-				if err := tc.model.CheckStrataPrefill(size); (err != nil) != wantErr {
-					t.Errorf("prefill %d: err = %v, wantErr %v", size, err, wantErr)
+				for _, dynamic := range []bool{false, true} {
+					wantErr := (size != 0 || dynamic) && (!tc.supported || (dynamic && size != 0) || (size != 0 && size != 2048 && size != 4096))
+					if err := tc.model.CheckStrataPrefill(size, dynamic); (err != nil) != wantErr {
+						t.Errorf("prefill %d dynamic %t: err = %v, wantErr %v", size, dynamic, err, wantErr)
+					}
 				}
 			}
 		})

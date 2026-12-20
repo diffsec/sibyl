@@ -532,6 +532,9 @@ type Settings struct {
 	// StrataPrefill selects NemoChonk's native prefill chunk size in tokens.
 	// Zero leaves the native engine default.
 	StrataPrefill int `yaml:"strata_prefill,omitempty" json:"strata_prefill,omitempty"`
+	// StrataDynamicPrefill lets NemoChonk borrow expert VRAM for larger reads.
+	// It requires StrataPrefill to remain zero.
+	StrataDynamicPrefill bool `yaml:"strata_dynamic_prefill,omitempty" json:"strata_dynamic_prefill,omitempty"`
 	// Fit decides what an automatic context gives up when VRAM is short:
 	// quality (the default) or context.
 	Fit FitMode `yaml:"fit,omitempty" json:"fit,omitempty"`
@@ -700,7 +703,7 @@ func (s Settings) Validate(selected int) error {
 	if s.StrataKV != "" && !slices.Contains(strataQwen4KVTypes, s.StrataKV) && !slices.Contains(strataInklingKVTypes, s.StrataKV) {
 		return fmt.Errorf("strata_kv %q: unknown Strata KV cache format", s.StrataKV)
 	}
-	if err := checkStrataPrefill(s.StrataPrefill); err != nil {
+	if err := checkStrataPrefill(s.StrataPrefill, s.StrataDynamicPrefill); err != nil {
 		return err
 	}
 	if err := s.MoE.Validate(); err != nil {
