@@ -453,15 +453,15 @@ func TestGenerateStackStrataPrefill(t *testing.T) {
 
 func TestDynamicPolicyOverrides(t *testing.T) {
 	m := models.Model{ID: "nano", Path: "nano/model.strata", Engine: models.EngineStrata, Family: models.StrataNemoChonk}
-	for _, flag := range []string{"--no-weighted-prefill", "--no-tail-cache"} {
+	for _, flag := range []string{"--no-weighted-prefill", "--no-tail-cache", "--batch-moe"} {
 		st := models.Settings{Layout: "gpu:0", Parallel: 1, StrataDynamicPrefill: true, Args: []string{flag, "--print-config"}}
 		stack := st
 		stack.Parallel = 2
 		cfg, issues := GenerateStacks(twoGPUs(hardware.LayoutPin), []models.Model{m}, map[string]models.Settings{m.ID: st},
 			[]StackPlan{{Name: "stack", Members: []StackMember{{Entry: "stack.chat", Model: m.ID, Settings: stack}}}})
 		solo, paired := cfg.Models[m.ID].Cmd, cfg.Models["stack.chat"].Cmd
-		if len(issues) != 0 || solo == "" || strings.Contains(solo, flag) || !strings.Contains(paired, flag) ||
-			strings.Contains(solo+paired, "--print-config") || strings.Count(paired, "--no-") != 1 {
+		if len(issues) != 0 || solo == "" || strings.Contains(solo, flag) || strings.Count(paired, flag) != 1 ||
+			strings.Contains(solo+paired, "--print-config") {
 			t.Errorf("policy %s: solo=%q stack=%q issues=%v", flag, solo, paired, issues)
 		}
 	}
