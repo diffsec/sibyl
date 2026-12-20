@@ -55,8 +55,8 @@ while True:
         log('BSTOP', slot=slot)
         if slot in active:
             state = active.pop(slot)
-            held[slot] = state['prompt'] + state['out'][:-1]
-            emit(f"BDONE {slot} {len(state['out'])} cancel 7 hits=3 lookups=4")
+            held[slot] = state['prompt'] + state['out'][:-1] if state['out'] else []
+            emit(f"BDONE {slot} {len(state['out'])} cancel 0 read=3 hits=1 lookups=2")
     elif line:
         f = line.split()
         log('command', head=f[:-1], prompt=f[-1])
@@ -83,24 +83,29 @@ while True:
         for a, b in zip(cache, prompt[:-1]):
             if a != b: break
             reused += 1
-        emit(f"DONE 0 {len(prompt)} 5 0 {'stopped' if stopping.is_set() else 'length'} 0 0 {reused} 2 3")
+        emit(f"DONE 0 {len(prompt)} 0 0 {'stopped' if stopping.is_set() else 'length'} 0 0 {reused} 0 0")
         if stopping.is_set():
             emit(f'BADM {slot} 0'); log('aborted', slot=slot); continue
         assert slot not in active
         active[slot] = dict(prompt=prompt, out=[], tokens=list(scripts[serial % len(scripts)])[:limit])
         serial += 1
         emit(f'BADM {slot} 1')
+        # Keep the first read in flight while the later one can finish.
+        active[slot]['held'] = '--hold-first' in args and serial == 1
+        count = 1 if active[slot]['held'] else len(prompt) - reused
+        emit(f'BPP {slot} {count}')
         log('admitted', slot=slot, reused=reused, active=sorted(active))
     if release.exists():
         for slot in list(active):
             state = active[slot]
+            if state['held']: continue
             token = state['tokens'].pop(0)
             state['out'].append(token)
             emit(f'BT {slot} {token}')
             if not state['tokens'] or token == 2:
                 held[slot] = state['prompt'] + state['out'][:-1]
                 finish = 'stop' if token == 2 else 'length'
-                emit(f"BDONE {slot} {len(state['out'])} {finish} 7 hits=3 lookups=4")
+                emit(f"BDONE {slot} {len(state['out'])} {finish} 7 read=5 hits=5 lookups=7")
                 log('done', slot=slot)
                 del active[slot]
 '''
@@ -144,12 +149,17 @@ class NativeSlots(unittest.TestCase):
                 until(lambda: any(e['event'] == 'admitted' for e in events(h)))
                 second = pool.submit(request, 'second')
                 until(lambda: any(e.get('active') == [0, 1] for e in events(h)))
-                metrics = get_json(h.base + '/metrics')
+                def reading():
+                    metrics = get_json(h.base + '/metrics')
+                    slots = metrics['live']['slots']
+                    if all(s['state'] == 'reading' and s.get('prompt_read') == s['prompt_tokens'] for s in slots):
+                        return metrics
+                metrics = until(reading)
                 self.assertEqual(metrics['engine']['batch_slots'], 2)
                 self.assertEqual(metrics['engine']['kv'], 'int8')
                 self.assertIs(metrics['engine']['images'], True)
                 self.assertEqual(metrics['engine']['max_context'], 4096)
-                self.assertEqual(len([s for s in metrics['live']['slots'] if s['state'] == 'decoding']), 2)
+                self.assertEqual(len(metrics['live']['slots']), 2)
                 self.assertFalse(first.done())
                 (Path(td) / 'release').touch()
                 one, two = first.result(5), second.result(5)
@@ -207,6 +217,40 @@ class NativeSlots(unittest.TestCase):
                 (Path(td) / 'admit-release').touch()
                 (Path(td) / 'release').touch()
                 self.assertTrue(list(engine.generate([1003, 1004], 10, {}, threading.Event())))
+            finally:
+                engine.close()
+
+    def test_short_turn_finishes_during_peer_read_then_cancel_and_reuse(self):
+        with tempfile.TemporaryDirectory() as td:
+            h = harness(Path(td), extra=['--hold-first'])
+            engine = self.direct(h)
+            cancel = threading.Event()
+            (Path(td) / 'release').touch()
+            def run(prompt, event):
+                tokens = list(engine.generate(prompt, 128, {}, event))
+                return tokens, dict(engine.last)
+            try:
+                with concurrent.futures.ThreadPoolExecutor(2) as pool:
+                    long = pool.submit(run, [1100] * 1024, cancel)
+                    try:
+                        until(lambda: any(s.get('prompt_read') == 1 for s in engine.slots_view()))
+                        tokens, short = pool.submit(run, [1003, 1004], threading.Event()).result(3)
+                        self.assertTrue(tokens)
+                        self.assertEqual(short['prompt_read'], 2)
+                        self.assertEqual(short['prompt_ms'], 5)
+                        self.assertFalse(long.done())
+                        self.assertIn(1, [s.get('prompt_read') for s in engine.slots_view()])
+                    finally:
+                        cancel.set()
+                    tokens, partial = long.result(3)
+                    self.assertEqual(tokens, [])
+                    self.assertEqual(partial['finish'], 'cancel')
+                    self.assertEqual(partial['prompt_read'], 1)
+                    self.assertEqual(partial['prompt_ms'], 3)
+                    tokens, fresh = run([1100] * 1025, threading.Event())
+                    self.assertTrue(tokens)
+                    self.assertEqual(fresh['reused'], 0)
+                    self.assertEqual(fresh['prompt_read'], 1025)
             finally:
                 engine.close()
 
