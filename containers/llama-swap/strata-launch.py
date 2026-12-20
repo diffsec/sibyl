@@ -78,6 +78,8 @@ def configure(opt, gpus, work):
         raise SystemExit("strata: --prefill is only supported for nemochonk")
     if opt.dynamic_prefill and family != "nemochonk":
         raise SystemExit("strata: --dynamic-prefill is only supported for nemochonk")
+    if (opt.no_weighted_prefill or opt.no_tail_cache) and not (opt.dynamic_prefill and parallel == 2):
+        raise SystemExit("strata: --no-weighted-prefill and --no-tail-cache require --dynamic-prefill and --parallel 2")
     max_parallel = 64 if family == "inkling" else 2 if family == "nemochonk" else 8
     if parallel < 0 or parallel > max_parallel:
         raise SystemExit("strata: --parallel for %s must be 0 (default) or between 1 and %d"
@@ -160,6 +162,10 @@ def configure_nemochonk(cfg, opt):
     # No peer flags: the shipped HIP NCX peer implementation is a stub.
     cfg[nc.RESOURCE_PROFILE_KEY] = "work"
     cfg["env"] = {"NCX_RAM_KEEP_GIB": str(nc.RAM_KEEP_MAX_GIB)}
+    if opt.no_weighted_prefill:
+        cfg["env"]["NCX_WEIGHTED_PREFILL"] = "0"
+    if opt.no_tail_cache:
+        cfg["env"]["NCX_TAIL_CACHE"] = "0"
     cfg["drafting"] = "off"
     if opt.vision:
         cfg[nc.VISION_CONFIG_KEY] = opt.vision
@@ -301,6 +307,8 @@ def main():
     prefill = ap.add_mutually_exclusive_group()
     prefill.add_argument("--prefill", type=int, choices=(2048, 4096), help="NemoChonk prompt chunk in tokens; omit for the GPU default")
     prefill.add_argument("--dynamic-prefill", action="store_true", help="NemoChonk: borrow expert memory for long text prompts")
+    ap.add_argument("--no-weighted-prefill", action="store_true", help="Alternate two Dynamic prompt readers equally")
+    ap.add_argument("--no-tail-cache", action="store_true", help="Use only periodic and turn checkpoints for Dynamic reads")
     # The same flags as llama-server, but the Strata server takes these
     # defaults in its sampling block, not on the native engine command line.
     sampling = ap.add_argument_group("sampling")
