@@ -250,8 +250,6 @@ RUN python3 -m venv /opt/strata/venv \
         assert f.engine_has('hip_linux_kv_grow'); assert all((setup.ROOT / p).is_file() for p in f.MAIN_TOOLS.values())" \
     && LD_LIBRARY_PATH=/opt/strata/inkling /opt/strata/inkling/strata-inkling --help \
        | grep -q -- '--vision-reader auto|gpu|cpu.*--kv auto|fp16|fp8'
-RUN --mount=type=bind,source=tests,target=/tmp/ncx-tests \
-    PYTHONDONTWRITEBYTECODE=1 /opt/strata/venv/bin/python /tmp/ncx-tests/test_strata_ncx_slots.py
 COPY strata-launch.py /opt/strata/launch.py
 COPY config.yaml /app/config/config.yaml
 COPY check-libs.sh /usr/local/bin/check-libs.sh
@@ -276,6 +274,14 @@ ENV PATH=/app:/opt/llama/bin:${PATH} \
 
 USER 10001:10001
 WORKDIR /app
+# Podman copies image /tmp into the runtime tmpfs. Exercise vision as the
+# service user and leave no build-time image directory for it to inherit.
+RUN --mount=type=bind,source=tests,target=/ncx-tests \
+    set -eu; \
+    TMPDIR="$(mktemp -d)"; export TMPDIR; \
+    trap 'rm -rf "$TMPDIR"' EXIT; \
+    /opt/strata/venv/bin/python /ncx-tests/test_strata_ncx_slots.py; \
+    test ! -e /tmp/strata-nemochonk-images
 EXPOSE 8080
 HEALTHCHECK CMD ["curl", "-fsS", "http://127.0.0.1:8080/health"]
 ENTRYPOINT ["/app/llama-swap", "-listen", ":8080", "-config", "/app/config/config.yaml", "-watch-config"]
