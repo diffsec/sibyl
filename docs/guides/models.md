@@ -355,7 +355,7 @@ On AMD, choose `Compact` (35.53 GiB) or `Ultra` (47.22 GiB) from [the Strata rep
 
 The HIP engine uses one GPU. **Span does not pool the cards**: it selects GPU 0. Pin the model to choose another GPU. Experts that do not fit use system RAM or disk. Context defaults to 32,768 tokens per request; an explicit size must be between 4,096 and 1,048,576.
 
-For two active chats, set **Parallel requests** to `2`. The chats share weights, not context. Two long prompts take turns reading full chunks. When the shorter prompt has at most one chunk left to read, it goes first at the next scheduling turn. This includes a short follow-up to a cached conversation. Once one chat starts replying, the other reads smaller chunks between bursts of reply tokens. Two replies alternate tokens. A third request waits.
+For two active chats, set **Parallel requests** to `2`. The chats share weights, not context. Long prompts normally take turns reading full chunks. When the shorter prompt has at most one base chunk left to read, it normally goes first. This includes a short follow-up to a cached conversation. Once one chat starts replying, the other reads smaller chunks between bursts of reply tokens. Two replies alternate tokens. A third request waits.
 
 This favors responsiveness over total throughput. Two long prompts can both take longer to reach their first token than a single prompt. Image encoding still runs one request at a time.
 
@@ -364,6 +364,10 @@ This favors responsiveness over total throughput. Two long prompts can both take
 **Dynamic** keeps the 2048-token workspace and borrows up to a quarter of the GPU expert pool for 4096-token chunks when at least 8192 uncached text tokens remain. If there is not enough space, it stays at 2048. Both prompt readers can share the temporary space. The engine restores the displaced experts before replying, when a read is cancelled or when an image arrives. This trades extra copy time for more space for experts during replies. It does not change the context limit.
 
 With two slots, Dynamic can pause a large text chunk between layers to let a short request reply sooner. The first interruption allocates 144 MiB of host RAM for the paused work. Long replies share time with the original read. A request that arrives during an image read still waits for the current chunk.
+
+Two Dynamic text readers give the chat with less uncached work up to three reads before the other gets a turn. The engine also saves a checkpoint 64 tokens before the end of a long prompt if there is no nearby checkpoint. This costs an extra step on the first read but can avoid rereading thousands of tokens when the last message changes. It keeps the two most recent turn boundaries within the existing checkpoint limit.
+
+To compare these policies independently, add `--no-weighted-prefill` or `--no-tail-cache` to the model's `args` list. Both switches apply only to two-slot Dynamic mode. Remove both for the defaults.
 
 Each slot reserves a full cache. Choose `int8` under **Strata KV cache** to reduce key and value storage; the attention index stays at BF16. Two INT8 slots still use more memory than one BF16 slot and can displace experts from the GPU. Measure again after an image update or a change to context, slot count, GPU, vision or cache format before using a stack.
 

@@ -1,5 +1,5 @@
-Strata v0.2.35: interleaved NCX reads, INT8 KV and layer-preemptible Dynamic prefill on HIP.
-Apply to the pinned engine together with the corresponding server patch.
+Strata v0.2.35: two-slot NCX, INT8 KV and Dynamic prefill with layer yields, weighted reads and tail checkpoints.
+Apply to the pinned HIP engine together with the corresponding server patch.
 
 --- a/engine/src/nemochonk/ncx/ncx_main.cu
 +++ b/engine/src/nemochonk/ncx/ncx_main.cu
@@ -548,7 +548,15 @@ Apply to the pinned engine together with the corresponding server patch.
  //
  // Prefix reuse. The attention KV (DSA k/v/indexer keys) is positional and append-only, so a prefix of length L is reused by
  // setting pos = L. The recurrent GDP state (conv tails + SSM, ~28 MiB for all 32 layers) cannot be rolled back, so the engine keeps
-@@ -116,45 +118,83 @@
+@@ -21,6 +23,7 @@
+     std::vector<int> toks;      // tokens covered by the state (size == pos)
+     std::vector<uint8_t> blob;  // per GDP layer: q_conv, k_conv, v_conv, ssm
+     uint64_t used = 0;
++    bool turn = false;  // prompt or generation boundary, not a periodic snapshot
+     // MTP drafter state (sp-draft): its K/V cells are positional like the trunk KV (cell j = token j+1 paired with the hidden of j), so a
+     // checkpoint only needs the hidden of its last token. mtp_ok == the MTP cells cover exactly [0, toks.size()-1) when it was saved.
+     bool mtp_ok = false;
+@@ -116,74 +119,313 @@
          bool eof = false;
          // STOP cancels the GEN it follows: stop_for = number of GEN lines queued when the STOP arrived (a later GEN has a higher number and is not cancelled)
          std::atomic<uint64_t> stop_for{0};
@@ -597,14 +605,21 @@ Apply to the pinned engine together with the corresponding server patch.
      });
 -    std::printf("INFO engine=ncx-serve-0 arch=nemochonk backend=cuda gpus=1 blocks=44 vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d "
 -                "expert_cache_mib=%d mtp=%d images=%d prefix_cache=%d\n",
++    const auto enabled = [](const char* key) {
++        const char* value = std::getenv(key);
++        return !value || std::strcmp(value, "0") != 0;
++    };
++    const bool weighted = batch && e.dynamic_prefill && enabled("NCX_WEIGHTED_PREFILL");
++    const bool tail_cache = batch && e.dynamic_prefill && prefix_cache && max_ckpts >= 4 && enabled("NCX_TAIL_CACHE");
 +    std::printf("INFO engine=ncx-serve-0 arch=nemochonk backend=hip gpus=1 blocks=44 vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d "
 +                "expert_cache_mib=%d mtp=%d images=%d prefix_cache=%d kv=%s batch_slots=%d slot_read=%d dynamic_prefill=%d "
 +                "prefill_active=0 prefill_borrows=0 prefill_returns=0 prefill_borrowed_mib=0 "
-+                "layer_pauses=0 layer_resumes=0 layer_discards=0\n",
++                "layer_pauses=0 layer_resumes=0 layer_discards=0 weighted_prefill=%d tail_cache=%d\n",
                  VOCAB, tmax, e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots, (int)e.pack.experts.size(), e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots,
 -                (int)e.pack.experts.size(), 0, e.mtp.loaded ? 1 : 0, vis ? 1 : 0, prefix_cache ? 1 : 0);
 +                (int)e.pack.experts.size(), 0, e.mtp.loaded ? 1 : 0, vis ? 1 : 0, prefix_cache ? 1 : 0,
-+                e.kv_type == NcKvType::Q8_0 ? "int8" : "bf16", batch ? 2 : 0, batch ? 1 : 0, (int)e.dynamic_prefill);
++                e.kv_type == NcKvType::Q8_0 ? "int8" : "bf16", batch ? 2 : 0, batch ? 1 : 0, (int)e.dynamic_prefill,
++                (int)weighted, (int)tail_cache);
      std::printf("READY %d stop\n", e.max_ctx);
      std::fflush(stdout);
  
@@ -622,6 +637,7 @@ Apply to the pinned engine together with the corresponding server patch.
 +        std::vector<uint16_t> image;
 +        size_t image_next = 0;
 +        int reused;
++        int tail = 0;
 +        int next, limit, generated, top_k;
 +        float temp, top_p, min_p;
 +        std::mt19937_64 rng;
@@ -640,15 +656,39 @@ Apply to the pinned engine together with the corresponding server patch.
      };
 -    bool cur_img = false;  // the running request carries images: no checkpoints (token ids do not describe its KV)
 -    auto add_ckpt = [&]() {
-+    auto checkpoint = [&](Slot& s) {
+-        if (!prefix_cache || cur_img || e.pos < 16 || live.size() < (size_t)e.pos) return;
+-        for (auto& c : cks) if (c.toks.size() == (size_t)e.pos && ncx_lcp(c.toks, live, c.toks.size()) == c.toks.size()) { c.used = ++clock; return; }
++    auto checkpoint = [&](Slot& s, bool turn = false) {
 +        auto& cks = s.cks;
 +        auto& live = s.live;
 +        auto& clock = s.clock;
 +        const bool cur_img = s.cur_img;
-         if (!prefix_cache || cur_img || e.pos < 16 || live.size() < (size_t)e.pos) return;
-         for (auto& c : cks) if (c.toks.size() == (size_t)e.pos && ncx_lcp(c.toks, live, c.toks.size()) == c.toks.size()) { c.used = ++clock; return; }
++        if (!prefix_cache || max_ckpts <= 0 || cur_img || e.pos < 16 || live.size() < (size_t)e.pos) return;
++        for (auto& c : cks) {
++            if (c.toks.size() == (size_t)e.pos && ncx_lcp(c.toks, live, c.toks.size()) == c.toks.size()) {
++                c.used = ++clock;
++                c.turn |= turn;
++                return;
++            }
++        }
          if ((int)cks.size() >= max_ckpts) {
-@@ -168,22 +208,173 @@
++            // Keep the two most recent turn boundaries when a long new
++            // message would otherwise fill the slot with periodic states.
++            const bool protect = tail_cache && std::count_if(cks.begin(), cks.end(),
++                [](const NcxCkpt& c) { return c.turn; }) <= 2;
+             size_t v = 0;
+-            for (size_t i = 1; i < cks.size(); ++i) if (cks[i].used < cks[v].used) v = i;
++            for (size_t i = 1; i < cks.size(); ++i) {
++                if (protect && cks[i].turn != cks[v].turn) {
++                    if (!cks[i].turn) v = i;
++                } else if (cks[i].used < cks[v].used) v = i;
++            }
+             cks.erase(cks.begin() + (long)v);
+         }
+         NcxCkpt c;
++        c.turn = turn;
+         c.toks.assign(live.begin(), live.begin() + e.pos);
+         ncx_ckpt_save(e, c);
          c.used = ++clock;
          cks.push_back(std::move(c));
      };
@@ -679,7 +719,7 @@ Apply to the pinned engine together with the corresponding server patch.
 +            if (s.reading) {
 +                s.live.resize((size_t)e.pos);  // never advertise an unprocessed suffix
 +                s.read_ms = elapsed;
-+            } else if (s.generated) checkpoint(s);
++            } else if (s.generated) checkpoint(s, true);
 +            s.seq = 0;
 +            std::printf("BDONE %d %d %s %.2f read=%.2f hits=%llu lookups=%llu\n", b, s.generated, reason,
 +                        elapsed - s.read_ms, s.read_ms, (unsigned long long)s.hits, (unsigned long long)(s.hits + s.misses));
@@ -705,6 +745,7 @@ Apply to the pinned engine together with the corresponding server patch.
 +            } else if (e.dynamic_prefill && !replying && !s.cur_img && !(peer.seq && peer.cur_img)) {
 +                budget = e.pp_begin(n - e.pos, tmax);
 +            }
++            if (e.pos < s.tail) budget = std::min(budget, s.tail - e.pos);
 +            const int count = std::min({budget, n - e.pos, 4096 - e.pos % 4096});
 +            if (s.cur_img) {
 +                e.img_active = true;
@@ -730,7 +771,7 @@ Apply to the pinned engine together with the corresponding server patch.
 +                e.img_emb.swap(s.image);
 +                s.image_next = e.img_next;
 +            }
-+            if (e.pos == n || e.pos % 4096 == 0) checkpoint(s);
++            if (e.pos == n || e.pos == s.tail || e.pos % 4096 == 0) checkpoint(s, e.pos == n);
 +            std::printf("BPP %d %d\n", b, e.pos - s.reused);
 +            std::fflush(stdout);
 +            if (cancelled()) return finish("cancel");
@@ -763,6 +804,7 @@ Apply to the pinned engine together with the corresponding server patch.
 +    // Keep the order through decode so the change of phase cannot give
 +    // the reader two consecutive chunks between bursts.
 +    int first = 0;
++    int last_reader = -1, consecutive = 0;
      uint64_t gen_seq = 0;
      for (;;) {
          std::string line;
@@ -784,7 +826,32 @@ Apply to the pinned engine together with the corresponding server patch.
 +                    finish_read = std::min(a, b) <= tmax;
 +                    if (pause.owner >= 0 && left(1 - pause.owner) <= tmax) first = 1 - pause.owner;
 +                    else if (finish_read && a != b) first = a < b ? 0 : 1;
++                    if (weighted && !slots[0].cur_img && !slots[1].cur_img) {
++                        // Weight only *remaining* work. Near peers rotate;
++                        // a substantial imbalance earns two or three reads.
++                        // A waiting peer always runs after the third read.
++                        const int small = std::min(a, b), large = std::max(a, b);
++                        const int weight = large >= 2 * small ? 3 : large - small >= tmax ? 2 : 1;
++                        if (!finish_read) {
++                            if (weight > 1) first = a < b ? 0 : 1;
++                            else if (last_reader >= 0) first = 1 - last_reader;
++                        }
++                        if (first == last_reader && consecutive >= (finish_read ? 3 : weight)) {
++                            first = 1 - first;
++                            finish_read = left(first) <= tmax;
++                        }
++                        consecutive = first == last_reader ? consecutive + 1 : 1;
++                        last_reader = first;
++                        // Re-evaluate cancellation, progress and command
++                        // arrivals after every grant, including a resume.
++                        do {
++                            step(first);
++                        } while (finish_read && slots[first].seq && slots[first].reading);
++                        first = 1 - first;
++                        continue;
++                    }
 +                }
++                last_reader = -1;
 +                // A checkpoint can split even a short suffix. Finish it
 +                // within one tmax budget, then always serve the other slot.
 +                do {
@@ -828,7 +895,7 @@ Apply to the pinned engine together with the corresponding server patch.
          int max_new = 128;
          std::string mn;
          if (!(iss >> mn)) { std::printf("ERR invalid_max_new\n"); std::fflush(stdout); continue; }
-@@ -237,6 +428,7 @@
+@@ -237,6 +479,7 @@
          cur_img = has_img;
          e.img_active = false;
          if (has_img) {
@@ -836,7 +903,7 @@ Apply to the pinned engine together with the corresponding server patch.
              // vision: every image -> merged-grid embeddings, concatenated in the order of the [IMG] (id 10) placeholders of the prompt
              if (!vis) { std::printf("ERR images_not_enabled (start with --vision PACK)\n"); std::fflush(stdout); continue; }
              std::vector<uint16_t> all;
-@@ -292,13 +484,43 @@
+@@ -292,13 +535,50 @@
              live.clear();
              cks.clear();
          }
@@ -857,6 +924,13 @@ Apply to the pinned engine together with the corresponding server patch.
 +            s.generated = 0;
 +            s.hits = s.misses = 0;
 +            s.reused = reused;
++            // A chat template's closing tokens change on append. Save a
++            // state just before that tail, but don't add a small forward
++            // if a periodic or reused boundary already covers it. Leave
++            // short requests and image prompts on the normal path.
++            const int prior = std::max(reused, ((int)live.size() - 1) / 4096 * 4096);
++            s.tail = tail_cache && !has_img && (int)live.size() - reused > tmax &&
++                     (int)live.size() - prior > 512 ? (int)live.size() - 64 : 0;
 +            s.reading = true;
 +            s.started = t0;
 +            if (has_img) {
@@ -881,7 +955,7 @@ Apply to the pinned engine together with the corresponding server patch.
          while (o < n) {
              int T = std::min(ppc, n - o);
              const int to4k = 4096 - (o % 4096);
-@@ -323,6 +545,8 @@
+@@ -323,6 +603,8 @@
              }
              if (stop_req()) { stopped = true; break; }
          }
@@ -890,7 +964,7 @@ Apply to the pinned engine together with the corresponding server patch.
          const double pp_ms = (now_s() - t0) * 1000.0;
          if (stopped) {
              live.resize((size_t)o);
-@@ -332,18 +556,15 @@
+@@ -332,18 +614,15 @@
              continue;
          }
          add_ckpt();  // end of prompt
@@ -913,7 +987,7 @@ Apply to the pinned engine together with the corresponding server patch.
          int next = pick();
          int gen_cnt = 0;
          const char* finish = "length";
-@@ -424,6 +645,7 @@
+@@ -424,6 +703,7 @@
                           gen_cnt, tg_ms);
          std::fflush(stdout);
      }

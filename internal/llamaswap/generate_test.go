@@ -451,6 +451,22 @@ func TestGenerateStackStrataPrefill(t *testing.T) {
 	}
 }
 
+func TestDynamicPolicyOverrides(t *testing.T) {
+	m := models.Model{ID: "nano", Path: "nano/model.strata", Engine: models.EngineStrata, Family: models.StrataNemoChonk}
+	for _, flag := range []string{"--no-weighted-prefill", "--no-tail-cache"} {
+		st := models.Settings{Layout: "gpu:0", Parallel: 1, StrataDynamicPrefill: true, Args: []string{flag, "--print-config"}}
+		stack := st
+		stack.Parallel = 2
+		cfg, issues := GenerateStacks(twoGPUs(hardware.LayoutPin), []models.Model{m}, map[string]models.Settings{m.ID: st},
+			[]StackPlan{{Name: "stack", Members: []StackMember{{Entry: "stack.chat", Model: m.ID, Settings: stack}}}})
+		solo, paired := cfg.Models[m.ID].Cmd, cfg.Models["stack.chat"].Cmd
+		if len(issues) != 0 || solo == "" || strings.Contains(solo, flag) || !strings.Contains(paired, flag) ||
+			strings.Contains(solo+paired, "--print-config") || strings.Count(paired, "--no-") != 1 {
+			t.Errorf("policy %s: solo=%q stack=%q issues=%v", flag, solo, paired, issues)
+		}
+	}
+}
+
 func TestGenerateStrata(t *testing.T) {
 	ink := models.Model{ID: "inkling-2-mini-sq-20", Path: "Inkling-2-Mini-SQ-20/Inkling-2-Mini-SQ-20.strata", Engine: models.EngineStrata, Family: models.StrataInkling}
 	q4 := models.Model{ID: "qwen4-35b-a3b-balanced", Path: "Qwen4-35B-A3B-Balanced/Qwen4-35B-A3B-Balanced.strata", Engine: models.EngineStrata, Family: models.StrataQwen4}
