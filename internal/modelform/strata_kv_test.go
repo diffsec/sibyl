@@ -21,3 +21,29 @@ func TestStrataKVSettingsRoundTrip(t *testing.T) {
 		}
 	}
 }
+
+func TestStrataPrefillSettingsRoundTrip(t *testing.T) {
+	for _, tc := range []struct {
+		size int
+		form string
+	}{{0, ""}, {2048, "2048"}, {4096, "4096"}} {
+		f := FromSettings(models.Settings{StrataPrefill: tc.size, StrataKV: "int8", Parallel: 2, CtxSize: 32768})
+		if f.StrataPrefill != tc.form {
+			t.Fatalf("prefill %d form = %q", tc.size, f.StrataPrefill)
+		}
+		s, err := f.Settings()
+		if err != nil || s.StrataPrefill != tc.size || s.StrataKV != "int8" || s.Parallel != 2 || s.CtxSize != 32768 {
+			t.Fatalf("prefill %d roundtrip: %+v, %v", tc.size, s, err)
+		}
+		f.StrataPrefill = ""
+		s, err = f.Settings()
+		if err != nil || s.StrataPrefill != 0 || FromSettings(s).StrataPrefill != "" {
+			t.Fatalf("prefill %d reset: %+v, %v", tc.size, s, err)
+		}
+	}
+	for _, invalid := range []string{"automatic", "2048.5", "999999999999999999999999999999"} {
+		if _, err := (Form{StrataPrefill: invalid}).Settings(); err == nil {
+			t.Fatalf("accepted invalid prefill chunk %q", invalid)
+		}
+	}
+}

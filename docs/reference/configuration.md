@@ -73,6 +73,7 @@ qwen3-32b-q4_k_m:
 | `kv_cache.type_k` | string | `f32`, `f16`, `bf16`, `q8_0`, `q4_0`, `q4_1`, `iq4_nl`, `q5_0`, `q5_1` | `--cache-type-k` | The K cache type. |
 | `kv_cache.type_v` | string | same as `type_k` | `--cache-type-v` | The V cache type. |
 | `strata_kv` | string | Qwen4: `int8`, `fp16`, `k8v4`, `q4_0`; Inkling: `fp16`, `fp8`; NemoChonk: `int8` | `--kv` | Omit for `int8` on Qwen4, automatic on Inkling or BF16 on NemoChonk. Stacks inherit the model's format. Use this instead of the llama.cpp `kv_cache` fields. |
+| `strata_prefill` | integer | NemoChonk: `0`, `2048`, `4096` | `--prefill` | Base prompt chunk in tokens. Omit or set to `0` for the engine's GPU default. Stacks inherit this choice. Measure again after changing it. |
 | `speculative.types` | list of strings | `none`, `draft-simple`, `draft-eagle3`, `draft-mtp`, `draft-dflash`, `draft-dspark`, `ngram-simple`, `ngram-map-k`, `ngram-map-k4v`, `ngram-mod`, `ngram-cache` | `--spec-type` | The speculative decoding types, tried in order. |
 | `speculative.draft_model` | string | the ID of another installed model | `--spec-draft-model` | Required for `draft-simple`, `draft-eagle3`, `draft-dflash` and `draft-dspark`. Not allowed without one of them. |
 | `speculative.draft_max` | integer | 1 to 64 | `--spec-draft-n-max` | The most draft tokens. |

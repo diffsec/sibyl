@@ -359,6 +359,8 @@ For two active chats, set **Parallel requests** to `2`. The chats share weights,
 
 This favors responsiveness over total throughput. Two long prompts can both take longer to reach their first token than a single prompt. Image encoding still runs one request at a time.
 
+**Prefill chunk** sets how many prompt tokens the engine normally reads at a time. **Automatic** uses the GPU default. Try `2048` or `4096` for long prompts. A larger chunk can reduce transfers from system RAM but needs more GPU memory, leaving room for fewer experts. It can also make a second chat wait longer. The engine still uses smaller chunks while another chat is replying. Measure again after changing this setting, including when returning to **Automatic**.
+
 Each slot reserves a full cache. Choose `int8` under **Strata KV cache** to reduce key and value storage; the attention index stays at BF16. Two INT8 slots still use more memory than one BF16 slot and can displace experts from the GPU. Measure again after an image update or a change to context, slot count, GPU, vision or cache format before using a stack.
 
 ## Qwen4-35B-A3B

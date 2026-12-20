@@ -152,6 +152,25 @@ func (m Model) CheckStrataKV(kv string) error {
 	return nil
 }
 
+// CheckStrataPrefill checks a prefill chunk size against the engine and family.
+// Zero leaves the native default and is valid for every model.
+func (m Model) CheckStrataPrefill(size int) error {
+	if err := checkStrataPrefill(size); err != nil {
+		return err
+	}
+	if size != 0 && (m.Engine != EngineStrata || m.Family != StrataNemoChonk) {
+		return errors.New("strata_prefill: only native NemoChonk models support a prefill chunk size")
+	}
+	return nil
+}
+
+func checkStrataPrefill(size int) error {
+	if size != 0 && size != 2048 && size != 4096 {
+		return errors.New("strata_prefill: must be 0, 2048 or 4096")
+	}
+	return nil
+}
+
 // typedFlags are the llama-server flags, with every alias, that the typed
 // settings own. Raw args must not set them, so each value has one source.
 var typedFlags = []string{

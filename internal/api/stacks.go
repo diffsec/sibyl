@@ -167,6 +167,9 @@ func (s *Server) fitStack(name string, st stacks.Stack, installed []models.Model
 	if err := chat.CheckStrataKV(own.StrataKV); err != nil {
 		return fail("%s: %v", members[0].Entry, err)
 	}
+	if err := chat.CheckStrataPrefill(own.StrataPrefill); err != nil {
+		return fail("%s: %v", members[0].Entry, err)
+	}
 	if err := chat.CheckSlots(own.Parallel); err != nil {
 		return fail("%s: %v", members[0].Entry, err)
 	}
@@ -210,6 +213,9 @@ func (s *Server) fitStack(name string, st stacks.Stack, installed []models.Model
 			ms.Parallel = mem.Parallel
 		}
 		if err := m.CheckStrataKV(ms.StrataKV); err != nil {
+			return fail("%s: %v", mem.Entry, err)
+		}
+		if err := m.CheckStrataPrefill(ms.StrataPrefill); err != nil {
 			return fail("%s: %v", mem.Entry, err)
 		}
 		if err := m.CheckSlots(ms.Parallel); err != nil {
@@ -397,6 +403,14 @@ func (s *Server) stackChat(m models.Model, own models.Settings, minCtx int, hw h
 		g := used[0]
 		peak := base[g.Index]
 		if m.Family == models.StrataNemoChonk {
+			// A width change alters fixed buffers. Automatic is its own
+			// mode: never infer the native default from a previous override.
+			if meas.StrataPrefill <= 0 || meas.StrataPrefillRequested != st.StrataPrefill ||
+				(st.StrataPrefill != 0 && meas.StrataPrefill != st.StrataPrefill) {
+				cf.err = fmt.Errorf("%s needs a matching prefill chunk measurement (requested %d, measured %d with request %d); measure it again",
+					m.ID, st.StrataPrefill, meas.StrataPrefill, meas.StrataPrefillRequested)
+				return st, cf
+			}
 			// NCX reports expert counts but zero cache bytes. Keep the
 			// full peak; small changes on other GPUs are not placements.
 			if meas.Stale || measCtx != cf.ctx || meas.Vision != m.VisionEnabled(st) ||

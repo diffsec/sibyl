@@ -11,6 +11,7 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import threading
@@ -298,6 +299,26 @@ class NativeSlots(unittest.TestCase):
                 self.assertFalse(engine.alive())
             finally:
                 engine.close()
+
+    def test_prefill_through_native_server(self):
+        launcher = Path(__file__).resolve().parents[1] / "strata-launch.py"
+        if not launcher.is_file():
+            launcher = TERMINAL.parent / "launch.py"
+        cmd = [sys.executable, str(launcher), "--print-config", "--root", str(TERMINAL.parent),
+               "--alias", "test", "--port", "8888", "--gpus", "0", "--context", "262144",
+               "--pack", "/models/native.strata", "--parallel", "2", "--family"]
+        for size in (None, "2048", "4096"):
+            flags = ["--prefill", size] if size else []
+            cfg = json.loads(subprocess.check_output([*cmd, "nemochonk", "--kv", "int8", *flags]))
+            args = nemochonk_kind.engine_args(cfg, announce=False)
+            self.assertEqual([args[i + 1] for i, arg in enumerate(args) if arg == "--tmax"],
+                             [size] if size else [])
+            self.assertEqual(args[args.index("--slots") + 1], "2")
+            self.assertEqual(args[args.index("--kv-type") + 1], "int8")
+        for family, size in (("nemochonk", "3072"), ("inkling", "2048"), ("qwen4", "4096")):
+            bad = subprocess.run([*cmd, family, "--prefill", size], capture_output=True)
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn(b"--prefill", bad.stderr)
 
     def test_native_config_limits(self):
         cfg = {'arch': 'nemochonk', 'backend': 'hip', 'args': ['--model', 'native.strata'], 'parallel': 2}

@@ -33,6 +33,13 @@ func TestTuningValidate(t *testing.T) {
 		{"strata q4_0", Settings{StrataKV: "q4_0"}, false},
 		{"strata unknown", Settings{StrataKV: "f16"}, true},
 		{"strata shell input", Settings{StrataKV: "int8 --port 1"}, true},
+		{"strata prefill automatic", Settings{StrataPrefill: 0}, false},
+		{"strata prefill 2048", Settings{StrataPrefill: 2048}, false},
+		{"strata prefill 4096", Settings{StrataPrefill: 4096}, false},
+		{"strata prefill negative", Settings{StrataPrefill: -1}, true},
+		{"strata prefill too small", Settings{StrataPrefill: 1024}, true},
+		{"strata prefill arbitrary", Settings{StrataPrefill: 2049}, true},
+		{"strata prefill too large", Settings{StrataPrefill: 8192}, true},
 		{"raw temp blocked", Settings{Args: []string{"--temp", "0.5"}}, true},
 		{"raw spec-type blocked", Settings{Args: []string{"--spec-type=ngram-mod"}}, true},
 		{"raw ctx blocked", Settings{Args: []string{"-c", "4096"}}, true},
@@ -125,6 +132,30 @@ func TestStrataKVFamilies(t *testing.T) {
 				wantErr := kv != "" && !slices.Contains(tc.types, kv)
 				if err := tc.model.CheckStrataKV(kv); (err != nil) != wantErr {
 					t.Errorf("cache %q: err = %v, wantErr %v", kv, err, wantErr)
+				}
+			}
+		})
+	}
+}
+
+func TestStrataPrefillFamilies(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		model     Model
+		supported bool
+	}{
+		{"nemochonk", Model{Engine: EngineStrata, Family: StrataNemoChonk}, true},
+		{"qwen4", Model{Engine: EngineStrata, Family: StrataQwen4}, false},
+		{"inkling", Model{Engine: EngineStrata, Family: StrataInkling}, false},
+		{"unknown family", Model{Engine: EngineStrata, Family: "unknown"}, false},
+		{"llama.cpp", Model{Family: StrataNemoChonk}, false},
+		{"edge0", Model{Engine: EngineEdge0, Family: StrataNemoChonk}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, size := range []int{0, 2048, 4096, -1, 1024, 2049, 8192} {
+				wantErr := size != 0 && (!tc.supported || (size != 2048 && size != 4096))
+				if err := tc.model.CheckStrataPrefill(size); (err != nil) != wantErr {
+					t.Errorf("prefill %d: err = %v, wantErr %v", size, err, wantErr)
 				}
 			}
 		})

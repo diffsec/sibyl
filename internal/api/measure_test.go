@@ -291,18 +291,27 @@ func TestNemoChonkMeasurement(t *testing.T) {
 		slots    int
 		kv       string
 		images   bool
+		chunk    int
 		fail     bool
 	}{
-		{"bf16 default", models.Settings{}, 32768, 0, "bf16", false, false},
-		{"single int8", models.Settings{Parallel: 1, StrataKV: "int8"}, 32768, 0, "int8", false, false},
-		{"two bf16", models.Settings{Parallel: 2}, 32768, 2, "bf16", false, false},
-		{"two int8", models.Settings{Parallel: 2, StrataKV: "int8"}, 32768, 2, "int8", false, false},
-		{"wrong slots", models.Settings{Parallel: 2, StrataKV: "int8"}, 32768, 0, "int8", false, true},
-		{"wrong cache", models.Settings{Parallel: 2, StrataKV: "int8"}, 32768, 2, "bf16", false, true},
-		{"unreported cache", models.Settings{}, 32768, 0, "", false, true},
-		{"negative slots", models.Settings{}, 32768, -1, "bf16", false, true},
-		{"wrong context", models.Settings{Parallel: 2}, 65536, 2, "bf16", false, true},
-		{"wrong vision", models.Settings{Parallel: 2}, 32768, 2, "bf16", true, true},
+		{"bf16 default", models.Settings{}, 32768, 0, "bf16", false, 4096, false},
+		{"native smaller chunk", models.Settings{}, 32768, 0, "bf16", false, 2048, false},
+		{"single int8", models.Settings{Parallel: 1, StrataKV: "int8"}, 32768, 0, "int8", false, 4096, false},
+		{"two bf16", models.Settings{Parallel: 2}, 32768, 2, "bf16", false, 4096, false},
+		{"two int8", models.Settings{Parallel: 2, StrataKV: "int8"}, 32768, 2, "int8", false, 4096, false},
+		{"explicit 2048", models.Settings{StrataPrefill: 2048}, 32768, 0, "bf16", false, 2048, false},
+		{"explicit 4096", models.Settings{StrataPrefill: 4096}, 32768, 0, "bf16", false, 4096, false},
+		{"refused width", models.Settings{StrataPrefill: 2048}, 32768, 0, "bf16", false, 4096, true},
+		{"wrong explicit width", models.Settings{StrataPrefill: 4096}, 32768, 0, "bf16", false, 2048, true},
+		{"unreported explicit width", models.Settings{StrataPrefill: 2048}, 32768, 0, "bf16", false, 0, true},
+		{"unreported native width", models.Settings{}, 32768, 0, "bf16", false, 0, true},
+		{"negative width", models.Settings{}, 32768, 0, "bf16", false, -1, true},
+		{"wrong slots", models.Settings{Parallel: 2, StrataKV: "int8"}, 32768, 0, "int8", false, 4096, true},
+		{"wrong cache", models.Settings{Parallel: 2, StrataKV: "int8"}, 32768, 2, "bf16", false, 4096, true},
+		{"unreported cache", models.Settings{}, 32768, 0, "", false, 4096, true},
+		{"negative slots", models.Settings{}, 32768, -1, "bf16", false, 4096, true},
+		{"wrong context", models.Settings{Parallel: 2}, 65536, 2, "bf16", false, 4096, true},
+		{"wrong vision", models.Settings{Parallel: 2}, 32768, 2, "bf16", true, 4096, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFixture(t)
@@ -318,7 +327,7 @@ func TestNemoChonkMeasurement(t *testing.T) {
 				t.Fatalf("settings: %d %s", code, out)
 			}
 			metrics, err := json.Marshal(map[string]any{"engine": map[string]any{
-				"max_context": tc.context, "batch_slots": tc.slots, "kv": tc.kv, "images": tc.images,
+				"max_context": tc.context, "batch_slots": tc.slots, "kv": tc.kv, "images": tc.images, "chunk": tc.chunk,
 			}})
 			if err != nil {
 				t.Fatal(err)
@@ -346,14 +355,53 @@ func TestNemoChonkMeasurement(t *testing.T) {
 			}
 			if job.Status != "done" || job.Measurement == nil || job.Measurement.StrataKV != tc.kv ||
 				job.Measurement.Parallel != tc.settings.Parallel || job.Measurement.ExpertCacheMiB != 0 ||
+				job.Measurement.StrataPrefill != tc.chunk || job.Measurement.StrataPrefillRequested != tc.settings.StrataPrefill ||
 				!equal2(job.Measurement.Bytes, [][]int64{{1000 + 32768*6, 500 + 32768*4}}) {
 				t.Fatalf("measurement lost native configuration or full peak: %+v", job)
 			}
 			settings, err := models.LoadSettings(f.paths.settingsFile())
 			if err != nil || settings[id].CtxSize != tc.settings.CtxSize || settings[id].Parallel != tc.settings.Parallel ||
-				settings[id].StrataKV != tc.settings.StrataKV {
+				settings[id].StrataKV != tc.settings.StrataKV || settings[id].StrataPrefill != tc.settings.StrataPrefill {
 				t.Fatalf("measurement changed model settings: %+v %v", settings[id], err)
 			}
 		})
+	}
+}
+
+func TestNemoChonkPrefillRefusal(t *testing.T) {
+	f := newFixture(t)
+	f.server.reloadWait = time.Millisecond
+	const id = "nemochonk-nano-95b-a7b-compact"
+	write(t, filepath.Join(f.paths.Models, id, "NemoChonk-Nano-95B-A7B-Compact.strata"), "pack")
+	const setting = `{"layout":"gpu:0","strata_prefill":4096}`
+	if code, out := f.putBytes(t, "/models/"+id, []byte(setting)); code != http.StatusOK {
+		t.Fatalf("settings: %d %s", code, out)
+	}
+	v := &fakeVRAM{t: t, f: f}
+	for _, addr := range []string{"0000:03:00.0", "0000:83:00.0"} {
+		v.paths = append(v.paths, filepath.Join(f.paths.SysfsRoot, "devices", addr, "mem_info_vram_used"))
+	}
+	v.set(100, 200)
+	swap := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/chat/completions" {
+			http.Error(w, "native engine refused prefill width", http.StatusUnprocessableEntity)
+			return
+		}
+		v.ServeHTTP(w, r)
+	}))
+	defer swap.Close()
+	f.server.LlamaSwapURL = swap.URL
+	if code, out := f.doRaw(t, "POST", "/models/"+id+"/measure"); code != http.StatusAccepted {
+		t.Fatalf("start measurement: %d %s", code, out)
+	}
+	if job := waitMeasurement(t, f, id); job.Status != "failed" || !strings.Contains(job.Error, "native engine refused prefill width") {
+		t.Fatalf("refusal accepted as a measurement: %+v", job)
+	}
+	if _, err := os.Stat(f.paths.measureFile(id)); !os.IsNotExist(err) {
+		t.Fatalf("refused width saved a peak: %v", err)
+	}
+	settings, err := models.LoadSettings(f.paths.settingsFile())
+	if err != nil || settings[id].CtxSize != 0 || settings[id].StrataPrefill != 4096 {
+		t.Fatalf("refusal changed model settings: %+v, %v", settings[id], err)
 	}
 }

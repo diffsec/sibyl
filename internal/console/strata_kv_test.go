@@ -81,3 +81,96 @@ func TestStrataKVModelSettings(t *testing.T) {
 		})
 	}
 }
+
+func TestStrataPrefillModelSettings(t *testing.T) {
+	for _, tc := range []struct {
+		engine, family string
+	}{
+		{models.EngineStrata, models.StrataNemoChonk},
+		{models.EngineStrata, models.StrataQwen4},
+		{models.EngineStrata, models.StrataInkling},
+		{models.EngineEdge0, models.StrataNemoChonk},
+		{"", models.StrataNemoChonk},
+	} {
+		t.Run(tc.engine+"/"+tc.family, func(t *testing.T) {
+			ncx := tc.engine == models.EngineStrata && tc.family == models.StrataNemoChonk
+			h := newHarness(t)
+			m := client.Model{Model: models.Model{ID: "chat", Engine: tc.engine, Family: tc.family}}
+			if ncx {
+				m.Settings = models.Settings{StrataPrefill: 4096, StrataKV: "int8"}
+			}
+			var saved models.Settings
+			h.con.client.HTTP.Transport = inProcess{http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/models":
+					_ = json.NewEncoder(w).Encode([]client.Model{m})
+				case r.Method == http.MethodPut && r.URL.Path == "/models/chat":
+					saved = models.Settings{}
+					if err := json.NewDecoder(r.Body).Decode(&saved); err != nil {
+						t.Error(err)
+					}
+					if saved.Parallel == 9 {
+						http.Error(w, `{"error":"parallel requests: limit exceeded"}`, http.StatusUnprocessableEntity)
+						return
+					}
+					m.Settings = saved
+					_, _ = w.Write([]byte(`{}`))
+				default:
+					h.api.ServeHTTP(w, r)
+				}
+			})}
+			h.login()
+			page := h.do("GET", "/console/models/edit?id=chat", nil, false).Body.String()
+			if !ncx {
+				if strings.Contains(page, `name="strataprefill"`) || strings.Contains(fitText(&m), "Prefill chunk") {
+					t.Fatal("unsupported model exposes prefill chunks")
+				}
+				return
+			}
+			selector := func(page string) string {
+				t.Helper()
+				_, rest, ok := strings.Cut(page, `name="strataprefill"`)
+				if !ok {
+					t.Fatal("missing prefill selector")
+				}
+				selectHTML, _, ok := strings.Cut(rest, "</select>")
+				if !ok {
+					t.Fatal("unclosed prefill selector")
+				}
+				return selectHTML
+			}
+			selectHTML := selector(page)
+			for _, text := range []string{`value=""`, `value="2048"`, `value="4096" selected`, "Automatic"} {
+				if !strings.Contains(selectHTML, text) {
+					t.Fatalf("prefill selector missing %q: %s", text, selectHTML)
+				}
+			}
+			for _, choice := range []struct {
+				form string
+				size int
+			}{{"2048", 2048}, {"4096", 4096}, {"", 0}} {
+				form := url.Values{"id": {"chat"}, "strataprefill": {choice.form}, "stratakv": {"int8"}, "layout": {"gpu:0"}, "parallel": {"2"}, "ctxsize": {"32768"}, "hidden": {"on"}}
+				w := h.do("POST", "/console/models/edit", form, true)
+				if w.Code != http.StatusSeeOther || saved.StrataPrefill != choice.size || saved.StrataKV != "int8" || saved.Layout != "gpu:0" || saved.Parallel != 2 || saved.CtxSize != 32768 || !saved.Hidden {
+					t.Fatalf("save %q: %d %+v %s", choice.form, w.Code, saved, w.Body)
+				}
+				page = h.do("GET", "/console/models/edit?id=chat", nil, false).Body.String()
+				if !strings.Contains(selector(page), `value="`+choice.form+`" selected`) {
+					t.Fatalf("prefill %q did not roundtrip", choice.form)
+				}
+				label := choice.form
+				if label == "" {
+					label = "Automatic"
+				}
+				if !strings.Contains(fitText(&m), "Prefill chunk "+label) {
+					t.Fatalf("prefill %q missing from model summary", label)
+				}
+				form.Set("parallel", "9")
+				w = h.do("POST", "/console/models/edit", form, true)
+				if w.Code != http.StatusUnprocessableEntity || !strings.Contains(w.Body.String(), "limit exceeded") || !strings.Contains(selector(w.Body.String()), `value="`+choice.form+`" selected`) {
+					t.Fatalf("rejected save lost prefill %q: %d %s", choice.form, w.Code, w.Body)
+				}
+			}
+		})
+	}
+}

@@ -529,6 +529,9 @@ type Settings struct {
 	// StrataKV selects the native Strata cache format. Empty uses the
 	// engine default, separate from llama.cpp's KVCache settings.
 	StrataKV string `yaml:"strata_kv,omitempty" json:"strata_kv,omitempty"`
+	// StrataPrefill selects NemoChonk's native prefill chunk size in tokens.
+	// Zero leaves the native engine default.
+	StrataPrefill int `yaml:"strata_prefill,omitempty" json:"strata_prefill,omitempty"`
 	// Fit decides what an automatic context gives up when VRAM is short:
 	// quality (the default) or context.
 	Fit FitMode `yaml:"fit,omitempty" json:"fit,omitempty"`
@@ -696,6 +699,9 @@ func (s Settings) Validate(selected int) error {
 	}
 	if s.StrataKV != "" && !slices.Contains(strataQwen4KVTypes, s.StrataKV) && !slices.Contains(strataInklingKVTypes, s.StrataKV) {
 		return fmt.Errorf("strata_kv %q: unknown Strata KV cache format", s.StrataKV)
+	}
+	if err := checkStrataPrefill(s.StrataPrefill); err != nil {
+		return err
 	}
 	if err := s.MoE.Validate(); err != nil {
 		return err

@@ -131,7 +131,8 @@ func TestNemoChonkStack(t *testing.T) {
 	write(t, filepath.Join(f.paths.Models, id, "NemoChonk-Nano-95B-A7B-Compact.strata"), "pack")
 	write(t, filepath.Join(f.paths.Models, id, "tokenizer", "tokenizer.json"), "{}")
 	f.do(t, "PUT", "/hardware", `{"backend":"hip","gpus":[0,1],"layout":"span"}`, true)
-	for _, body := range []string{`{"parallel":3}`, `{"ctx_size":1048577}`, `{"ctx_size":4095}`, `{"strata_kv":"bf16"}`, `{"strata_kv":"fp16"}`} {
+	for _, body := range []string{`{"parallel":3}`, `{"ctx_size":1048577}`, `{"ctx_size":4095}`, `{"strata_kv":"bf16"}`, `{"strata_kv":"fp16"}`,
+		`{"strata_prefill":1024}`, `{"strata_prefill":-2048}`, `{"strata_prefill":8192}`} {
 		if code, out := f.putBytes(t, "/models/"+id, []byte(body)); code != http.StatusUnprocessableEntity {
 			t.Fatalf("invalid settings %s: %d %s", body, code, out)
 		}
@@ -166,7 +167,7 @@ func TestNemoChonkStack(t *testing.T) {
 		if tc.stale {
 			tag = "old-image"
 		}
-		raw, err := json.Marshal(Measurement{Model: id, ImageTag: tag, Vision: tc.vision, Parallel: tc.parallel, StrataKV: tc.kv,
+		raw, err := json.Marshal(Measurement{Model: id, ImageTag: tag, Vision: tc.vision, Parallel: tc.parallel, StrataKV: tc.kv, StrataPrefill: 4096,
 			Contexts: []int{tc.ctx}, Bytes: [][]int64{tc.peaks}})
 		if err != nil {
 			t.Fatal(err)
@@ -190,7 +191,7 @@ func TestNemoChonkStack(t *testing.T) {
 	if code, out := f.putBytes(t, "/models/"+id, []byte(`{"ctx_size":131072,"layout":"gpu:1","parallel":2,"strata_kv":"int8"}`)); code != http.StatusOK {
 		t.Fatalf("opt-in model settings: %d %s", code, out)
 	}
-	raw, err := json.Marshal(Measurement{Model: id, ImageTag: f.server.ImageTag, Parallel: 2, StrataKV: "int8",
+	raw, err := json.Marshal(Measurement{Model: id, ImageTag: f.server.ImageTag, Parallel: 2, StrataKV: "int8", StrataPrefill: 4096,
 		Contexts: []int{131072}, Bytes: [][]int64{{65536, 22 << 30}}})
 	if err != nil {
 		t.Fatal(err)
@@ -210,6 +211,88 @@ func TestNemoChonkStack(t *testing.T) {
 	checkSlotCommands(t, f, map[string]string{id: "--parallel 2 --kv int8", "nano.chat": "--parallel 2 --kv int8"})
 }
 
+func TestNemoChonkPrefillStack(t *testing.T) {
+	f := newFixture(t)
+	for _, addr := range []string{"0000:03:00.0", "0000:83:00.0"} {
+		write(t, filepath.Join(f.paths.SysfsRoot, "devices", addr, "mem_info_vram_total"), strconv.Itoa(24<<30))
+	}
+	const id = "nemochonk-nano-95b-a7b-compact"
+	write(t, filepath.Join(f.paths.Models, id, "NemoChonk-Nano-95B-A7B-Compact.strata"), "pack")
+	const stack = `{"chat":"` + id + `"}`
+	putModel := func(size int) string {
+		t.Helper()
+		code, out := f.putBytes(t, "/models/"+id, []byte(`{"layout":"gpu:0","ctx_size":32768,"strata_prefill":`+strconv.Itoa(size)+`}`))
+		if code != http.StatusOK {
+			t.Fatalf("set prefill %d: %d %s", size, code, out)
+		}
+		return out
+	}
+	store := func(requested, effective int) {
+		t.Helper()
+		raw, err := json.Marshal(Measurement{Model: id, ImageTag: f.server.ImageTag, StrataKV: "bf16",
+			StrataPrefill: effective, StrataPrefillRequested: requested, Contexts: []int{32768}, Bytes: [][]int64{{20 << 30, 0}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(t, f.paths.measureFile(id), string(raw))
+	}
+	reject := func() {
+		t.Helper()
+		if code, out := f.putBytes(t, "/stacks/prefill", []byte(stack)); code != http.StatusUnprocessableEntity ||
+			!strings.Contains(out, "prefill chunk measurement") {
+			t.Fatalf("reused incompatible peak: %d %s", code, out)
+		}
+		if code, out := f.do(t, "POST", "/stacks/prefill/fit", stack, true); code != http.StatusOK || out["fits"] != false {
+			t.Fatalf("preview reused incompatible peak: %d %v", code, out)
+		}
+	}
+	accept := func() {
+		t.Helper()
+		if code, out := f.putBytes(t, "/stacks/prefill", []byte(stack)); code != http.StatusOK {
+			t.Fatalf("matching prefill measurement: %d %s", code, out)
+		}
+	}
+	putModel(0)
+	store(0, 0)
+	reject() // A legacy peak does not identify its effective width.
+	store(0, 2048)
+	accept()
+	for _, size := range []int{4096, 2048, 0} {
+		if out := putModel(size); !strings.Contains(out, "prefill chunk measurement") {
+			t.Fatalf("width change did not invalidate the stack: %s", out)
+		}
+		cfg, err := os.ReadFile(f.paths.llamaSwapFile())
+		if err != nil || strings.Contains(string(cfg), "prefill.chat:") {
+			t.Fatalf("incompatible stack is still served: %s, %v", cfg, err)
+		}
+		reject()
+		if size != 0 {
+			wrong := 2048
+			if size == 2048 {
+				wrong = 4096
+			}
+			store(size, wrong) // A matching request is not enough without the effective width.
+			reject()
+		}
+		effective := size
+		if effective == 0 {
+			effective = 2048
+		}
+		store(size, effective)
+		accept()
+		settings, err := models.LoadSettings(f.paths.settingsFile())
+		if err != nil || settings[id].StrataPrefill != size {
+			t.Fatalf("stack changed the inherited prefill setting: %+v, %v", settings[id], err)
+		}
+		if size != 0 {
+			flag := "--prefill " + strconv.Itoa(size)
+			checkSlotCommands(t, f, map[string]string{id: flag, "prefill.chat": flag})
+		} else if cfg, err := os.ReadFile(f.paths.llamaSwapFile()); err != nil || strings.Contains(string(cfg), " --prefill ") {
+			t.Fatalf("automatic width became pinned: %s, %v", cfg, err)
+		}
+	}
+}
+
 func TestNemoChonkReservesCardBeforeVoices(t *testing.T) {
 	f := newFixture(t)
 	const gib = 1 << 30
@@ -224,10 +307,12 @@ func TestNemoChonkReservesCardBeforeVoices(t *testing.T) {
 	settings := map[string]models.Settings{"nano": {Layout: "gpu:0", CtxSize: 262144}}
 	for id, peak := range map[string][]int64{"nano": {22 * gib, 65536}, "vox": {0, 7 * gib}, "box": {0, 3 * gib}} {
 		kv := ""
+		prefill := 0
 		if id == "nano" {
 			kv = "bf16"
+			prefill = 4096
 		}
-		raw, err := json.Marshal(Measurement{Model: id, ImageTag: f.server.ImageTag, StrataKV: kv, Contexts: []int{262144}, Bytes: [][]int64{peak}})
+		raw, err := json.Marshal(Measurement{Model: id, ImageTag: f.server.ImageTag, StrataKV: kv, StrataPrefill: prefill, Contexts: []int{262144}, Bytes: [][]int64{peak}})
 		if err != nil {
 			t.Fatal(err)
 		}
