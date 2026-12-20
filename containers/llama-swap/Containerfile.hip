@@ -160,9 +160,11 @@ WORKDIR /src
 COPY --from=strata-dl /dl/src.tgz /tmp/src.tgz
 RUN tar -xzf /tmp/src.tgz --strip-components=1 --wildcards '*/engine'
 COPY strata-ncx-engine.patch /tmp/
+# Host translation units include HIP's BF16 types and need Clang builtins too.
 RUN patch --batch --fuzz=0 -p1 < /tmp/strata-ncx-engine.patch \
     && HIP_PATH="$(hipconfig -R)" cmake -G Ninja -S engine/src/nemochonk/hip -B build \
        -DCMAKE_BUILD_TYPE=Release -DNC_HIP_ARCH='gfx1100;gfx1101;gfx1102' \
+       -DCMAKE_CXX_COMPILER="$(hipconfig -l)/clang++" \
        -DCMAKE_HIP_COMPILER="$(hipconfig -l)/clang++" -DCMAKE_PREFIX_PATH=/opt/rocm \
        -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_INSTALL_RPATH='$ORIGIN' \
     && cmake --build build --target ncx -j2
