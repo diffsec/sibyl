@@ -1,4 +1,4 @@
-Strata v0.2.35: interleaved NCX reads, INT8 KV and optional shared prefill scratch on HIP.
+Strata v0.2.35: interleaved NCX reads, INT8 KV and layer-preemptible Dynamic prefill on HIP.
 Apply to the pinned engine together with the corresponding server patch.
 
 --- a/engine/src/nemochonk/ncx/ncx_main.cu
@@ -41,24 +41,35 @@ Apply to the pinned engine together with the corresponding server patch.
      ncx::KvArena kv_arena;      // elastic KV (NCX_ELASTIC_KV=1): mapped as the context grows, unmapped by reset()
      bool kv_elastic = false;
      size_t kv_logged = 0;
-@@ -299,6 +316,16 @@
+@@ -299,6 +316,18 @@
      int pp_max = []() { const char* v = std::getenv("NCX_PP_CHUNK"); return v ? std::atoi(v) : 4096; }();  // 0 / <= Tmax: off
  #endif
      bool pp_on = false;
 +    bool dynamic_prefill = false;
 +    unsigned long long pp_borrows = 0, pp_returns = 0;
++    unsigned long long layer_pauses = 0, layer_resumes = 0, layer_discards = 0;
 +    void pp_report() const {
 +        if (!dynamic_prefill) return;
 +        // The server consumes INFO expert_slots updates outside the token stream.
-+        std::printf("INFO expert_slots=%d prefill_active=%d prefill_borrows=%llu prefill_returns=%llu prefill_borrowed_mib=%zu\n",
++        std::printf("INFO expert_slots=%d prefill_active=%d prefill_borrows=%llu prefill_returns=%llu prefill_borrowed_mib=%zu "
++                    "layer_pauses=%llu layer_resumes=%llu layer_discards=%llu\n",
 +                    tier.nslots - (pp_on ? pp_evicted : 0), pp_on ? pp_T : 0, pp_borrows, pp_returns,
-+                    pp_on ? pp_arena_bytes >> 20 : (size_t)0);
++                    pp_on ? pp_arena_bytes >> 20 : (size_t)0, layer_pauses, layer_resumes, layer_discards);
 +        std::fflush(stdout);
 +    }
  #if defined(STRATA_USE_HIP)
      bool pp_defer = []() { const char* v = std::getenv("NCX_PP_DEFER"); return v != nullptr && std::atoi(v) != 0; }();
  #else
-@@ -473,10 +500,19 @@
+@@ -327,7 +356,7 @@
+         return arch.cls == ncx::ArchClass::AMPERE || arch.cls == ncx::ArchClass::ADA || arch.cls == ncx::ArchClass::BW_SMALL || arch.cls == ncx::ArchClass::BW_BIG;
+     }
+     void alloc_row_scratch(size_t T);
+-    int pp_begin(int n_tokens, int tmax);  // returns the chunk size the caller should use for a prefill of n_tokens rows (Tmax when the borrow is not possible / not useful)
++    int pp_begin(int n_tokens, int tmax, bool resume_wide = false);
+     void pp_end();
+     int* h_cpidx_pin = nullptr;     // pinned CPU-expert pair indices (a pageable cudaMemcpyAsync is synchronous on HIP)
+     int32_t* h_ids = nullptr;       // pinned [Tmax*10]
+@@ -473,10 +502,19 @@
      int dmode = 0;
      uint8_t* d_arena = nullptr;
      size_t arena_used = 0, arena_cap = 0;
@@ -78,7 +89,7 @@ Apply to the pinned engine together with the corresponding server patch.
              void* q = nullptr;
              if (dmode == 2) {
                  if (arena_used + b > arena_cap) { std::fprintf(stderr, "[pp-pool] arena overflow (%zu + %zu > %zu)\n", arena_used, b, arena_cap); std::exit(2); }
-@@ -502,24 +538,23 @@
+@@ -502,24 +540,23 @@
      bool elastic_kv = false;
      size_t ekv_logged = 0;
  #endif
@@ -111,7 +122,7 @@ Apply to the pinned engine together with the corresponding server patch.
          return pk;
      }
      void kv_ensure(int upto) {
-@@ -805,8 +840,8 @@
+@@ -805,8 +842,8 @@
              else if (pack.find(pre + "attention.wq.weight")) ++ndsa;
          }
          if (want_hist) state += ngdp * (double)HIST_SLOTS * ((double)(DQ + DK + DV) * 3 * 2 + (double)GDP_HEADS * GDP_V * GDP_QK * 4);  // nc-fastmtp: verify-window state history
@@ -122,7 +133,24 @@ Apply to the pinned engine together with the corresponding server patch.
          const double T = Tmax;
          double sc = 0;
          sc += T * R * H * 4 + T * 4;
-@@ -898,11 +933,33 @@
+@@ -890,7 +927,15 @@
+     void fetch_expert(int g, int slot, cudaStream_t s = nullptr);
+     void pool_group(const std::vector<int>& experts, const std::vector<std::vector<int>>& by_e, int base_g, int T);
+     int pick_victim(const std::vector<char>& protect, bool hot_region, uint32_t need);
+-    void forward(const int* ids, int T);
++    // At most one unfinished text chunk. Its recurrent and KV rows stay in
++    // the owning slot; only the wide residual crosses a scratch rebind.
++    struct LayerPause {
++        const std::atomic<bool>& pending;
++        std::unique_ptr<float[]> residual;
++        int owner = -1, rows = 0, next = 0;
++        bool streaming = false;
++    };
++    void forward(const int* ids, int T, LayerPause* pause = nullptr);
+     void run_gdp(Layer& l, int T, bool skip_wo = false);  // skip_wo: stop before the output projection (the caller fuses it with the residual write)
+     void run_dsa(Dsa& d, int p0, int T, bool skip_wo = false);
+     void logits(int row0, int n);
+@@ -898,11 +943,33 @@
  };
  
  bool Engine::load(const std::string& path, int ctx, int tmax) {
@@ -157,7 +185,7 @@ Apply to the pinned engine together with the corresponding server patch.
          CK(cudaSetDevice(0));
          kv_elastic = kv_arena.init(0, (size_t)ctx);
          std::fprintf(stderr, "[ncx] elastic KV %s (granule %.1f MiB)\n", kv_elastic ? "ON" : "unavailable: CUDA VMM not supported here, using a fixed allocation",
-@@ -932,8 +989,7 @@
+@@ -932,8 +999,7 @@
      CK(cudaSetDevice(0));
  #if defined(STRATA_USE_HIP)
      {
@@ -167,7 +195,7 @@ Apply to the pinned engine together with the corresponding server patch.
          std::fprintf(stderr, "[ncx] KV cache: %s\n", elastic_kv ? "elastic (hipMemAddressReserve + 2 MiB chunks mapped as the context grows)" : "plain allocation");
      }
  #endif
-@@ -1026,6 +1082,7 @@
+@@ -1026,6 +1092,7 @@
              } else {
                  l.mixer = 2;
                  Dsa& d = l.dsa;
@@ -175,7 +203,7 @@ Apply to the pinned engine together with the corresponding server patch.
                  d.wq = up_q(p + "attention.wq.weight", ATT_HEADS * ATT_HD, H);
                  d.wk = up_bf16(p + "attention.wk.weight", ATT_HD, H);
                  d.wv = up_bf16(p + "attention.wv.weight", ATT_HD, H);
-@@ -1037,15 +1094,18 @@
+@@ -1037,15 +1104,18 @@
                  d.kn_w = up_bf16(p + "attention.indexer.k_norm.weight", 1, IDX_HD);
                  d.kn_b = up_bf16(p + "attention.indexer.k_norm.bias", 1, IDX_HD);
                  d.idx_wp = up_bf16(p + "attention.indexer.weights_proj.weight", IDX_HEADS, H);
@@ -200,7 +228,7 @@ Apply to the pinned engine together with the corresponding server patch.
                  }
              }
          }
-@@ -1092,12 +1152,48 @@
+@@ -1092,12 +1162,48 @@
          std::fprintf(stderr, "moe layer count mismatch: found %d, manifest says %d\n", moe_slot, (int)pack.moe_ids.size());
          return false;
      }
@@ -250,15 +278,19 @@ Apply to the pinned engine together with the corresponding server patch.
      Tcap = Tmax;
      gdp_wy_bytes = nc_gdp_wy_workspace_bytes(wy_sub(), GDP_HEADS);
      CK(cudaMalloc(&d_gdp_wy, gdp_wy_bytes));
-@@ -1511,19 +1607,23 @@
+@@ -1510,20 +1616,26 @@
+ }
  
  // sp-pp-pool: borrow the row scratch of a big prefill chunk from the coldest hot expert slots (see the members of Engine). Returns the chunk the caller should use.
- int Engine::pp_begin(int n_tokens, int tmax) {
+-int Engine::pp_begin(int n_tokens, int tmax) {
++int Engine::pp_begin(int n_tokens, int tmax, bool resume_wide) {
 +    if (slots > 1 && !dynamic_prefill) return tmax;
      if (pp_on) return pp_T;
 +    // Amortize the restore across at least two wide chunks. A short
 +    // uncached suffix does not qualify just because its prefix is large.
-+    if (dynamic_prefill && n_tokens < 2 * pp_max) return tmax;
++    // A suspended chunk must recover its original geometry even when it
++    // was the last chunk of the prompt. Pool capacity is fixed at load.
++    if (dynamic_prefill && !resume_wide && n_tokens < 2 * pp_max) return tmax;
      if (!std::getenv("NCX_PP_CHUNK") && (double)arch.vram_bytes < 10.5 * 1073741824.0) return tmax;  // sp-pp: the chunk-shrink logic was never run on an 8 GiB card (3070 etc.): cards under ~12 GB nominal keep the old prefill
 -    if (tmax <= 8 || !pp_cls_ok("NCX_PP_CHUNK") || tier.full || pp_max <= tmax || n_tokens <= tmax || peer || !taps_dir.empty() || sub_cb || tier.nhot < 8) return tmax;
 +    if (tmax <= 8 || (!dynamic_prefill && !pp_cls_ok("NCX_PP_CHUNK")) || tier.full || pp_max <= tmax || n_tokens <= tmax || peer || !taps_dir.empty() || sub_cb || tier.nhot < 8) return tmax;
@@ -267,7 +299,8 @@ Apply to the pinned engine together with the corresponding server patch.
 -    static const int stage_n = std::getenv("NCX_PP_STAGE") ? std::atoi(std::getenv("NCX_PP_STAGE")) : 64;  // extra uniform staging slots for the missing experts of a layer
 +    const int stage_n = dynamic_prefill ? 0 : (std::getenv("NCX_PP_STAGE") ? std::atoi(std::getenv("NCX_PP_STAGE")) : 64);
      const size_t extra = (size_t)std::max(0, stage_n) * tier.slot_bytes;
-     int T = std::min(pp_max, n_tokens);
+-    int T = std::min(pp_max, n_tokens);
++    int T = resume_wide ? pp_max : std::min(pp_max, n_tokens);
      size_t need = 0;
      pp_saved.clear();
      row_ptrs([&](auto& q) { pp_saved.push_back((void*)q); });  // the counting pass below assigns nullptr to the members: put the real ones back right after it
@@ -277,7 +310,7 @@ Apply to the pinned engine together with the corresponding server patch.
          alloc_row_scratch((size_t)T);
          dmode = 0;
          need = arena_used + 512 + extra;
-@@ -1531,7 +1631,7 @@
+@@ -1531,7 +1643,7 @@
          T = std::max(2 * tmax, (T * 3 / 4) & ~63);
      }
      { size_t i = 0; row_ptrs([&](auto& q) { q = (std::remove_reference_t<decltype(q)>)pp_saved[i++]; }); }
@@ -286,7 +319,7 @@ Apply to the pinned engine together with the corresponding server patch.
      int k = tier.nhot - 1;  // evict the tail slots [k, nhot): the largest k whose tail holds the arena
      while (k > 0 && hot_end - ((tier.slot_off[(size_t)k] + 255) & ~(size_t)255) < need) --k;
      const size_t start = (tier.slot_off[(size_t)k] + 255) & ~(size_t)255;
-@@ -1557,7 +1657,7 @@
+@@ -1557,7 +1669,7 @@
      tier.nscratch += std::max(0, stage_n);
      d_arena = tier.d_pool + start + extra;
      arena_cap = hot_end - start - extra;
@@ -295,7 +328,7 @@ Apply to the pinned engine together with the corresponding server patch.
      dmode = 2;
      alloc_row_scratch((size_t)T);
      dmode = 0;
-@@ -1568,6 +1668,8 @@
+@@ -1568,6 +1680,8 @@
      pp_t_begin = now_s();
      pp_fb0 = tier.fetch_bytes;
      pp_miss0 = (long)tier.misses;
@@ -304,7 +337,7 @@ Apply to the pinned engine together with the corresponding server patch.
      std::fprintf(stderr, "[pp-pool] prefill chunk %d (decode chunk %d): %.2f GiB of row scratch borrowed from %d hot slots (%d experts evicted, %.0f%% of the hot region), %.0f ms\n", T, tmax,
                   pp_arena_bytes / 1073741824.0, pp_evicted, (int)pp_ev.size(), 100.0 * (double)(hot_end - start) / (double)hot_end, 1e3 * (now_s() - t0));
      std::fprintf(stderr, "[pp-pool] + %d staging slots (%.2f GiB), scratch region now %d slots\n", std::max(0, stage_n), (double)extra / 1073741824.0, tier.nscratch);
-@@ -1603,6 +1705,9 @@
+@@ -1603,6 +1717,9 @@
      tier.fetch_bytes = fb;
      CK(cudaEventRecord(ev_copy, stc));
      CK(cudaStreamWaitEvent(st, ev_copy, 0));  // everything queued on the compute stream from here on sees the restored slots
@@ -314,7 +347,7 @@ Apply to the pinned engine together with the corresponding server patch.
      pp_t_end = now_s();
      std::fprintf(stderr, "[pp-pool] restored %zu experts into their hot slots, %.0f ms issue (prefill %.2fs since begin)\n", pp_ev.size(), 1e3 * (now_s() - t0), pp_t_end - pp_t_begin);
      std::fprintf(stderr, "[pp-pool] PCIe during the prefill: %.2f GiB of expert slabs uploaded in %.2fs = %.2f GiB/s (%.2f GB/s) average, %ld expert copies\n", pf_gib, pf_s, pf_gib / pf_s, pf_gib * 1.073741824 / pf_s, (long)tier.misses - pp_miss0);
-@@ -1963,8 +2068,36 @@
+@@ -1963,8 +2080,36 @@
      ncx::launch_expert_combine(xs.y, d_topk_wts, T, TOPK, d_zroute, st);
  }
  
@@ -351,7 +384,7 @@ Apply to the pinned engine together with the corresponding server patch.
      for (auto& l : L) {
          if (l.mixer == 1) {
              CK(cudaMemsetAsync(l.gdp.q_conv, 0, (size_t)DQ * 3 * 2, st));
-@@ -2041,7 +2174,7 @@
+@@ -2041,7 +2186,7 @@
      nc_bf16_linear(cb, d_normed, d.wk, d_dsa_k, T, ATT_HD, H, st);
      nc_bf16_linear(cb, d_normed, d.wv, d_dsa_v, T, ATT_HD, H, st);
      nc_bf16_linear(cb, d_normed, d.idx_wk, d_idx_k, T, IDX_HD, H, st);
@@ -360,7 +393,7 @@ Apply to the pinned engine together with the corresponding server patch.
      nc_layernorm_bf16(d_idx_k, d.kn_w, d.kn_b, d_idx_kn, T, IDX_HD, DSA_EPS, st);
      nc_idx_k_cache_append(d_idx_kn, d.ikc, p0, T, IDX_HD, st);
      const int32_t* sparse = nullptr;
-@@ -2062,7 +2195,7 @@
+@@ -2062,13 +2207,13 @@
      }
      if (sub_cb) { sub_cb("dsa_q", d_dsa_q, (size_t)T * ATT_HEADS * ATT_HD * 2); sub_cb("idx_scoresW", d_idx_w, (size_t)T * IDX_HEADS * 2); if (sparse) { sub_cb("idx_topk", d_idx_topk, (size_t)T * DSA_TOPK * 4); } }
      nc_mqa_attention(d_dsa_q, d.kc, d.vc, sparse, DSA_TOPK, d_dsa_o, d_split_o, d_split_ml, p0, T, ATT_HEADS, ATT_HD, st, nullptr,
@@ -369,16 +402,68 @@ Apply to the pinned engine together with the corresponding server patch.
      if (sub_cb) sub_cb("dsa_o", d_dsa_o, (size_t)T * ATT_HEADS * ATT_HD * 2);
      if (skip_wo) return;
      qlin(d.wo, d_dsa_o, T, d_mixer);
-@@ -2314,7 +2447,7 @@
+ }
+ 
+-void Engine::forward(const int* ids, int T) {
++void Engine::forward(const int* ids, int T, LayerPause* pause) {
+     if (pp_on && T <= 8) pp_end();  // decode steps / verify windows run on the captured graphs of the small scratch
+     if (T > (pp_on ? Tcap : Tmax) || pos + T > max_ctx) { std::fprintf(stderr, "forward: T=%d pos=%d exceeds limits\n", T, pos); std::exit(4); }
+     const double th_fwd0 = now_s();
+@@ -2089,9 +2234,17 @@
+     pmark("start");
+     kv_ensure(pos + T);
+     if (peer) peer->begin_token(T, CLAMP);  // direct mode: the peer card runs the whole step as one graph, handshakes by mailbox
+-    embed_rows(ids, T);
+-    nc_embed_to_wide_streams(d_emb, d_streams, T, H, R, st);
+-    int bi = 0;
++    const int start = pause ? pause->next : 0;
++    if (start) {
++        CK(cudaMemcpyAsync(d_streams, pause->residual.get(), (size_t)T * R * H * sizeof(float), cudaMemcpyHostToDevice, st));
++        ++layer_resumes;
++        pause->owner = -1;
++        pause->next = 0;
++    } else {
++        embed_rows(ids, T);
++        nc_embed_to_wide_streams(d_emb, d_streams, T, H, R, st);
++    }
++    int bi = start;
+     static const int dbgp = std::getenv("NCX_DBG_SKIP") ? std::atoi(std::getenv("NCX_DBG_SKIP")) : 0;  // timing probes: 4 = no GDP layers, 8 = no shared experts, 16 = no router/down/up of the routed branch
+     bool rd_wait = false;
+     auto mixer_body = [&](Layer& l) {
+@@ -2314,9 +2467,9 @@
      };
      // T == 1 decode in FULL mode: the position-independent runs of layers (everything but the DSA layers, whose kernels take
      // the KV position as an argument) are captured once as CUDA graphs and replayed with one launch per run
 -    const bool graphs = use_graph && acfg.graphs && T <= acfg.graph_max_t && tier.full && (!peer || peer->use_direct(T)) && taps_dir.empty() && !prof;
 +    const bool graphs = slots == 1 && use_graph && acfg.graphs && T <= acfg.graph_max_t && tier.full && (!peer || peer->use_direct(T)) && taps_dir.empty() && !prof;
      const int nl = (int)L.size();
-     for (int i = 0; i < nl;) {
+-    for (int i = 0; i < nl;) {
++    for (int i = start; i < nl;) {
          if (graphs && L[(size_t)i].mixer != 2) {
-@@ -2597,6 +2730,9 @@
+             int j = i;
+             while (j < nl && L[(size_t)j].mixer != 2) ++j;
+@@ -2370,6 +2523,20 @@
+ #endif
+         if (e != cudaSuccess) { std::fprintf(stderr, "CUDA error after block %d (lid %d): %s\n", bi - 1, L[(size_t)i].lid, cudaGetErrorString(e)); std::exit(5); }
+         ++i;
++        // No synchronization on the uninterrupted path. Only large text
++        // reads get here with a pause object: no decode graphs or prefetch.
++        if (pause && i < nl && i % 4 == 0 &&
++            (pause->pending.load(std::memory_order_relaxed) || (pause->streaming && i - start >= 8))) {
++            // Allocate once on first contention, not from the borrowed pool.
++            if (!pause->residual) pause->residual.reset(new float[(size_t)pp_max * R * H]);
++            CK(cudaMemcpyAsync(pause->residual.get(), d_streams, (size_t)T * R * H * sizeof(float), cudaMemcpyDeviceToHost, st));
++            CK(cudaStreamSynchronize(st));
++            pause->owner = active_slot;
++            pause->rows = T;
++            pause->next = i;
++            ++layer_pauses;
++            return;  // no final norm, position advance or prefix checkpoint
++        }
+     }
+     if (pf_pending) { CK(cudaStreamWaitEvent(st, ev_pfj, 0)); pf_pending = false; }
+     nc_wide_read_rmsnorm(d_streams, readout, final_norm, d_final_h, T, H, R, EPS, st, false, nullptr);
+@@ -2597,6 +2764,9 @@
      bool info_kv = false;
      bool vision_gpu = false;
      int gen = 0, max_prompts = 1 << 30, ctx = 8192, tmax = -1, first = 0;
@@ -388,7 +473,7 @@ Apply to the pinned engine together with the corresponding server patch.
      double vram_cap = 0, ram_gib_arg = -1, plan_total = 0, vram_cap1 = 0, peer_share0_arg = -1;
      int peer_dev_arg = -1;
      bool peer_staged_arg = false;
-@@ -2622,7 +2758,19 @@
+@@ -2622,7 +2792,19 @@
          else if (a == "--max-prompts") max_prompts = std::atoi(nx().c_str());
          else if (a == "--first-prompt") first = std::atoi(nx().c_str());
          else if (a == "--ctx") ctx = std::atoi(nx().c_str());
@@ -408,7 +493,7 @@ Apply to the pinned engine together with the corresponding server patch.
          else if (a == "--vram-gib") vram_cap = std::atof(nx().c_str());
          else if (a == "--gpu-total-gib") plan_total = std::atof(nx().c_str());
          else if (a == "--ram-gib") ram_gib_arg = std::atof(nx().c_str());
-@@ -2638,6 +2786,24 @@
+@@ -2638,6 +2820,24 @@
          else if (a == "--peer-share0") peer_share0_arg = std::atof(nx().c_str());
          else if (a == "--vram-gib1") vram_cap1 = std::atof(nx().c_str());
      }
@@ -433,7 +518,7 @@ Apply to the pinned engine together with the corresponding server patch.
      if (peer_dev_arg == -2) {  // --peer-auto: the next visible CUDA device (the primary is the first one CUDA lists = the fastest)
          int nd = 0;
          cudaGetDeviceCount(&nd);
-@@ -2656,6 +2822,8 @@
+@@ -2656,6 +2856,8 @@
          if (!pe.pack.open(model, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
          pe.max_ctx = ctx;
          pe.Tmax = tmax;
@@ -442,7 +527,7 @@ Apply to the pinned engine together with the corresponding server patch.
          pe.want_golden = (taps == "golden");
          Engine::Plan p = pe.plan(plan_total > 0 ? plan_total : 94.97, vram_cap);
          std::printf("{\"context_gib\":%.3f,\"trunk_gib\":%.3f,\"state_gib\":%.3f,\"scratch_gib\":%.3f,\"experts_gib\":%.3f,\"expert_mode\":\"%s\",\"pool_slots\":%d,\"planned_start_vram_gib\":%.3f,\"budget_gib\":%.2f}\n",
-@@ -2663,6 +2831,9 @@
+@@ -2663,6 +2865,9 @@
          return 0;
      }
      Engine e;
@@ -463,11 +548,12 @@ Apply to the pinned engine together with the corresponding server patch.
  //
  // Prefix reuse. The attention KV (DSA k/v/indexer keys) is positional and append-only, so a prefix of length L is reused by
  // setting pos = L. The recurrent GDP state (conv tails + SSM, ~28 MiB for all 32 layers) cannot be rolled back, so the engine keeps
-@@ -116,45 +118,77 @@
+@@ -116,45 +118,83 @@
          bool eof = false;
          // STOP cancels the GEN it follows: stop_for = number of GEN lines queued when the STOP arrived (a later GEN has a higher number and is not cancelled)
          std::atomic<uint64_t> stop_for{0};
 +        std::atomic<uint64_t> cancel[2]{};
++        std::atomic<bool> pending{false};
      };
      // the reader thread is detached (it can sit in getline after QUIT), so the queue lives as long as the longer of the two
      const std::shared_ptr<Q> qp = std::make_shared<Q>();
@@ -497,7 +583,11 @@ Apply to the pinned engine together with the corresponding server patch.
 +                admitted[ln[5] - '0'] = ++nq;
 +            } else if (!batch && ln.starts_with("GEN ")) ++nq;
 +            const bool quit = ln == "QUIT" || ln == "EXIT";
-+            { std::lock_guard<std::mutex> lk(q.mu); q.cmds.push_back(std::move(ln)); }
++            {
++                std::lock_guard<std::mutex> lk(q.mu);
++                q.cmds.push_back(std::move(ln));
++                q.pending.store(true, std::memory_order_relaxed);
++            }
              q.cv.notify_one();
 -            if (ln == "QUIT" || ln == "EXIT") { q.stop_for.store(UINT64_MAX); break; }
 +            if (quit) { q.stop_for.store(UINT64_MAX); break; }
@@ -509,7 +599,8 @@ Apply to the pinned engine together with the corresponding server patch.
 -                "expert_cache_mib=%d mtp=%d images=%d prefix_cache=%d\n",
 +    std::printf("INFO engine=ncx-serve-0 arch=nemochonk backend=hip gpus=1 blocks=44 vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d "
 +                "expert_cache_mib=%d mtp=%d images=%d prefix_cache=%d kv=%s batch_slots=%d slot_read=%d dynamic_prefill=%d "
-+                "prefill_active=0 prefill_borrows=0 prefill_returns=0 prefill_borrowed_mib=0\n",
++                "prefill_active=0 prefill_borrows=0 prefill_returns=0 prefill_borrowed_mib=0 "
++                "layer_pauses=0 layer_resumes=0 layer_discards=0\n",
                  VOCAB, tmax, e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots, (int)e.pack.experts.size(), e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots,
 -                (int)e.pack.experts.size(), 0, e.mtp.loaded ? 1 : 0, vis ? 1 : 0, prefix_cache ? 1 : 0);
 +                (int)e.pack.experts.size(), 0, e.mtp.loaded ? 1 : 0, vis ? 1 : 0, prefix_cache ? 1 : 0,
@@ -557,7 +648,7 @@ Apply to the pinned engine together with the corresponding server patch.
          if (!prefix_cache || cur_img || e.pos < 16 || live.size() < (size_t)e.pos) return;
          for (auto& c : cks) if (c.toks.size() == (size_t)e.pos && ncx_lcp(c.toks, live, c.toks.size()) == c.toks.size()) { c.used = ++clock; return; }
          if ((int)cks.size() >= max_ckpts) {
-@@ -168,22 +202,140 @@
+@@ -168,22 +208,173 @@
          c.used = ++clock;
          cks.push_back(std::move(c));
      };
@@ -565,6 +656,7 @@ Apply to the pinned engine together with the corresponding server patch.
 +    // Use the engine's full prefill width unless a reply is streaming.
 +    // Only then trade prefill throughput for shorter gaps between bursts.
 +    constexpr int mixed_chunk = 512, decode_burst = 8;
++    Engine::LayerPause pause{q.pending, nullptr};
 +    auto step = [&](int b) {
 +        Slot& s = slots[b];
 +        if (!s.seq) return;
@@ -572,6 +664,16 @@ Apply to the pinned engine together with the corresponding server patch.
 +        const Slot& peer = slots[1 - b];
 +        auto cancelled = [&]() { return q.cancel[b].load() >= s.seq; };
 +        auto finish = [&](const char* reason) {
++            if (pause.owner == b) {
++                // Some layers advanced and others did not. Never checkpoint
++                // that state or use it as the start of the next request.
++                pause.owner = -1;
++                pause.next = 0;
++                ++e.layer_discards;
++                e.reset();
++                s.cks.clear();
++                e.pp_report();
++            }
 +            e.pp_end();  // cancellation, zero output or early stop
 +            const double elapsed = (now_s() - s.started) * 1000.;
 +            if (s.reading) {
@@ -583,9 +685,9 @@ Apply to the pinned engine together with the corresponding server patch.
 +                        elapsed - s.read_ms, s.read_ms, (unsigned long long)s.hits, (unsigned long long)(s.hits + s.misses));
 +            std::fflush(stdout);
 +        };
-+        auto forward = [&](const int* ids, int count) {
++        auto forward = [&](const int* ids, int count, Engine::LayerPause* slice = nullptr) {
 +            const uint64_t h = e.tier.hits, m = e.tier.misses;
-+            e.forward(ids, count);
++            e.forward(ids, count, slice);
 +            s.hits += e.tier.hits - h;
 +            s.misses += e.tier.misses - m;
 +        };
@@ -595,9 +697,14 @@ Apply to the pinned engine together with the corresponding server patch.
 +            // One shared arena for both readers. The final reader step
 +            // consumes its logits before restoring the decode pointers.
 +            const bool replying = peer.seq && !peer.reading;
++            const bool resuming = pause.owner == b;
 +            int budget = replying ? std::min(tmax, mixed_chunk) : tmax;
-+            if (e.dynamic_prefill && !replying && !s.cur_img && !(peer.seq && peer.cur_img))
++            if (resuming) {
++                budget = pause.rows;
++                if (budget > tmax) e.pp_begin(budget, tmax, true);
++            } else if (e.dynamic_prefill && !replying && !s.cur_img && !(peer.seq && peer.cur_img)) {
 +                budget = e.pp_begin(n - e.pos, tmax);
++            }
 +            const int count = std::min({budget, n - e.pos, 4096 - e.pos % 4096});
 +            if (s.cur_img) {
 +                e.img_active = true;
@@ -605,7 +712,19 @@ Apply to the pinned engine together with the corresponding server patch.
 +                e.img_count = e.img_emb.size() / H;
 +                e.img_next = s.image_next;
 +            }
-+            forward(s.live.data() + e.pos, count);
++            const bool interruptible = e.dynamic_prefill && !peer.seq && !s.cur_img && count > mixed_chunk;
++            pause.streaming = replying;
++            forward(s.live.data() + e.pos, count, resuming || interruptible ? &pause : nullptr);
++            if (pause.owner == b) {
++                if (e.pp_on) e.pp_end();
++                else e.pp_report();
++                if (cancelled()) return finish("cancel");
++                return;
++            }
++            if (resuming) {
++                if (replying && e.pos < n && e.pp_on) e.pp_end();
++                else e.pp_report();
++            }
 +            if (s.cur_img) {
 +                e.img_active = false;
 +                e.img_emb.swap(s.image);
@@ -623,7 +742,10 @@ Apply to the pinned engine together with the corresponding server patch.
 +            s.read_ms = (now_s() - s.started) * 1000.;
 +            s.reading = false;
 +        }
-+        const int burst = peer.seq && peer.reading ? decode_burst : 1;
++        // A bounded head start finishes short tool replies. Longer replies
++        // interleave with eight layers at a time until this chunk commits.
++        const int burst = pause.owner == 1 - b && !s.generated ? 32 :
++                          peer.seq && peer.reading ? decode_burst : 1;
 +        for (int i = 0; i < burst; ++i) {
 +            if (cancelled()) return finish("cancel");
 +            std::printf("BT %d %d\n", b, s.next);
@@ -660,7 +782,8 @@ Apply to the pinned engine together with the corresponding server patch.
 +                    };
 +                    const int a = left(0), b = left(1);
 +                    finish_read = std::min(a, b) <= tmax;
-+                    if (finish_read && a != b) first = a < b ? 0 : 1;
++                    if (pause.owner >= 0 && left(1 - pause.owner) <= tmax) first = 1 - pause.owner;
++                    else if (finish_read && a != b) first = a < b ? 0 : 1;
 +                }
 +                // A checkpoint can split even a short suffix. Finish it
 +                // within one tmax budget, then always serve the other slot.
@@ -675,6 +798,7 @@ Apply to the pinned engine together with the corresponding server patch.
 +            }
 +            line = std::move(q.cmds.front());
              q.cmds.pop_front();
++            q.pending.store(!q.cmds.empty(), std::memory_order_relaxed);
          }
          if (line == "QUIT" || line == "EXIT") break;
 -        if (line.rfind("GEN ", 0) != 0) continue;
@@ -704,7 +828,7 @@ Apply to the pinned engine together with the corresponding server patch.
          int max_new = 128;
          std::string mn;
          if (!(iss >> mn)) { std::printf("ERR invalid_max_new\n"); std::fflush(stdout); continue; }
-@@ -237,6 +389,7 @@
+@@ -237,6 +428,7 @@
          cur_img = has_img;
          e.img_active = false;
          if (has_img) {
@@ -712,7 +836,7 @@ Apply to the pinned engine together with the corresponding server patch.
              // vision: every image -> merged-grid embeddings, concatenated in the order of the [IMG] (id 10) placeholders of the prompt
              if (!vis) { std::printf("ERR images_not_enabled (start with --vision PACK)\n"); std::fflush(stdout); continue; }
              std::vector<uint16_t> all;
-@@ -292,13 +445,43 @@
+@@ -292,13 +484,43 @@
              live.clear();
              cks.clear();
          }
@@ -757,7 +881,7 @@ Apply to the pinned engine together with the corresponding server patch.
          while (o < n) {
              int T = std::min(ppc, n - o);
              const int to4k = 4096 - (o % 4096);
-@@ -323,6 +506,8 @@
+@@ -323,6 +545,8 @@
              }
              if (stop_req()) { stopped = true; break; }
          }
@@ -766,7 +890,7 @@ Apply to the pinned engine together with the corresponding server patch.
          const double pp_ms = (now_s() - t0) * 1000.0;
          if (stopped) {
              live.resize((size_t)o);
-@@ -332,18 +517,15 @@
+@@ -332,18 +556,15 @@
              continue;
          }
          add_ckpt();  // end of prompt
@@ -789,7 +913,7 @@ Apply to the pinned engine together with the corresponding server patch.
          int next = pick();
          int gen_cnt = 0;
          const char* finish = "length";
-@@ -424,6 +606,7 @@
+@@ -424,6 +645,7 @@
                           gen_cnt, tg_ms);
          std::fflush(stdout);
      }
