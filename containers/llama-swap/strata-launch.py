@@ -76,6 +76,8 @@ def configure(opt, gpus, work):
         raise SystemExit("strata: --kv for %s must be one of %s" % (family, ", ".join(fam["kv"])))
     if opt.prefill and family != "nemochonk":
         raise SystemExit("strata: --prefill is only supported for nemochonk")
+    if opt.dynamic_prefill and family != "nemochonk":
+        raise SystemExit("strata: --dynamic-prefill is only supported for nemochonk")
     max_parallel = 64 if family == "inkling" else 2 if family == "nemochonk" else 8
     if parallel < 0 or parallel > max_parallel:
         raise SystemExit("strata: --parallel for %s must be 0 (default) or between 1 and %d"
@@ -151,6 +153,8 @@ def configure_nemochonk(cfg, opt):
         cfg["args"] += ["--kv-type", opt.kv]
     if opt.prefill:
         cfg["args"] += ["--tmax", str(opt.prefill)]
+    if opt.dynamic_prefill:
+        cfg["args"].append("--dynamic-prefill")
     # Use the native reserve against live free VRAM, not the server's
     # vram_reserve_mib key (which becomes a cap based on total card memory).
     # No peer flags: the shipped HIP NCX peer implementation is a stub.
@@ -294,7 +298,9 @@ def main():
     ap.add_argument("--context", required=True, type=int)
     ap.add_argument("--kv", help="KV cache format; omit for the family default")
     ap.add_argument("--parallel", type=int, default=0, help="concurrent requests: 0 uses the server default (1); Inkling supports 1..64, Qwen4 1..8, NemoChonk 1..2")
-    ap.add_argument("--prefill", type=int, choices=(2048, 4096), help="NemoChonk prompt chunk in tokens; omit for the GPU default")
+    prefill = ap.add_mutually_exclusive_group()
+    prefill.add_argument("--prefill", type=int, choices=(2048, 4096), help="NemoChonk prompt chunk in tokens; omit for the GPU default")
+    prefill.add_argument("--dynamic-prefill", action="store_true", help="NemoChonk: borrow expert memory for long text prompts")
     # The same flags as llama-server, but the Strata server takes these
     # defaults in its sampling block, not on the native engine command line.
     sampling = ap.add_argument_group("sampling")

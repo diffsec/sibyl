@@ -92,7 +92,9 @@ func fitText(m *client.Model) string {
 		s := fmt.Sprintf("parallel requests %d · %d tokens per request", m.Slots(m.Settings.Parallel), models.StrataContext(m.Settings.CtxSize))
 		if m.Family == models.StrataNemoChonk {
 			chunk := "Automatic"
-			if m.Settings.StrataPrefill != 0 {
+			if m.Settings.StrataDynamicPrefill {
+				chunk = "Dynamic (2048–4096)"
+			} else if m.Settings.StrataPrefill != 0 {
 				chunk = strconv.Itoa(m.Settings.StrataPrefill)
 			}
 			s += " · Prefill chunk " + chunk

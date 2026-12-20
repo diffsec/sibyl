@@ -226,7 +226,7 @@ func build(hw hardware.Config, m models.Model, s models.Settings, byID map[strin
 		b.issues = append(b.issues, Issue{ID: m.ID, Reason: err.Error(), Skipped: true})
 		return b, false
 	}
-	if err := m.CheckStrataPrefill(s.StrataPrefill); err != nil {
+	if err := m.CheckStrataPrefill(s.StrataPrefill, s.StrataDynamicPrefill); err != nil {
 		b.issues = append(b.issues, Issue{ID: m.ID, Reason: err.Error(), Skipped: true})
 		return b, false
 	}
@@ -503,6 +503,9 @@ func strataCommand(m models.Model, s models.Settings, p placement, selected int)
 	}
 	if s.StrataPrefill != 0 {
 		args = append(args, "--prefill", strconv.Itoa(s.StrataPrefill))
+	}
+	if s.StrataDynamicPrefill {
+		args = append(args, "--dynamic-prefill")
 	}
 	args = append(args, s.Sampling.Flags()...)
 	if m.VisionEnabled(s) {

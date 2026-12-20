@@ -40,6 +40,8 @@ type Measurement struct {
 	// Keep the request separate: automatic must not assume a hardware default.
 	StrataPrefill          int `json:"strata_prefill,omitempty"`
 	StrataPrefillRequested int `json:"strata_prefill_requested,omitempty"`
+	// StrataDynamicPrefill records the engine's validated dynamic mode.
+	StrataDynamicPrefill bool `json:"strata_dynamic_prefill,omitempty"`
 	// Qwen4 fills spare VRAM with experts. Keep the observed peak intact
 	// and record the part that can shrink when companions load first.
 	ExpertCacheMiB int64 `json:"expert_cache_mib,omitempty"`
@@ -204,7 +206,7 @@ func (s *Server) startMeasure(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnprocessableEntity, errString("an embedding model has a fixed context, and the estimate covers it"))
 		return
 	}
-	if err := m.CheckStrataPrefill(st.StrataPrefill); err != nil {
+	if err := m.CheckStrataPrefill(st.StrataPrefill, st.StrataDynamicPrefill); err != nil {
 		writeError(w, http.StatusUnprocessableEntity, err)
 		return
 	}
@@ -357,12 +359,13 @@ func (s *Server) measureExperts(m models.Model, st models.Settings, res *Measure
 	}
 	var metrics struct {
 		Engine struct {
-			Cache   int64  `json:"expert_cache_mib"`
-			Context int    `json:"max_context"`
-			Slots   int    `json:"batch_slots"`
-			KV      string `json:"kv"`
-			Images  bool   `json:"images"`
-			Chunk   int    `json:"chunk"`
+			Cache          int64  `json:"expert_cache_mib"`
+			Context        int    `json:"max_context"`
+			Slots          int    `json:"batch_slots"`
+			KV             string `json:"kv"`
+			Images         bool   `json:"images"`
+			Chunk          int    `json:"chunk"`
+			DynamicPrefill int    `json:"dynamic_prefill"`
 		} `json:"engine"`
 	}
 	if err := json.Unmarshal(raw, &metrics); err != nil {
@@ -376,10 +379,18 @@ func (s *Server) measureExperts(m models.Model, st models.Settings, res *Measure
 		return fmt.Errorf("%s: running Strata context, slots, KV or vision differ from the measurement settings", m.ID)
 	}
 	if m.Family == models.StrataNemoChonk {
+		dynamic := 0
+		if st.StrataDynamicPrefill {
+			dynamic = 1
+		}
+		if e.DynamicPrefill != dynamic || (st.StrataDynamicPrefill && e.Chunk != 2048) {
+			return fmt.Errorf("%s: running Strata dynamic prefill mode %d with base %d differ from the measurement settings", m.ID, e.DynamicPrefill, e.Chunk)
+		}
 		if e.Chunk <= 0 || (st.StrataPrefill != 0 && e.Chunk != st.StrataPrefill) {
 			return fmt.Errorf("%s: running Strata prefill chunk %d and requested %d differ from the measurement settings", m.ID, e.Chunk, st.StrataPrefill)
 		}
 		res.StrataPrefill = e.Chunk
+		res.StrataDynamicPrefill = st.StrataDynamicPrefill
 		res.Vision = e.Images
 		return nil // NCX reports no expert-cache bytes; reserve its full peak.
 	}

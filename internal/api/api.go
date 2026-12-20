@@ -490,7 +490,7 @@ func (s *Server) setModel(id string, set models.Settings) (int, error) {
 	if err := m.CheckStrataKV(set.StrataKV); err != nil {
 		return http.StatusUnprocessableEntity, err
 	}
-	if err := m.CheckStrataPrefill(set.StrataPrefill); err != nil {
+	if err := m.CheckStrataPrefill(set.StrataPrefill, set.StrataDynamicPrefill); err != nil {
 		return http.StatusUnprocessableEntity, err
 	}
 	if err := m.CheckSlots(set.Parallel); err != nil {

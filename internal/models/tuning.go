@@ -152,19 +152,22 @@ func (m Model) CheckStrataKV(kv string) error {
 	return nil
 }
 
-// CheckStrataPrefill checks a prefill chunk size against the engine and family.
-// Zero leaves the native default and is valid for every model.
-func (m Model) CheckStrataPrefill(size int) error {
-	if err := checkStrataPrefill(size); err != nil {
+// CheckStrataPrefill checks the prefill mode against the engine and family.
+// Zero with dynamic disabled leaves the native default, valid for every model.
+func (m Model) CheckStrataPrefill(size int, dynamic bool) error {
+	if err := checkStrataPrefill(size, dynamic); err != nil {
 		return err
 	}
-	if size != 0 && (m.Engine != EngineStrata || m.Family != StrataNemoChonk) {
-		return errors.New("strata_prefill: only native NemoChonk models support a prefill chunk size")
+	if (size != 0 || dynamic) && (m.Engine != EngineStrata || m.Family != StrataNemoChonk) {
+		return errors.New("strata_prefill: only native NemoChonk models support prefill settings")
 	}
 	return nil
 }
 
-func checkStrataPrefill(size int) error {
+func checkStrataPrefill(size int, dynamic bool) error {
+	if dynamic && size != 0 {
+		return errors.New("strata_dynamic_prefill: requires strata_prefill to be 0")
+	}
 	if size != 0 && size != 2048 && size != 4096 {
 		return errors.New("strata_prefill: must be 0, 2048 or 4096")
 	}

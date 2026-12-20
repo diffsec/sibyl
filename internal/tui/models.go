@@ -314,6 +314,7 @@ func (v *modelsView) engineForm(m client.Model, layouts []huh.Option[string]) te
 	if m.Engine == models.EngineStrata && m.Family == models.StrataNemoChonk {
 		fields = append(fields, huh.NewSelect[string]().Title("Prefill chunk").Inline(true).Options(
 			huh.NewOption("Automatic", ""), huh.NewOption("2048", "2048"), huh.NewOption("4096", "4096"),
+			huh.NewOption("Dynamic (2048–4096)", "dynamic"),
 		).Value(&f.StrataPrefill).Description(modelform.StrataPrefillHelp))
 	}
 	groups := []*huh.Group{modelGroup(m, f, fields...)}
@@ -669,7 +670,9 @@ func summary(s models.Settings) string {
 	if s.StrataKV != "" {
 		parts = append(parts, "Strata KV "+s.StrataKV)
 	}
-	if s.StrataPrefill != 0 {
+	if s.StrataDynamicPrefill {
+		parts = append(parts, "Prefill chunk Dynamic (2048–4096)")
+	} else if s.StrataPrefill != 0 {
 		parts = append(parts, "Prefill chunk "+strconv.Itoa(s.StrataPrefill))
 	}
 	if r := s.Reasoning; r != nil {
@@ -801,7 +804,9 @@ func (v *modelsView) details(m client.Model) string {
 	}
 	if m.Engine == models.EngineStrata && m.Family == models.StrataNemoChonk {
 		chunk := "Automatic"
-		if m.Settings.StrataPrefill != 0 {
+		if m.Settings.StrataDynamicPrefill {
+			chunk = "Dynamic (2048–4096)"
+		} else if m.Settings.StrataPrefill != 0 {
 			chunk = strconv.Itoa(m.Settings.StrataPrefill)
 		}
 		fmt.Fprintf(&b, "Prefill chunk  %s\n", chunk)

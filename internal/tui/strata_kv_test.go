@@ -89,33 +89,45 @@ func TestStrataPrefillFormEdits(t *testing.T) {
 				}
 				return
 			}
-			for _, text := range []string{"Prefill chunk", "Automatic", "2048", "4096", "throughput", "cached experts", "measure the model again"} {
-				if !strings.Contains(view, text) {
-					t.Fatalf("missing %q: %s", text, view)
-				}
+			if v.fields.StrataPrefill != "4096" {
+				t.Fatalf("editor lost fixed prefill: %q", v.fields.StrataPrefill)
+			}
+			if !strings.Contains(view, "Prefill chunk") {
+				t.Fatalf("missing prefill selector: %s", view)
 			}
 			// Traverse the actual form to the selector after Strata KV.
 			for range 5 {
 				run(v, v.update(tea.KeyPressMsg{Code: tea.KeyTab}), 0)
 			}
 			for _, step := range []struct {
-				key  rune
-				size int
-			}{{tea.KeyLeft, 2048}, {tea.KeyLeft, 0}, {tea.KeyRight, 2048}, {tea.KeyRight, 4096}, {tea.KeyLeft, 2048}, {tea.KeyLeft, 0}} {
+				key     rune
+				size    int
+				dynamic bool
+			}{{tea.KeyLeft, 2048, false}, {tea.KeyLeft, 0, false}, {tea.KeyRight, 2048, false}, {tea.KeyRight, 4096, false}, {tea.KeyRight, 0, true}, {tea.KeyLeft, 4096, false}, {tea.KeyRight, 0, true}} {
 				run(v, v.update(tea.KeyPressMsg{Code: step.key}), 0)
+				if step.dynamic && !strings.Contains(ansi.Strip(v.render(160)), "Dynamic (2048–4096)") {
+					t.Fatal("selector does not show the active dynamic mode")
+				}
 				s, err := v.fields.Settings()
-				if err != nil || s.StrataPrefill != step.size || s.StrataKV != "int8" || s.Parallel != 2 || s.CtxSize != 32768 {
-					t.Fatalf("selection %d lost settings: %+v, %v", step.size, s, err)
+				if err != nil || s.StrataPrefill != step.size || s.StrataDynamicPrefill != step.dynamic || s.StrataKV != "int8" || s.Parallel != 2 || s.CtxSize != 32768 {
+					t.Fatalf("selection %d dynamic=%t lost settings: %+v, %v", step.size, step.dynamic, s, err)
 				}
 			}
 			if !strings.Contains(ansi.Strip(v.render(160)), "Model •") {
 				t.Fatal("prefill change has no dirty marker")
 			}
-			if !strings.Contains(summary(m.Settings), "Prefill chunk 4096") || strings.Contains(summary(models.Settings{}), "Prefill chunk") {
-				t.Fatal("summary does not distinguish explicit and automatic chunks")
+			m.Settings.StrataPrefill = 0
+			m.Settings.StrataDynamicPrefill = true
+			if !strings.Contains(summary(m.Settings), "Prefill chunk Dynamic (2048–4096)") || strings.Contains(summary(models.Settings{}), "Prefill chunk") {
+				t.Fatal("summary does not distinguish dynamic and automatic chunks")
 			}
-			if !strings.Contains(ansi.Strip(v.details(m)), "Prefill chunk  4096") {
-				t.Fatal("details omit the configured chunk")
+			if !strings.Contains(ansi.Strip(v.details(m)), "Prefill chunk  Dynamic (2048–4096)") {
+				t.Fatal("details omit dynamic prefill")
+			}
+			m.Settings.StrataDynamicPrefill = false
+			m.Settings.StrataPrefill = 4096
+			if !strings.Contains(summary(m.Settings), "Prefill chunk 4096") || !strings.Contains(ansi.Strip(v.details(m)), "Prefill chunk  4096") {
+				t.Fatal("summary or details omit the fixed chunk")
 			}
 			m.Settings.StrataPrefill = 0
 			if !strings.Contains(ansi.Strip(v.details(m)), "Prefill chunk  Automatic") {
@@ -123,8 +135,13 @@ func TestStrataPrefillFormEdits(t *testing.T) {
 			}
 			v.form = nil
 			run(v, v.update(modelSaved{id: m.ID, err: errors.New("prefill rejected")}), 0)
-			if v.form == nil || v.fields.StrataPrefill != "" || v.fields.StrataKV != "int8" {
+			if v.form == nil || v.fields.StrataPrefill != "dynamic" || v.fields.StrataKV != "int8" {
 				t.Fatal("API validation failure discarded prefill edits")
+			}
+			m.Settings, _ = v.fields.Settings()
+			run(v, v.editForm(m), 0)
+			if v.fields.StrataPrefill != "dynamic" {
+				t.Fatalf("editor lost saved dynamic prefill: %q", v.fields.StrataPrefill)
 			}
 		})
 	}

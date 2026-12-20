@@ -364,17 +364,26 @@ func TestGenerateStrataPrefill(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := models.Model{ID: tc.name, Path: tc.name + "/model", Engine: tc.engine, Family: tc.family}
-			for _, size := range []int{2048, 4096, -1, 1024, 2049, 8192} {
-				st := models.Settings{Layout: "gpu:0", StrataPrefill: size}
+			for _, st := range []models.Settings{
+				{StrataPrefill: 2048}, {StrataPrefill: 4096}, {StrataPrefill: -1}, {StrataPrefill: 1024},
+				{StrataPrefill: 2049}, {StrataPrefill: 8192}, {StrataDynamicPrefill: true},
+				{StrataDynamicPrefill: true, StrataPrefill: 2048}, {StrataDynamicPrefill: true, StrataPrefill: 4096},
+			} {
+				st.Layout = "gpu:0"
+				size := st.StrataPrefill
 				plans := []StackPlan{{Name: "stack", Members: []StackMember{{Entry: "stack.chat", Model: m.ID, Settings: st}}}}
 				cfg, issues := GenerateStacks(twoGPUs(hardware.LayoutPin), []models.Model{m}, map[string]models.Settings{m.ID: st}, plans)
-				valid := tc.supported && (size == 2048 || size == 4096)
+				valid := tc.supported && ((st.StrataDynamicPrefill && size == 0) || (!st.StrataDynamicPrefill && (size == 2048 || size == 4096)))
+				flag := " --prefill " + strconv.Itoa(size)
+				if st.StrataDynamicPrefill {
+					flag = " --dynamic-prefill"
+				}
 				for _, id := range []string{m.ID, "stack.chat"} {
 					entry, ok := cfg.Models[id]
 					if ok != valid {
 						t.Errorf("prefill %d: %s presence = %v, issues = %+v", size, id, ok, issues)
 					}
-					if valid && !strings.HasSuffix(entry.Cmd, " --prefill "+strconv.Itoa(size)) {
+					if valid && (!strings.HasSuffix(entry.Cmd, flag) || (st.StrataDynamicPrefill && strings.Contains(entry.Cmd, " --prefill "))) {
 						t.Errorf("prefill %d: %s command = %q", size, id, entry.Cmd)
 					}
 				}
@@ -386,7 +395,7 @@ func TestGenerateStrataPrefill(t *testing.T) {
 					for _, id := range []string{m.ID, "stack.chat"} {
 						found := false
 						for _, issue := range issues {
-							if issue.ID == id && issue.Skipped && strings.Contains(issue.Reason, "strata_prefill") {
+							if issue.ID == id && issue.Skipped && strings.Contains(issue.Reason, "strata_") {
 								found = true
 							}
 						}
@@ -422,6 +431,21 @@ func TestGenerateStackStrataPrefill(t *testing.T) {
 				}
 			} else if !strings.HasSuffix(cmd, " --prefill "+strconv.Itoa(size)) {
 				t.Errorf("%s: prefill %d command = %q", id, size, cmd)
+			}
+		}
+	}
+	for _, parallel := range []int{1, 2} {
+		st := models.Settings{Layout: "gpu:0", Parallel: parallel, StrataDynamicPrefill: true}
+		cfg, issues := GenerateStacks(twoGPUs(hardware.LayoutPin), []models.Model{m}, map[string]models.Settings{m.ID: st},
+			[]StackPlan{{Name: "stack", Members: []StackMember{{Entry: "stack.chat", Model: m.ID, Settings: st}}}})
+		if len(issues) != 0 {
+			t.Fatalf("dynamic prefill %d slots: issues = %+v", parallel, issues)
+		}
+		for _, id := range []string{m.ID, "stack.chat"} {
+			cmd := cfg.Models[id].Cmd
+			if !strings.HasSuffix(cmd, " --dynamic-prefill") || strings.Contains(cmd, " --prefill ") ||
+				!strings.Contains(cmd, " --parallel "+strconv.Itoa(parallel)) {
+				t.Errorf("%s: dynamic prefill %d slots command = %q", id, parallel, cmd)
 			}
 		}
 	}

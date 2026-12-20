@@ -315,6 +315,15 @@ class NativeSlots(unittest.TestCase):
                              [size] if size else [])
             self.assertEqual(args[args.index("--slots") + 1], "2")
             self.assertEqual(args[args.index("--kv-type") + 1], "int8")
+            self.assertNotIn("--dynamic-prefill", args)
+        cfg = json.loads(subprocess.check_output([*cmd, "nemochonk", "--dynamic-prefill"]))
+        args = nemochonk_kind.engine_args(cfg, announce=False)
+        self.assertIn("--dynamic-prefill", args)
+        self.assertNotIn("--tmax", args)
+        for flags in (["inkling"], ["qwen4"], ["nemochonk", "--prefill", "4096"]):
+            bad = subprocess.run([*cmd, *flags, "--dynamic-prefill"], capture_output=True)
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn(b"--dynamic-prefill", bad.stderr)
         for family, size in (("nemochonk", "3072"), ("inkling", "2048"), ("qwen4", "4096")):
             bad = subprocess.run([*cmd, family, "--prefill", size], capture_output=True)
             self.assertNotEqual(bad.returncode, 0)
