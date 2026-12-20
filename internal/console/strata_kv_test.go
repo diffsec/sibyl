@@ -18,6 +18,7 @@ func TestStrataKVModelSettings(t *testing.T) {
 	}{
 		{models.EngineStrata, models.StrataQwen4, []string{"", "int8", "fp16", "k8v4", "q4_0"}},
 		{models.EngineStrata, models.StrataInkling, []string{"", "fp16", "fp8"}},
+		{models.EngineStrata, models.StrataNemoChonk, []string{"", "int8"}},
 		{"", models.StrataQwen4, nil},
 		{models.EngineEdge0, "", nil},
 	} {
@@ -50,6 +51,10 @@ func TestStrataKVModelSettings(t *testing.T) {
 					t.Fatal("unsupported engine exposes Strata cache")
 				}
 				return
+			}
+			if tc.family == models.StrataNemoChonk && (!strings.Contains(page, "Default (bf16)") ||
+				!strings.Contains(page, `max="2"`) || strings.Contains(page, "recommended int8")) {
+				t.Fatalf("NCX cache default or slot limit is misleading: %s", page)
 			}
 			for _, value := range tc.choices {
 				form := url.Values{"id": {"chat"}, "stratakv": {value}, "layout": {"gpu:0"}, "parallel": {"2"}, "ctxsize": {"32768"}, "vision": {"false"}, "temperature": {"0"}, "topk": {"8"}, "hidden": {"on"}}

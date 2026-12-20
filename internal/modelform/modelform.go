@@ -319,11 +319,26 @@ func (f Form) Settings() (models.Settings, error) {
 	return s, nil
 }
 
+// StrataKVDefault labels the omitted native cache setting in both consoles.
+func StrataKVDefault(m models.Model) string {
+	switch m.Family {
+	case models.StrataQwen4:
+		return "Default (int8, recommended)"
+	case models.StrataNemoChonk:
+		return "Default (bf16)"
+	default:
+		return "Automatic (Strata default)"
+	}
+}
+
 // StrataKVHelp describes the cache precision choices supported by this pack.
 func StrataKVHelp(m models.Model) string {
 	const stacks = " Changing the format disables stacks with existing memory measurements until you measure the model again."
 	if m.Family == models.StrataInkling {
 		return "Empty uses Strata's automatic cache choice. fp16 keeps full cache precision and uses more GPU memory; fp8 reduces cache memory with a precision tradeoff." + stacks
+	}
+	if m.Family == models.StrataNemoChonk {
+		return "Empty uses bf16 for full cache precision. int8 reduces KV cache GPU memory with a precision tradeoff. Context is per request; two slots keep independent caches." + stacks
 	}
 	return "Empty uses Strata's recommended int8 cache. fp16 keeps full cache precision and uses more GPU memory; k8v4 uses 8-bit keys and 4-bit values, and q4_0 uses 4-bit keys and values. Lower precision saves cache memory but can reduce answer quality." + stacks
 }

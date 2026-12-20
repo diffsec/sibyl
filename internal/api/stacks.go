@@ -399,9 +399,11 @@ func (s *Server) stackChat(m models.Model, own models.Settings, minCtx int, hw h
 		if m.Family == models.StrataNemoChonk {
 			// NCX reports expert counts but zero cache bytes. Keep the
 			// full peak; small changes on other GPUs are not placements.
-			if measCtx != cf.ctx || meas.Vision != m.VisionEnabled(st) || m.Slots(meas.Parallel) != 1 ||
+			if meas.Stale || measCtx != cf.ctx || meas.Vision != m.VisionEnabled(st) ||
+				m.Slots(meas.Parallel) != m.Slots(st.Parallel) ||
 				peak == 0 || peak != slices.Max(meas.Bytes[len(meas.Bytes)-1]) {
-				cf.err = fmt.Errorf("%s needs a measurement on GPU %d at %d tokens with the same vision setting; measure it again", m.ID, g.Index, cf.ctx)
+				cf.err = fmt.Errorf("%s needs a measurement with the current image on GPU %d at %d tokens, %d slots and the same vision setting; measure it again",
+					m.ID, g.Index, cf.ctx, m.Slots(st.Parallel))
 			} else if free := int64(g.VRAMTotal) - held[g.Index]; free-peak < stackHeadroom {
 				cf.err = fmt.Errorf("%s needs %.1f GiB on GPU %d, and %.1f GiB is free before headroom", m.ID, gib(peak), g.Index, gib(free))
 			} else {

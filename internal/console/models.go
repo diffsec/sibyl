@@ -252,7 +252,7 @@ func (c *Console) modelForm(w http.ResponseWriter, r *http.Request, id string, p
 		"SpecTypes": spec, "MoE": moe, "Reasoning": reasoningControl(m), "Advisors": advisors,
 		"VisionMemory":  gib(m.VisionWeights(models.Settings{})),
 		"EngineContext": engineCtx, "EngineNote": engineNote,
-		"StrataKVTypes": m.StrataKVTypes(), "StrataKVHelp": modelform.StrataKVHelp(m.Model),
+		"StrataKVTypes": m.StrataKVTypes(), "StrataKVHelp": modelform.StrataKVHelp(m.Model), "StrataKVDefault": modelform.StrataKVDefault(m.Model),
 	} {
 		data[k] = v
 	}

@@ -1,0 +1,578 @@
+Strata v0.2.35: enable Q8_0 K/V and interleaved BGEN for the HIP pack runtime.
+Remove together with the server patch when upstream NCX supports both options.
+
+--- a/engine/src/nemochonk/ncx/ncx_main.cu
++++ b/engine/src/nemochonk/ncx/ncx_main.cu
+@@ -68,6 +68,11 @@
+ // --vram-reserve-mib N: VRAM left free for other programs (the app's "GPU memory for other apps"); < 0 = the arch table default (0.375 GiB)
+ static double g_vram_reserve_mib = -1;
+ 
++static bool elastic_kv_requested() {
++    const char* v = std::getenv("NCX_ELASTIC_KV");
++    return v && v[0] == '1';
++}
++
+ static double now_s() {
+     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+ }
+@@ -170,6 +175,7 @@
+     bf16 *wk = nullptr, *wv = nullptr, *idx_wk = nullptr, *idx_wq_b = nullptr, *idx_wp = nullptr;
+     bf16 *qn_w = nullptr, *qn_b = nullptr, *kn_w = nullptr, *kn_b = nullptr;
+     bf16 *kc = nullptr, *vc = nullptr, *ikc = nullptr;
++    NcKvType cache_type = NcKvType::BF16;
+ };
+ struct Layer {
+     int lid = 0, mixer = 0 /*0 none,1 gdp,2 dsa*/, ffn = 0 /*0 none,1 dense,2 moe*/, moe_slot = -1;
+@@ -221,6 +227,17 @@
+     ncx::Pack pack;
+     ncx::Pack* P = &pack;  // pack the up_* loaders read from (swapped to the DMTP5 pack while it loads)
+     int max_ctx = 8192, Tmax = 512;
++    int slots = 1;
++    NcKvType kv_type = NcKvType::BF16;
++    struct SlotLayerState {
++        bf16 *q_conv = nullptr, *k_conv = nullptr, *v_conv = nullptr;
++        float* ssm = nullptr;
++        bf16 *kc = nullptr, *vc = nullptr, *ikc = nullptr;
++    };
++    std::vector<SlotLayerState> slot_state[2];
++    int slot_pos[2] = {};
++    int active_slot = 0;
++    void select_slot(int slot);
+     ncx::KvArena kv_arena;      // elastic KV (NCX_ELASTIC_KV=1): mapped as the context grows, unmapped by reset()
+     bool kv_elastic = false;
+     size_t kv_logged = 0;
+@@ -502,24 +519,23 @@
+     bool elastic_kv = false;
+     size_t ekv_logged = 0;
+ #endif
+-    bf16* kv_alloc(size_t n, int per_token_elems, size_t* acct) {
++    bf16* kv_alloc(size_t bytes, size_t per_token_bytes, size_t* acct) {
+ #if defined(STRATA_USE_HIP)
+         if (elastic_kv) {
+             ncx::ElasticBuf b;
+-            if (b.reserve(0, n * sizeof(bf16))) {
+-                *acct += n * sizeof(bf16);
+-                ekv_bpt.push_back((size_t)per_token_elems * sizeof(bf16));
++            if (b.reserve(0, bytes)) {
++                *acct += bytes;
++                ekv_bpt.push_back(per_token_bytes);
+                 ekv.push_back(b);
+                 if (std::getenv("NCX_EKV_LOG")) std::fprintf(stderr, "[ekv] buffer %zu base %p reserved %zu\n", ekv.size() - 1, (void*)b.base(), b.reserved_bytes());
+                 return reinterpret_cast<bf16*>(b.base());
+             }
+-            std::fprintf(stderr, "[ncx] elastic KV reserve failed, falling back to plain allocations\n");
+-            elastic_kv = false;
++            std::fprintf(stderr, "[ncx] elastic KV reserve failed for this buffer, using a plain allocation\n");
+         }
+ #endif
+-        (void)per_token_elems;
+-        bf16* pk = dalloc<bf16>(n, acct);
+-        if (const char* kf = std::getenv("NCX_KV_FILL")) CK(cudaMemset(pk, std::atoi(kf), n * sizeof(bf16)));  // debug: poison / zero the plain KV like the elastic path does
++        (void)per_token_bytes;
++        bf16* pk = reinterpret_cast<bf16*>(dalloc<uint8_t>(bytes, acct));
++        if (const char* kf = std::getenv("NCX_KV_FILL")) CK(cudaMemset(pk, std::atoi(kf), bytes));  // debug: poison / zero the plain KV like the elastic path does
+         return pk;
+     }
+     void kv_ensure(int upto) {
+@@ -805,8 +821,8 @@
+             else if (pack.find(pre + "attention.wq.weight")) ++ndsa;
+         }
+         if (want_hist) state += ngdp * (double)HIST_SLOTS * ((double)(DQ + DK + DV) * 3 * 2 + (double)GDP_HEADS * GDP_V * GDP_QK * 4);  // nc-fastmtp: verify-window state history
+-        state += ngdp * ((double)(DQ + DK + DV) * 3 * 2 + (double)GDP_HEADS * GDP_V * GDP_QK * 4);
+-        if (!std::getenv("NCX_ELASTIC_KV")) state += ndsa * (double)max_ctx * (ATT_HD + ATT_HD + IDX_HD) * 2;  // elastic KV is mapped as the context grows
++        state += slots * ngdp * ((double)(DQ + DK + DV) * 3 * 2 + (double)GDP_HEADS * GDP_V * GDP_QK * 4);
++        if (!elastic_kv_requested()) state += slots * ndsa * (double)max_ctx * (2 * nc_kv_row_bytes(ATT_HD, kv_type) + IDX_HD * sizeof(bf16));
+         const double T = Tmax;
+         double sc = 0;
+         sc += T * R * H * 4 + T * 4;
+@@ -898,11 +914,29 @@
+ };
+ 
+ bool Engine::load(const std::string& path, int ctx, int tmax) {
++    if (slots < 1 || slots > 2 || (kv_type != NcKvType::BF16 && kv_type != NcKvType::Q8_0)) {
++        std::fprintf(stderr, "ncx: supported settings are --slots 1|2 and --kv-type bf16|int8\n");
++        return false;
++    }
++    if (slots > 1 && (elastic_kv_requested() || peer_dev >= 0 || want_hist || mtp_gib_plan > 0)) {
++        std::fprintf(stderr, "ncx: --slots 2 is incompatible with elastic KV, peer devices and speculative/MTP decoding\n");
++        return false;
++    }
++    if (kv_type != NcKvType::BF16 && !taps_dir.empty()) {
++        std::fprintf(stderr, "ncx: --taps requires --kv-type bf16 (KV dumps use the BF16 format)\n");
++        return false;
++    }
++    if (slots > 1) {
++        use_graph = false;  // captured GDP kernels bind the active slot's recurrent pointers
++        spec_on = false;
++        pp_max = 0;        // shared row scratch must never borrow from the expert pool between slots
++        pp_defer = false;
++    }
+     max_ctx = ctx;
+     Tmax = tmax;
+     double t0 = now_s();
+     std::string err;
+-    if (std::getenv("NCX_ELASTIC_KV")) {
++    if (elastic_kv_requested()) {
+         CK(cudaSetDevice(0));
+         kv_elastic = kv_arena.init(0, (size_t)ctx);
+         std::fprintf(stderr, "[ncx] elastic KV %s (granule %.1f MiB)\n", kv_elastic ? "ON" : "unavailable: CUDA VMM not supported here, using a fixed allocation",
+@@ -932,8 +966,7 @@
+     CK(cudaSetDevice(0));
+ #if defined(STRATA_USE_HIP)
+     {
+-        const char* ek = std::getenv("NCX_ELASTIC_KV");
+-        elastic_kv = (ek != nullptr && ek[0] == '1') && ncx::ElasticBuf::supported(0);  // opt-in until the results match the plain allocation
++        elastic_kv = elastic_kv_requested() && ncx::ElasticBuf::supported(0);  // opt-in until the results match the plain allocation
+         std::fprintf(stderr, "[ncx] KV cache: %s\n", elastic_kv ? "elastic (hipMemAddressReserve + 2 MiB chunks mapped as the context grows)" : "plain allocation");
+     }
+ #endif
+@@ -1026,6 +1059,7 @@
+             } else {
+                 l.mixer = 2;
+                 Dsa& d = l.dsa;
++                d.cache_type = kv_type;
+                 d.wq = up_q(p + "attention.wq.weight", ATT_HEADS * ATT_HD, H);
+                 d.wk = up_bf16(p + "attention.wk.weight", ATT_HD, H);
+                 d.wv = up_bf16(p + "attention.wv.weight", ATT_HD, H);
+@@ -1037,15 +1071,18 @@
+                 d.kn_w = up_bf16(p + "attention.indexer.k_norm.weight", 1, IDX_HD);
+                 d.kn_b = up_bf16(p + "attention.indexer.k_norm.bias", 1, IDX_HD);
+                 d.idx_wp = up_bf16(p + "attention.indexer.weights_proj.weight", IDX_HEADS, H);
++                const size_t kv_row = nc_kv_row_bytes(ATT_HD, d.cache_type);
++                const size_t idx_row = (size_t)IDX_HD * sizeof(bf16);
+                 if (kv_elastic) {
+-                    d.kc = (bf16*)kv_arena.add((size_t)ATT_HD * 2);
+-                    d.vc = (bf16*)kv_arena.add((size_t)ATT_HD * 2);
+-                    d.ikc = (bf16*)kv_arena.add((size_t)IDX_HD * 2);
++                    d.kc = (bf16*)kv_arena.add(kv_row);
++                    d.vc = (bf16*)kv_arena.add(kv_row);
++                    d.ikc = (bf16*)kv_arena.add(idx_row);
+                     if (!d.kc || !d.vc || !d.ikc) { std::fprintf(stderr, "elastic KV: address reservation failed\n"); return false; }
++                    bytes_state += (size_t)max_ctx * (2 * kv_row + idx_row);
+                 } else {
+-                d.kc = kv_alloc((size_t)max_ctx * ATT_HD, ATT_HD, &bytes_state);
+-                d.vc = kv_alloc((size_t)max_ctx * ATT_HD, ATT_HD, &bytes_state);
+-                d.ikc = kv_alloc((size_t)max_ctx * IDX_HD, IDX_HD, &bytes_state);
++                    d.kc = kv_alloc((size_t)max_ctx * kv_row, kv_row, &bytes_state);
++                    d.vc = kv_alloc((size_t)max_ctx * kv_row, kv_row, &bytes_state);
++                    d.ikc = kv_alloc((size_t)max_ctx * idx_row, idx_row, &bytes_state);
+                 }
+             }
+         }
+@@ -1091,6 +1128,30 @@
+     if (moe_slot != (int)pack.moe_ids.size()) {
+         std::fprintf(stderr, "moe layer count mismatch: found %d, manifest says %d\n", moe_slot, (int)pack.moe_ids.size());
+         return false;
++    }
++    // Both device state sets must exist before setup_experts() sizes the shared expert pool.
++    if (slots > 1) {
++        for (int s = 0; s < slots; ++s) {
++            slot_state[s].resize(L.size());
++            for (size_t i = 0; i < L.size(); ++i) {
++                const Layer& l = L[i];
++                SlotLayerState& state = slot_state[s][i];
++                if (l.mixer == 1) {
++                    state.q_conv = s ? dalloc<bf16>((size_t)DQ * 3, &bytes_state) : l.gdp.q_conv;
++                    state.k_conv = s ? dalloc<bf16>((size_t)DK * 3, &bytes_state) : l.gdp.k_conv;
++                    state.v_conv = s ? dalloc<bf16>((size_t)DV * 3, &bytes_state) : l.gdp.v_conv;
++                    state.ssm = s ? dalloc<float>((size_t)GDP_HEADS * GDP_V * GDP_QK, &bytes_state) : l.gdp.ssm;
++                } else if (l.mixer == 2) {
++                    const size_t kv_row = nc_kv_row_bytes(ATT_HD, l.dsa.cache_type);
++                    const size_t idx_row = (size_t)IDX_HD * sizeof(bf16);
++                    state.kc = s ? kv_alloc((size_t)max_ctx * kv_row, kv_row, &bytes_state) : l.dsa.kc;
++                    state.vc = s ? kv_alloc((size_t)max_ctx * kv_row, kv_row, &bytes_state) : l.dsa.vc;
++                    state.ikc = s ? kv_alloc((size_t)max_ctx * idx_row, idx_row, &bytes_state) : l.dsa.ikc;
++                }
++            }
++        }
++        for (int s = 0; s < slots; ++s) { select_slot(s); reset(); }
++        select_slot(0);
+     }
+     pack.release_sec1();
+     double t1 = now_s();
+@@ -1511,6 +1572,7 @@
+ 
+ // sp-pp-pool: borrow the row scratch of a big prefill chunk from the coldest hot expert slots (see the members of Engine). Returns the chunk the caller should use.
+ int Engine::pp_begin(int n_tokens, int tmax) {
++    if (slots > 1) return tmax;
+     if (pp_on) return pp_T;
+     if (!std::getenv("NCX_PP_CHUNK") && (double)arch.vram_bytes < 10.5 * 1073741824.0) return tmax;  // sp-pp: the chunk-shrink logic was never run on an 8 GiB card (3070 etc.): cards under ~12 GB nominal keep the old prefill
+     if (tmax <= 8 || !pp_cls_ok("NCX_PP_CHUNK") || tier.full || pp_max <= tmax || n_tokens <= tmax || peer || !taps_dir.empty() || sub_cb || tier.nhot < 8) return tmax;
+@@ -1963,8 +2025,36 @@
+     ncx::launch_expert_combine(xs.y, d_topk_wts, T, TOPK, d_zroute, st);
+ }
+ 
++void Engine::select_slot(int slot) {
++    if (slot < 0 || slot >= slots) {
++        std::fprintf(stderr, "ncx: invalid slot %d (configured %d)\n", slot, slots);
++        std::exit(4);
++    }
++    if (slot == active_slot) return;
++    // Drain every compute/copy stream before rebinding shared scratch users to another state set.
++    CK(cudaDeviceSynchronize());
++    slot_pos[active_slot] = pos;
++    for (size_t i = 0; i < L.size(); ++i) {
++        Layer& l = L[i];
++        const SlotLayerState& state = slot_state[slot][i];
++        if (l.mixer == 1) {
++            l.gdp.q_conv = state.q_conv;
++            l.gdp.k_conv = state.k_conv;
++            l.gdp.v_conv = state.v_conv;
++            l.gdp.ssm = state.ssm;
++        } else if (l.mixer == 2) {
++            l.dsa.kc = state.kc;
++            l.dsa.vc = state.vc;
++            l.dsa.ikc = state.ikc;
++        }
++    }
++    active_slot = slot;
++    pos = slot_pos[slot];
++}
++
+ void Engine::reset() {
+     pos = 0;
++    slot_pos[active_slot] = 0;
+     for (auto& l : L) {
+         if (l.mixer == 1) {
+             CK(cudaMemsetAsync(l.gdp.q_conv, 0, (size_t)DQ * 3 * 2, st));
+@@ -2041,7 +2131,7 @@
+     nc_bf16_linear(cb, d_normed, d.wk, d_dsa_k, T, ATT_HD, H, st);
+     nc_bf16_linear(cb, d_normed, d.wv, d_dsa_v, T, ATT_HD, H, st);
+     nc_bf16_linear(cb, d_normed, d.idx_wk, d_idx_k, T, IDX_HD, H, st);
+-    nc_kv_cache_append(d_dsa_k, d_dsa_v, d.kc, d.vc, p0, T, ATT_HD, st, NcKvType::BF16);
++    nc_kv_cache_append(d_dsa_k, d_dsa_v, d.kc, d.vc, p0, T, ATT_HD, st, d.cache_type);
+     nc_layernorm_bf16(d_idx_k, d.kn_w, d.kn_b, d_idx_kn, T, IDX_HD, DSA_EPS, st);
+     nc_idx_k_cache_append(d_idx_kn, d.ikc, p0, T, IDX_HD, st);
+     const int32_t* sparse = nullptr;
+@@ -2062,7 +2152,7 @@
+     }
+     if (sub_cb) { sub_cb("dsa_q", d_dsa_q, (size_t)T * ATT_HEADS * ATT_HD * 2); sub_cb("idx_scoresW", d_idx_w, (size_t)T * IDX_HEADS * 2); if (sparse) { sub_cb("idx_topk", d_idx_topk, (size_t)T * DSA_TOPK * 4); } }
+     nc_mqa_attention(d_dsa_q, d.kc, d.vc, sparse, DSA_TOPK, d_dsa_o, d_split_o, d_split_ml, p0, T, ATT_HEADS, ATT_HD, st, nullptr,
+-                     NcKvType::BF16, nc_device_sm_version(0) >= 80);  // tiled cp.async+mma MQA prefill is sm_80+ only
++                     d.cache_type, nc_device_sm_version(0) >= 80);  // tiled cp.async+mma MQA prefill is sm_80+ only
+     if (sub_cb) sub_cb("dsa_o", d_dsa_o, (size_t)T * ATT_HEADS * ATT_HD * 2);
+     if (skip_wo) return;
+     qlin(d.wo, d_dsa_o, T, d_mixer);
+@@ -2314,7 +2404,7 @@
+     };
+     // T == 1 decode in FULL mode: the position-independent runs of layers (everything but the DSA layers, whose kernels take
+     // the KV position as an argument) are captured once as CUDA graphs and replayed with one launch per run
+-    const bool graphs = use_graph && acfg.graphs && T <= acfg.graph_max_t && tier.full && (!peer || peer->use_direct(T)) && taps_dir.empty() && !prof;
++    const bool graphs = slots == 1 && use_graph && acfg.graphs && T <= acfg.graph_max_t && tier.full && (!peer || peer->use_direct(T)) && taps_dir.empty() && !prof;
+     const int nl = (int)L.size();
+     for (int i = 0; i < nl;) {
+         if (graphs && L[(size_t)i].mixer != 2) {
+@@ -2597,6 +2687,8 @@
+     bool info_kv = false;
+     bool vision_gpu = false;
+     int gen = 0, max_prompts = 1 << 30, ctx = 8192, tmax = -1, first = 0;
++    int slots_arg = 1;
++    NcKvType kv_type_arg = NcKvType::BF16;
+     double vram_cap = 0, ram_gib_arg = -1, plan_total = 0, vram_cap1 = 0, peer_share0_arg = -1;
+     int peer_dev_arg = -1;
+     bool peer_staged_arg = false;
+@@ -2622,6 +2714,17 @@
+         else if (a == "--max-prompts") max_prompts = std::atoi(nx().c_str());
+         else if (a == "--first-prompt") first = std::atoi(nx().c_str());
+         else if (a == "--ctx") ctx = std::atoi(nx().c_str());
++        else if (a == "--slots") {
++            const std::string v = nx();
++            if (v != "1" && v != "2") { std::fprintf(stderr, "ncx: --slots must be 1 or 2\n"); return 1; }
++            slots_arg = v == "2" ? 2 : 1;
++        }
++        else if (a == "--kv-type") {
++            const std::string v = nx();
++            if (v == "int8") kv_type_arg = NcKvType::Q8_0;
++            else if (v == "bf16") kv_type_arg = NcKvType::BF16;
++            else { std::fprintf(stderr, "ncx: --kv-type must be bf16 or int8\n"); return 1; }
++        }
+         else if (a == "--tmax") tmax = std::atoi(nx().c_str());
+         else if (a == "--vram-gib") vram_cap = std::atof(nx().c_str());
+         else if (a == "--gpu-total-gib") plan_total = std::atof(nx().c_str());
+@@ -2638,6 +2741,17 @@
+         else if (a == "--peer-share0") peer_share0_arg = std::atof(nx().c_str());
+         else if (a == "--vram-gib1") vram_cap1 = std::atof(nx().c_str());
+     }
++    if (slots_arg > 1) {
++        if (elastic_kv_requested() || peer_dev_arg != -1 || !dmtp_path.empty() || spec_arg > 0 || cmd == "spec" || cmd == "spec2") {
++            std::fprintf(stderr, "ncx: --slots 2 is incompatible with elastic KV, peer devices and speculative/MTP decoding\n");
++            return 1;
++        }
++        spec_arg = 0;  // multi-slot admission/decode never enters the single-slot speculative scheduler
++    }
++    if (kv_type_arg != NcKvType::BF16 && (!taps.empty() || cmd == "dumptaps")) {
++        std::fprintf(stderr, "ncx: --taps/dumptaps requires --kv-type bf16\n");
++        return 1;
++    }
+     if (peer_dev_arg == -2) {  // --peer-auto: the next visible CUDA device (the primary is the first one CUDA lists = the fastest)
+         int nd = 0;
+         cudaGetDeviceCount(&nd);
+@@ -2656,6 +2770,8 @@
+         if (!pe.pack.open(model, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+         pe.max_ctx = ctx;
+         pe.Tmax = tmax;
++        pe.slots = slots_arg;
++        pe.kv_type = kv_type_arg;
+         pe.want_golden = (taps == "golden");
+         Engine::Plan p = pe.plan(plan_total > 0 ? plan_total : 94.97, vram_cap);
+         std::printf("{\"context_gib\":%.3f,\"trunk_gib\":%.3f,\"state_gib\":%.3f,\"scratch_gib\":%.3f,\"experts_gib\":%.3f,\"expert_mode\":\"%s\",\"pool_slots\":%d,\"planned_start_vram_gib\":%.3f,\"budget_gib\":%.2f}\n",
+@@ -2663,6 +2779,8 @@
+         return 0;
+     }
+     Engine e;
++    e.slots = slots_arg;
++    e.kv_type = kv_type_arg;
+     e.taps_dir = taps;
+     e.cpu_threads = cpu_experts_arg;
+     e.prof = std::getenv("NCX_PROF") != nullptr;
+--- a/engine/src/nemochonk/ncx/ncx_serve.inc
++++ b/engine/src/nemochonk/ncx/ncx_serve.inc
+@@ -116,45 +116,73 @@
+         bool eof = false;
+         // STOP cancels the GEN it follows: stop_for = number of GEN lines queued when the STOP arrived (a later GEN has a higher number and is not cancelled)
+         std::atomic<uint64_t> stop_for{0};
++        std::atomic<uint64_t> cancel[2]{};
+     };
+     // the reader thread is detached (it can sit in getline after QUIT), so the queue lives as long as the longer of the two
+     const std::shared_ptr<Q> qp = std::make_shared<Q>();
+     Q& q = *qp;
+-    std::thread rd([qp]() {
++    const bool batch = e.slots == 2;
++    std::thread rd([qp, batch]() {
+         Q& q = *qp;
+         uint64_t nq = 0;
++        uint64_t admitted[2]{};
+         std::string ln;
+         while (std::getline(std::cin, ln)) {
+             while (!ln.empty() && (ln.back() == '\r' || ln.back() == '\n')) ln.pop_back();
+             if (ln.empty()) continue;
+             if (ln == "STOP") { q.stop_for.store(nq); continue; }
+-            if (ln.rfind("GEN ", 0) == 0) ++nq;
+-            { std::lock_guard<std::mutex> lk(q.mu); q.cmds.push_back(ln); }
++            if (batch && (ln == "BSTOP 0" || ln == "BSTOP 1")) {
++                const int b = ln.back() - '0';
++                q.cancel[b].store(admitted[b]);
++                continue;
++            }
++            if (ln == "QUIT" || ln == "EXIT") {
++                q.cancel[0].store(UINT64_MAX);
++                q.cancel[1].store(UINT64_MAX);
++            } else if (batch && (ln.starts_with("BGEN 0 ") || ln.starts_with("BGEN 1 "))) {
++                admitted[ln[5] - '0'] = ++nq;
++            } else if (!batch && ln.starts_with("GEN ")) ++nq;
++            const bool quit = ln == "QUIT" || ln == "EXIT";
++            { std::lock_guard<std::mutex> lk(q.mu); q.cmds.push_back(std::move(ln)); }
+             q.cv.notify_one();
+-            if (ln == "QUIT" || ln == "EXIT") { q.stop_for.store(UINT64_MAX); break; }
++            if (quit) { q.stop_for.store(UINT64_MAX); break; }
+         }
+         { std::lock_guard<std::mutex> lk(q.mu); q.eof = true; }
+         q.cv.notify_all();
+     });
+-    std::printf("INFO engine=ncx-serve-0 arch=nemochonk backend=cuda gpus=1 blocks=44 vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d "
+-                "expert_cache_mib=%d mtp=%d images=%d prefix_cache=%d\n",
++    std::printf("INFO engine=ncx-serve-0 arch=nemochonk backend=hip gpus=1 blocks=44 vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d "
++                "expert_cache_mib=%d mtp=%d images=%d prefix_cache=%d kv=%s batch_slots=%d slot_read=%d\n",
+                 VOCAB, tmax, e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots, (int)e.pack.experts.size(), e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots,
+-                (int)e.pack.experts.size(), 0, e.mtp.loaded ? 1 : 0, vis ? 1 : 0, prefix_cache ? 1 : 0);
++                (int)e.pack.experts.size(), 0, e.mtp.loaded ? 1 : 0, vis ? 1 : 0, prefix_cache ? 1 : 0,
++                e.kv_type == NcKvType::Q8_0 ? "int8" : "bf16", batch ? 2 : 0, batch ? 1 : 0);
+     std::printf("READY %d stop\n", e.max_ctx);
+     std::fflush(stdout);
+ 
+-    std::vector<NcxCkpt> cks;
+-    std::vector<int> live;  // tokens whose KV occupies positions [0, live.size())
+-    uint64_t clock = 0;
++    // One GPU owner. Sample before switching slots: logits, scratch, the vision
++    // encoder and the expert cache are shared, not part of a conversation.
++    struct Slot {
++        std::vector<NcxCkpt> cks;
++        std::vector<int> live;
++        uint64_t clock = 0, seq = 0;
++        uint64_t hits = 0, misses = 0;
++        bool cur_img = false;
++        int next, limit, generated, top_k;
++        float temp, top_p, min_p;
++        std::mt19937_64 rng;
++        double started;
++    } slots[2];
+     e.reset();
+     std::vector<float> row(VOCAB);
+-    auto prune = [&]() {
+-        for (size_t i = 0; i < cks.size();) {
+-            if (ncx_lcp(cks[i].toks, live, cks[i].toks.size()) < cks[i].toks.size()) cks.erase(cks.begin() + (long)i); else ++i;
+-        }
++    auto pick_token = [&](Slot& s) {
++        if (s.temp <= 0.f) return e.argmax_row0();
++        CK(cudaMemcpy(row.data(), e.d_logits, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost));
++        return ncx_sample(row, s.temp, s.top_p, s.min_p, s.top_k, s.rng);
+     };
+-    bool cur_img = false;  // the running request carries images: no checkpoints (token ids do not describe its KV)
+-    auto add_ckpt = [&]() {
++    auto checkpoint = [&](Slot& s) {
++        auto& cks = s.cks;
++        auto& live = s.live;
++        auto& clock = s.clock;
++        const bool cur_img = s.cur_img;
+         if (!prefix_cache || cur_img || e.pos < 16 || live.size() < (size_t)e.pos) return;
+         for (auto& c : cks) if (c.toks.size() == (size_t)e.pos && ncx_lcp(c.toks, live, c.toks.size()) == c.toks.size()) { c.used = ++clock; return; }
+         if ((int)cks.size() >= max_ckpts) {
+@@ -168,22 +196,80 @@
+         c.used = ++clock;
+         cks.push_back(std::move(c));
+     };
++    // Advance at most one token, including during another slot's prefill.
++    // Only admission uses the untagged control channel. Cancellation is
++    // generation-scoped so a late BSTOP cannot kill the next occupant.
++    auto step = [&](int b) {
++        Slot& s = slots[b];
++        if (!s.seq) return;
++        e.select_slot(b);
++        const char* finish = "cancel";
++        if (q.cancel[b].load() < s.seq) {
++            std::printf("BT %d %d\n", b, s.next);
++            std::fflush(stdout);
++            ++s.generated;
++            if (s.next == 2) finish = "stop";
++            else if (s.generated >= s.limit || e.pos + 1 >= e.max_ctx) finish = "length";
++            else {
++                const uint64_t h = e.tier.hits, m = e.tier.misses;
++                e.forward(&s.next, 1);
++                s.hits += e.tier.hits - h;
++                s.misses += e.tier.misses - m;
++                s.live.push_back(s.next);
++                e.logits(0, 1);
++                s.next = pick_token(s);
++                return;
++            }
++        }
++        checkpoint(s);
++        s.seq = 0;
++        std::printf("BDONE %d %d %s %.2f hits=%llu lookups=%llu\n", b, s.generated, finish, (now_s() - s.started) * 1000.,
++                    (unsigned long long)s.hits, (unsigned long long)(s.hits + s.misses));
++        std::fflush(stdout);
++    };
+ 
+     uint64_t gen_seq = 0;
+     for (;;) {
+         std::string line;
+         {
+             std::unique_lock<std::mutex> lk(q.mu);
+-            q.cv.wait(lk, [&]() { return !q.cmds.empty() || q.eof; });
+-            if (q.cmds.empty()) break;
+-            line = q.cmds.front();
++            if (slots[0].seq || slots[1].seq) {
++                lk.unlock();
++                step(0);
++                step(1);
++                lk.lock();
++                if (q.cmds.empty()) continue;
++            } else {
++                q.cv.wait(lk, [&]() { return !q.cmds.empty() || q.eof; });
++                if (q.cmds.empty()) break;
++            }
++            line = std::move(q.cmds.front());
+             q.cmds.pop_front();
+         }
+         if (line == "QUIT" || line == "EXIT") break;
+-        if (line.rfind("GEN ", 0) != 0) continue;
++        if (batch ? !(line.starts_with("BGEN 0 ") || line.starts_with("BGEN 1 ")) : !line.starts_with("GEN ")) {
++            std::printf("ERR invalid_generation_command\n");
++            std::fflush(stdout);
++            continue;
++        }
+         const uint64_t gen_no = ++gen_seq;
+         auto stop_req = [&]() { return q.stop_for.load() >= gen_no; };
+-        std::istringstream iss(line.substr(4));
++        uint64_t other_hits = 0, other_misses = 0;
++        const int b = batch ? line[5] - '0' : 0;
++        Slot& s = slots[b];
++        if (s.seq) { std::printf("ERR BGEN: slot busy\n"); std::fflush(stdout); continue; }
++        if (batch) e.select_slot(b);
++        auto& cks = s.cks;
++        auto& live = s.live;
++        auto& clock = s.clock;
++        auto& cur_img = s.cur_img;
++        auto prune = [&]() {
++            for (size_t i = 0; i < cks.size();) {
++                if (ncx_lcp(cks[i].toks, live, cks[i].toks.size()) < cks[i].toks.size()) cks.erase(cks.begin() + (long)i); else ++i;
++            }
++        };
++        auto add_ckpt = [&]() { checkpoint(s); };
++        std::istringstream iss(line.substr(batch ? 7 : 4));
+         int max_new = 128;
+         std::string mn;
+         if (!(iss >> mn)) { std::printf("ERR invalid_max_new\n"); std::fflush(stdout); continue; }
+@@ -298,7 +384,7 @@
+         int o = reused;
+         bool stopped = false;
+         double last_pp = t0;
+-        const int ppc = (mtp_live || has_img) ? tmax : e.pp_begin(n - o, tmax);  // sp-pp-pool: big prefill chunk on the row scratch borrowed from the cold hot slots (restored by the first decode step)
++        const int ppc = (batch || mtp_live || has_img) ? tmax : e.pp_begin(n - o, tmax);
+         while (o < n) {
+             int T = std::min(ppc, n - o);
+             const int to4k = 4096 - (o % 4096);
+@@ -322,28 +408,54 @@
+                 last_pp = nw;
+             }
+             if (stop_req()) { stopped = true; break; }
+-        }
++            if (batch && o < n && slots[1 - b].seq) {
++                e.img_active = false;
++                const uint64_t h = e.tier.hits, m = e.tier.misses;
++                step(1 - b);
++                other_hits += e.tier.hits - h;
++                other_misses += e.tier.misses - m;
++                e.select_slot(b);
++                e.img_active = has_img;
++            }
++        }
++        e.img_active = false;
+         const double pp_ms = (now_s() - t0) * 1000.0;
+         if (stopped) {
+             live.resize((size_t)o);
+             prune();
+-            std::printf("DONE 0 %d %.2f 0.00 stopped 0 0 %d 0 0\n", n, pp_ms, reused);
++            std::printf("DONE 0 %d %.2f 0.00 %s 0 0 %d 0 0\n", n, pp_ms, batch ? "cancel" : "stopped", reused);
++            if (batch) std::printf("BADM %d 0\n", b);
+             std::fflush(stdout);
+             continue;
+         }
+         add_ckpt();  // end of prompt
++        const auto hits = (unsigned long long)(e.tier.hits - h0 - other_hits);
++        const auto lookups = hits + (e.tier.misses - m0 - other_misses);
+         if (max_new == 0) {
+-            std::printf("DONE 0 %d %.2f 0.00 length 0 0 %d %llu %llu\n", n, pp_ms, reused, (unsigned long long)(e.tier.hits - h0),
+-                        (unsigned long long)(e.tier.hits - h0 + e.tier.misses - m0));
++            std::printf("DONE 0 %d %.2f 0.00 length 0 0 %d %llu %llu\n", n, pp_ms, reused, hits, lookups);
++            if (batch) std::printf("BADM %d 0\n", b);
+             std::fflush(stdout);
+             continue;
+         }
+         // ---- decode ----
+-        auto pick = [&]() -> int {
+-            if (temp <= 0.f) return e.argmax_row0();
+-            CK(cudaMemcpy(row.data(), e.d_logits, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost));
+-            return ncx_sample(row, temp, top_p, min_p, top_k, rng);
+-        };
++        s.temp = temp;
++        s.top_p = top_p;
++        s.min_p = min_p;
++        s.top_k = top_k;
++        s.rng = std::move(rng);
++        auto pick = [&]() { return pick_token(s); };
++        if (batch) {
++            s.seq = gen_no;
++            s.limit = max_new;
++            s.generated = 0;
++            s.hits = s.misses = 0;
++            s.next = pick();
++            s.started = now_s();
++            // Admission is complete; there is no untagged admission token.
++            std::printf("DONE 0 %d %.2f 0.00 length 0 0 %d %llu %llu\nBADM %d 1\n", n, pp_ms, reused, hits, lookups, b);
++            std::fflush(stdout);
++            continue;
++        }
+         int next = pick();
+         int gen_cnt = 0;
+         const char* finish = "length";

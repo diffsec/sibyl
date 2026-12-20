@@ -12,18 +12,25 @@ import (
 )
 
 func TestStrataKVFormEdits(t *testing.T) {
-	for _, family := range []string{models.StrataQwen4, models.StrataInkling} {
+	for _, family := range []string{models.StrataQwen4, models.StrataInkling, models.StrataNemoChonk} {
 		t.Run(family, func(t *testing.T) {
-			m := client.Model{Model: models.Model{ID: "chat", Engine: models.EngineStrata, Family: family}, Settings: models.Settings{StrataKV: "fp16", Parallel: 2, CtxSize: 32768}}
+			kv := "fp16"
+			if family == models.StrataNemoChonk {
+				kv = "int8"
+			}
+			m := client.Model{Model: models.Model{ID: "chat", Engine: models.EngineStrata, Family: family}, Settings: models.Settings{StrataKV: kv, Parallel: 2, CtxSize: 32768}}
 			v := newModelsView(nil)
 			v.list = []client.Model{m}
 			run(v, v.editForm(m), 0)
 			v.update(tea.WindowSizeMsg{Width: 160, Height: 100})
 			view := ansi.Strip(v.render(160))
-			for _, text := range []string{"Strata KV cache", "fp16", "precision", "GPU memory"} {
+			for _, text := range []string{"Strata KV cache", kv, "precision", "GPU memory"} {
 				if !strings.Contains(view, text) {
 					t.Fatalf("missing %q: %s", text, view)
 				}
+			}
+			if family == models.StrataNemoChonk && (!strings.Contains(view, "Empty uses bf16") || strings.Contains(view, "recommended int8")) {
+				t.Fatalf("NCX default cache is misleading: %s", view)
 			}
 			// The selector must be reachable, and returning to its default must clear the override.
 			for range 4 {
@@ -35,6 +42,9 @@ func TestStrataKVFormEdits(t *testing.T) {
 			}
 			if v.fields.StrataKV != "" {
 				t.Fatalf("default did not clear override: %q", v.fields.StrataKV)
+			}
+			if family == models.StrataNemoChonk && !strings.Contains(ansi.Strip(v.render(160)), "Default (bf16)") {
+				t.Fatal("reset cache selector does not show the BF16 default")
 			}
 			if !strings.Contains(ansi.Strip(v.render(160)), "Model •") {
 				t.Fatal("cache change has no dirty marker")

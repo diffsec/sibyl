@@ -20,11 +20,12 @@ import (
 // takes a base plus a cost per token of the context in the llama-swap
 // config, and a speech model peaks during its request.
 type fakeVRAM struct {
-	t     *testing.T
-	f     *fixture
-	mu    sync.Mutex
-	paths []string
-	reqs  []string
+	t       *testing.T
+	f       *fixture
+	mu      sync.Mutex
+	paths   []string
+	reqs    []string
+	metrics map[string]string
 }
 
 var ctxFlag = regexp.MustCompile(`--(?:ctx-size|context) (\d+)`)
@@ -46,6 +47,10 @@ func (v *fakeVRAM) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx := int64(0)
 	if m := ctxFlag.FindSubmatch(cfg); m != nil {
 		ctx, _ = strconv.ParseInt(string(m[1]), 10, 64)
+	}
+	if metrics, ok := v.metrics[r.URL.Path]; ok {
+		_, _ = w.Write([]byte(metrics))
+		return
 	}
 	switch r.URL.Path {
 	case "/unload":
@@ -275,5 +280,80 @@ func TestStackStrataKVMeasurement(t *testing.T) {
 	cfg, err = os.ReadFile(f.paths.llamaSwapFile())
 	if err != nil || strings.Contains(string(cfg), " --kv ") || !strings.Contains(string(cfg), "cache-stack.chat:") {
 		t.Fatalf("default cache command = %s, %v", cfg, err)
+	}
+}
+
+func TestNemoChonkMeasurement(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		settings models.Settings
+		context  int
+		slots    int
+		kv       string
+		images   bool
+		fail     bool
+	}{
+		{"bf16 default", models.Settings{}, 32768, 0, "bf16", false, false},
+		{"single int8", models.Settings{Parallel: 1, StrataKV: "int8"}, 32768, 0, "int8", false, false},
+		{"two bf16", models.Settings{Parallel: 2}, 32768, 2, "bf16", false, false},
+		{"two int8", models.Settings{Parallel: 2, StrataKV: "int8"}, 32768, 2, "int8", false, false},
+		{"wrong slots", models.Settings{Parallel: 2, StrataKV: "int8"}, 32768, 0, "int8", false, true},
+		{"wrong cache", models.Settings{Parallel: 2, StrataKV: "int8"}, 32768, 2, "bf16", false, true},
+		{"unreported cache", models.Settings{}, 32768, 0, "", false, true},
+		{"negative slots", models.Settings{}, 32768, -1, "bf16", false, true},
+		{"wrong context", models.Settings{Parallel: 2}, 65536, 2, "bf16", false, true},
+		{"wrong vision", models.Settings{Parallel: 2}, 32768, 2, "bf16", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.server.reloadWait = time.Millisecond
+			const id = "nemochonk-nano-95b-a7b-compact"
+			write(t, filepath.Join(f.paths.Models, id, "NemoChonk-Nano-95B-A7B-Compact.strata"), "pack")
+			tc.settings.Layout = "gpu:0"
+			raw, err := json.Marshal(tc.settings)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if code, out := f.putBytes(t, "/models/"+id, raw); code != http.StatusOK {
+				t.Fatalf("settings: %d %s", code, out)
+			}
+			metrics, err := json.Marshal(map[string]any{"engine": map[string]any{
+				"max_context": tc.context, "batch_slots": tc.slots, "kv": tc.kv, "images": tc.images,
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			v := &fakeVRAM{t: t, f: f, metrics: map[string]string{"/upstream/" + id + "/metrics": string(metrics)}}
+			for _, addr := range []string{"0000:03:00.0", "0000:83:00.0"} {
+				v.paths = append(v.paths, filepath.Join(f.paths.SysfsRoot, "devices", addr, "mem_info_vram_used"))
+			}
+			v.set(100, 200)
+			swap := httptest.NewServer(v)
+			defer swap.Close()
+			f.server.LlamaSwapURL = swap.URL
+			if code, out := f.doRaw(t, "POST", "/models/"+id+"/measure"); code != http.StatusAccepted {
+				t.Fatalf("start measurement: %d %s", code, out)
+			}
+			job := waitMeasurement(t, f, id)
+			if tc.fail {
+				if job.Status != "failed" || !strings.Contains(job.Error, "differ from the measurement settings") {
+					t.Fatalf("incompatible engine report accepted: %+v", job)
+				}
+				if _, err := os.Stat(f.paths.measureFile(id)); !os.IsNotExist(err) {
+					t.Fatalf("failed measurement saved a reservation: %v", err)
+				}
+				return
+			}
+			if job.Status != "done" || job.Measurement == nil || job.Measurement.StrataKV != tc.kv ||
+				job.Measurement.Parallel != tc.settings.Parallel || job.Measurement.ExpertCacheMiB != 0 ||
+				!equal2(job.Measurement.Bytes, [][]int64{{1000 + 32768*6, 500 + 32768*4}}) {
+				t.Fatalf("measurement lost native configuration or full peak: %+v", job)
+			}
+			settings, err := models.LoadSettings(f.paths.settingsFile())
+			if err != nil || settings[id].CtxSize != tc.settings.CtxSize || settings[id].Parallel != tc.settings.Parallel ||
+				settings[id].StrataKV != tc.settings.StrataKV {
+				t.Fatalf("measurement changed model settings: %+v %v", settings[id], err)
+			}
+		})
 	}
 }

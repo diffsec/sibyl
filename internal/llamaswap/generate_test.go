@@ -336,6 +336,17 @@ func TestNemoChonkPlacement(t *testing.T) {
 			t.Errorf("layout %s: cmd = %q, issues = %+v", tc.layout, cmd, issues)
 		}
 	}
+	for _, st := range []models.Settings{{Parallel: 2, StrataKV: "int8"}, {Parallel: 3}, {StrataKV: "bf16"}, {StrataKV: "fp16"}} {
+		cfg, issues := Generate(twoGPUs(hardware.LayoutSpan), []models.Model{m},
+			map[string]models.Settings{m.ID: st})
+		if st.Parallel == 2 {
+			if cmd := cfg.Models[m.ID].Cmd; !strings.Contains(cmd, "--parallel 2 --kv int8") {
+				t.Errorf("NCX opt-in settings lost: %q, issues = %+v", cmd, issues)
+			}
+		} else if _, ok := cfg.Models[m.ID]; ok {
+			t.Errorf("unsupported NCX settings generated a model: %+v", st)
+		}
+	}
 }
 
 func TestGenerateStrata(t *testing.T) {

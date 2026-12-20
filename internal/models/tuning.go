@@ -114,8 +114,9 @@ func DrafterSpecType(arch string) string {
 var CacheTypes = []string{"f32", "f16", "bf16", "q8_0", "q4_0", "q4_1", "iq4_nl", "q5_0", "q5_1"}
 
 var (
-	strataQwen4KVTypes   = []string{"int8", "fp16", "k8v4", "q4_0"}
-	strataInklingKVTypes = []string{"fp16", "fp8"}
+	strataQwen4KVTypes     = []string{"int8", "fp16", "k8v4", "q4_0"}
+	strataInklingKVTypes   = []string{"fp16", "fp8"}
+	strataNemoChonkKVTypes = []string{"int8"}
 )
 
 // StrataKVTypes lists the cache formats supported by this native Strata engine.
@@ -129,6 +130,8 @@ func (m Model) StrataKVTypes() []string {
 		return strataQwen4KVTypes
 	case StrataInkling:
 		return strataInklingKVTypes
+	case StrataNemoChonk:
+		return strataNemoChonkKVTypes
 	default:
 		return nil
 	}
@@ -141,7 +144,7 @@ func (m Model) CheckStrataKV(kv string) error {
 	}
 	types := m.StrataKVTypes()
 	if len(types) == 0 {
-		return errors.New("strata_kv: only Strata Inkling and Qwen4 support KV cache formats")
+		return errors.New("strata_kv: this model does not support native Strata KV cache formats")
 	}
 	if !slices.Contains(types, kv) {
 		return fmt.Errorf("strata_kv %q: %s supports %s", kv, m.Family, strings.Join(types, ", "))

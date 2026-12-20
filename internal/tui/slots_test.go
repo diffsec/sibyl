@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -27,6 +28,7 @@ func TestSlotInputLimits(t *testing.T) {
 		{"llama.cpp", models.Model{}, 64},
 		{"Inkling", models.Model{Engine: models.EngineStrata, Family: models.StrataInkling}, 64},
 		{"Qwen4", models.Model{Engine: models.EngineStrata, Family: models.StrataQwen4}, 8},
+		{"NemoChonk", models.Model{Engine: models.EngineStrata, Family: models.StrataNemoChonk}, 2},
 		{"Edge0", models.Model{Engine: models.EngineEdge0}, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -42,12 +44,14 @@ func TestSlotInputLimits(t *testing.T) {
 				}
 			}
 			if tc.limit > 0 {
-				value := "64"
-				if tc.limit == 8 {
-					value = "8"
-				}
+				value := strconv.Itoa(tc.limit)
 				if err := slotsCheck(m, value); err != nil {
 					t.Errorf("limit %s: %v", value, err)
+				}
+			}
+			if tc.limit == 2 {
+				if err := slotsCheck(m, "3"); err == nil {
+					t.Error("accepted an unsupported third NCX slot")
 				}
 			}
 			if err := slotsCheck(m, "65"); err == nil {

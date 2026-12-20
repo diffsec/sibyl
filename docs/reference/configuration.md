@@ -64,7 +64,7 @@ qwen3-32b-q4_k_m:
 | `sampling.presence_penalty` | number | -2 to 2 | `--presence-penalty` | Default presence penalty. |
 | `reasoning.var` | string | `reasoning_effort`, `enable_thinking`, `thinking` | `--chat-template-kwargs` | The chat template variable that sets the reasoning. |
 | `reasoning.value` | string | `on` or `off` for `enable_thinking` and `thinking`. For `reasoning_effort`, 1 to 32 letters, digits, `_` and `-`. | `--chat-template-kwargs` | The default reasoning. See [Reasoning settings](#reasoning-settings). |
-| `parallel` | integer | 0 to 64; Strata Qwen4 0 to 8, NemoChonk 0 or 1 | `--parallel` | Concurrent requests. 0 leaves the engine default: automatic for llama.cpp, 1 for Strata. llama.cpp shares the context between slots. Strata takes the context size per request. Edge0 does not take a slot count. |
+| `parallel` | integer | 0 to 64; Strata Qwen4 0 to 8, NemoChonk 0 to 2 | `--parallel` | Concurrent requests. 0 leaves the engine default: automatic for llama.cpp, 1 for Strata. llama.cpp shares the context between slots. Strata takes the context size per request. Edge0 does not take a slot count. |
 | `tensor_split` | list of numbers | 0 or more each, at most one value per selected GPU | `--tensor-split` | The share of the layers on each GPU of a spanning model. Empty lets Sibyl split by the memory that each GPU has left. |
 | `batch` | integer | 0, or 32 to 65536 | `--batch-size` | The logical batch size. 0 leaves llama-server's default. |
 | `ubatch` | integer | 0, or 32 to 65536, and not larger than `batch` | `--ubatch-size` | The physical batch size. A larger value makes the prompt faster and needs a larger compute buffer on the GPU. 0 leaves llama-server's default. |
@@ -72,7 +72,7 @@ qwen3-32b-q4_k_m:
 | `backend` | string | `hip`, `vulkan` or `cuda`, as the running image holds them | The `llama-server` build | The llama.cpp backend of this model. Empty uses the hardware backend. The HIP image also holds a Vulkan build, so a model there can use `hip` or `vulkan`. The other images hold one build. The Edge0 and Strata engines run on `hip` only. |
 | `kv_cache.type_k` | string | `f32`, `f16`, `bf16`, `q8_0`, `q4_0`, `q4_1`, `iq4_nl`, `q5_0`, `q5_1` | `--cache-type-k` | The K cache type. |
 | `kv_cache.type_v` | string | same as `type_k` | `--cache-type-v` | The V cache type. |
-| `strata_kv` | string | Qwen4: `int8`, `fp16`, `k8v4`, `q4_0`; Inkling: `fp16`, `fp8` | `--kv` | Omit for `int8` on Qwen4 or automatic on Inkling. NemoChonk takes no override. Stacks inherit the model's format. Use this instead of the llama.cpp `kv_cache` fields. |
+| `strata_kv` | string | Qwen4: `int8`, `fp16`, `k8v4`, `q4_0`; Inkling: `fp16`, `fp8`; NemoChonk: `int8` | `--kv` | Omit for `int8` on Qwen4, automatic on Inkling or BF16 on NemoChonk. Stacks inherit the model's format. Use this instead of the llama.cpp `kv_cache` fields. |
 | `speculative.types` | list of strings | `none`, `draft-simple`, `draft-eagle3`, `draft-mtp`, `draft-dflash`, `draft-dspark`, `ngram-simple`, `ngram-map-k`, `ngram-map-k4v`, `ngram-mod`, `ngram-cache` | `--spec-type` | The speculative decoding types, tried in order. |
 | `speculative.draft_model` | string | the ID of another installed model | `--spec-draft-model` | Required for `draft-simple`, `draft-eagle3`, `draft-dflash` and `draft-dspark`. Not allowed without one of them. |
 | `speculative.draft_max` | integer | 1 to 64 | `--spec-draft-n-max` | The most draft tokens. |
