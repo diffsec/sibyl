@@ -429,14 +429,14 @@ Remove together with the server patch when upstream NCX supports both options.
          if (!prefix_cache || cur_img || e.pos < 16 || live.size() < (size_t)e.pos) return;
          for (auto& c : cks) if (c.toks.size() == (size_t)e.pos && ncx_lcp(c.toks, live, c.toks.size()) == c.toks.size()) { c.used = ++clock; return; }
          if ((int)cks.size() >= max_ckpts) {
-@@ -168,22 +201,116 @@
+@@ -167,23 +200,134 @@
+         ncx_ckpt_save(e, c);
          c.used = ++clock;
          cks.push_back(std::move(c));
-     };
-+    // A lone reader uses full chunks. Two readers rotate; with a decoder,
-+    // trade some prefill efficiency for shorter gaps in the token stream.
-+    // The budgets bound work per turn, not wall time on a given GPU.
-+    constexpr int shared_chunk = 1024, mixed_chunk = 512, decode_burst = 8;
++    };
++    // Use the engine's full prefill width unless a reply is streaming.
++    // Only then trade prefill throughput for shorter gaps between bursts.
++    constexpr int mixed_chunk = 512, decode_burst = 8;
 +    auto step = [&](int b) {
 +        Slot& s = slots[b];
 +        if (!s.seq) return;
@@ -463,7 +463,7 @@ Remove together with the server patch when upstream NCX supports both options.
 +        if (s.reading) {
 +            if (cancelled()) return finish("cancel");
 +            const int n = (int)s.live.size();
-+            const int budget = !peer.seq ? tmax : std::min(tmax, peer.reading ? shared_chunk : mixed_chunk);
++            const int budget = peer.seq && !peer.reading ? std::min(tmax, mixed_chunk) : tmax;
 +            const int count = std::min({budget, n - e.pos, 4096 - e.pos % 4096});
 +            if (s.cur_img) {
 +                e.img_active = true;
@@ -501,8 +501,11 @@ Remove together with the server patch when upstream NCX supports both options.
 +            e.logits(0, 1);
 +            s.next = pick_token(s);
 +        }
-+    };
+     };
  
++    // Keep the order through decode so the change of phase cannot give
++    // the reader two consecutive chunks between bursts.
++    int first = 0;
      uint64_t gen_seq = 0;
      for (;;) {
          std::string line;
@@ -513,8 +516,23 @@ Remove together with the server patch when upstream NCX supports both options.
 -            line = q.cmds.front();
 +            if (q.cmds.empty() && (slots[0].seq || slots[1].seq)) {
 +                lk.unlock();
-+                step(0);
-+                step(1);
++                bool finish_read = false;
++                if (slots[0].seq && slots[1].seq && slots[0].reading && slots[1].reading) {
++                    // Count only uncached work. The selected slot's saved
++                    // position is stale until the next GPU context switch.
++                    auto left = [&](int b) {
++                        return (int)slots[b].live.size() - (b == e.active_slot ? e.pos : e.slot_pos[b]);
++                    };
++                    const int a = left(0), b = left(1);
++                    finish_read = std::min(a, b) <= tmax;
++                    if (finish_read && a != b) first = a < b ? 0 : 1;
++                }
++                // A checkpoint can split even a short suffix. Finish it
++                // within one tmax budget, then always serve the other slot.
++                do {
++                    step(first);
++                } while (finish_read && slots[first].seq && slots[first].reading);
++                step(1 - first);
 +                continue;
 +            } else {
 +                q.cv.wait(lk, [&]() { return !q.cmds.empty() || q.eof; });
@@ -551,7 +569,7 @@ Remove together with the server patch when upstream NCX supports both options.
          int max_new = 128;
          std::string mn;
          if (!(iss >> mn)) { std::printf("ERR invalid_max_new\n"); std::fflush(stdout); continue; }
-@@ -291,6 +418,36 @@
+@@ -291,6 +435,36 @@
              e.mtp.mpos = 0;
              live.clear();
              cks.clear();
@@ -588,7 +606,7 @@ Remove together with the server patch when upstream NCX supports both options.
          }
          live.insert(live.end(), ids.begin() + reused, ids.end());
          // ---- prefill ----
-@@ -298,7 +455,7 @@
+@@ -298,7 +472,7 @@
          int o = reused;
          bool stopped = false;
          double last_pp = t0;
@@ -597,7 +615,7 @@ Remove together with the server patch when upstream NCX supports both options.
          while (o < n) {
              int T = std::min(ppc, n - o);
              const int to4k = 4096 - (o % 4096);
-@@ -323,6 +480,7 @@
+@@ -323,6 +497,7 @@
              }
              if (stop_req()) { stopped = true; break; }
          }
@@ -605,7 +623,7 @@ Remove together with the server patch when upstream NCX supports both options.
          const double pp_ms = (now_s() - t0) * 1000.0;
          if (stopped) {
              live.resize((size_t)o);
-@@ -332,18 +490,15 @@
+@@ -332,18 +507,15 @@
              continue;
          }
          add_ckpt();  // end of prompt

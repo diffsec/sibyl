@@ -355,7 +355,7 @@ On AMD, choose `Compact` (35.53 GiB) or `Ultra` (47.22 GiB) from [the Strata rep
 
 The HIP engine uses one GPU. **Span does not pool the cards**: it selects GPU 0. Pin the model to choose another GPU. Experts that do not fit use system RAM or disk. Context defaults to 32,768 tokens per request; an explicit size must be between 4,096 and 1,048,576.
 
-For two active chats, set **Parallel requests** to `2`. The chats share weights, not context. The GPU reads long prompts in alternating chunks, so a later short prompt can finish first. If one chat is already replying, it generates a burst of tokens between prompt chunks. Once both are replying, they alternate tokens. A third request waits.
+For two active chats, set **Parallel requests** to `2`. The chats share weights, not context. Two long prompts take turns reading full chunks. When the shorter prompt has at most one chunk left to read, it goes first at the next scheduling turn. This includes a short follow-up to a cached conversation. Once one chat starts replying, the other reads smaller chunks between bursts of reply tokens. Two replies alternate tokens. A third request waits.
 
 This favors responsiveness over total throughput. Two long prompts can both take longer to reach their first token than a single prompt. Image encoding still runs one request at a time.
 
