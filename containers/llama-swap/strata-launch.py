@@ -27,7 +27,7 @@ FAMILIES = {
     "qwen4": {"dir": "q4-lite", "exe": "strata", "arch": "qwen4exp_q4_lite",
               "kv": ("int8", "fp16", "k8v4", "q4_0")},
     "nemochonk": {"dir": "nemochonk", "exe": "strata-nemochonk", "arch": "nemochonk",
-                  "kv": ()},
+                  "kv": ("int8",)},
 }
 # The PLE tables of Qwen4-35B-A3B, in the order of choice. The same list is
 # in internal/models (StrataPLEFiles).
@@ -73,10 +73,8 @@ def configure(opt, gpus, work):
     family, pack, parallel = opt.family, opt.pack, opt.parallel
     fam = FAMILIES[family]
     if opt.kv and opt.kv not in fam["kv"]:
-        if not fam["kv"]:
-            raise SystemExit("strata: %s chooses its KV cache automatically; omit --kv" % family)
         raise SystemExit("strata: --kv for %s must be one of %s" % (family, ", ".join(fam["kv"])))
-    max_parallel = 64 if family == "inkling" else 1 if family == "nemochonk" else 8
+    max_parallel = 64 if family == "inkling" else 2 if family == "nemochonk" else 8
     if parallel < 0 or parallel > max_parallel:
         raise SystemExit("strata: --parallel for %s must be 0 (default) or between 1 and %d"
                          % (family, max_parallel))
@@ -140,9 +138,15 @@ def configure_nemochonk(cfg, opt):
     cache = Path(opt.cache) / hashlib.sha256(os.fsencode(pack)).hexdigest()
     tokenizer = cache / nc.SERVE_TOKENIZER_DIR
     cfg["tokenizer"] = str(tokenizer)
-    cfg["parallel"] = 1
+    cfg["parallel"] = opt.parallel or 1
     cfg["args"] = ["--model", str(pack), "--ctx", str(opt.context),
                    "--vram-reserve-mib", str(NEMOCHONK_VRAM_RESERVE_MIB)]
+    # NCX bypasses the generic server parallel flags. Keep these native
+    # options in args so engine_args preserves both settings at every start.
+    if opt.parallel > 1:
+        cfg["args"] += ["--slots", str(opt.parallel)]
+    if opt.kv:
+        cfg["args"] += ["--kv-type", opt.kv]
     # Use the native reserve against live free VRAM, not the server's
     # vram_reserve_mib key (which becomes a cap based on total card memory).
     # No peer flags: the shipped HIP NCX peer implementation is a stub.
@@ -285,7 +289,7 @@ def main():
     ap.add_argument("--gpus", required=True, help="GPU numbers as HIP numbers them here, such as 0 or 0,1")
     ap.add_argument("--context", required=True, type=int)
     ap.add_argument("--kv", help="KV cache format; omit for the family default")
-    ap.add_argument("--parallel", type=int, default=0, help="concurrent requests: 0 uses the server default (1); Inkling supports 1..64, Qwen4 1..8, NemoChonk 1")
+    ap.add_argument("--parallel", type=int, default=0, help="concurrent requests: 0 uses the server default (1); Inkling supports 1..64, Qwen4 1..8, NemoChonk 1..2")
     # The same flags as llama-server, but the Strata server takes these
     # defaults in its sampling block, not on the native engine command line.
     sampling = ap.add_argument_group("sampling")

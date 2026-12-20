@@ -304,11 +304,7 @@ func (v *modelsView) engineForm(m client.Model, layouts []huh.Option[string]) te
 	}
 	fields = append(fields, contextSize, huh.NewConfirm().Title("Hide from the model list").Value(&f.Hidden))
 	if types := m.StrataKVTypes(); len(types) > 0 {
-		label := "Default (int8, recommended)"
-		if m.Family == models.StrataInkling {
-			label = "Automatic (Strata default)"
-		}
-		choices := []huh.Option[string]{huh.NewOption(label, "")}
+		choices := []huh.Option[string]{huh.NewOption(modelform.StrataKVDefault(m.Model), "")}
 		for _, value := range types {
 			choices = append(choices, huh.NewOption(value, value))
 		}
@@ -791,10 +787,7 @@ func (v *modelsView) details(m client.Model) string {
 	if len(m.StrataKVTypes()) > 0 {
 		cache := m.Settings.StrataKV
 		if cache == "" {
-			cache = "int8 (Strata default)"
-			if m.Family == models.StrataInkling {
-				cache = "automatic (Strata default)"
-			}
+			cache = modelform.StrataKVDefault(m.Model)
 		}
 		fmt.Fprintf(&b, "Strata KV cache  %s\n", cache)
 	}

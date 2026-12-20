@@ -127,7 +127,7 @@ A stack runs a chat model and its voice models together under one name. A voice 
 
    If the members do not fit, the System API returns `422` with the reason, and keeps the old stack.
 
-5. Load the stack with `POST /system/stacks/hermes/load`. For Strata Qwen4, Sibyl loads embeddings and voice models before chat so the expert cache uses only the remaining space. A first request also waits for these loads. Other stacks load their remaining members in the background.
+5. Load the stack with `POST /system/stacks/hermes/load`. For Strata Qwen4 and NemoChonk, Sibyl loads embeddings and voice models before chat so the expert cache uses only the remaining space. A first request also waits for these loads. Other stacks load their remaining members in the background.
 
 A client then sends the stack name as `model`:
 
@@ -191,14 +191,14 @@ The table lists the settings in the form. [Configuration](../reference/configura
 | Preset | A sampling preset for the model's main use: `general`, `coding`, `agentic` or `writing`. See [Sampling presets](#sampling-presets). |
 | Sampling | Default temperature, top-k, top-p, min-p and penalties. An empty field shows in grey the value that applies: the preset's, the model file's recommendation, or llama.cpp's default. A value that you enter wins over the preset. A client can still override the values in each request. |
 | Reasoning | The default reasoning of the model. See [Reasoning](#reasoning). |
-| Parallel requests | How many requests the model can answer at once. Blank or `0` uses the engine default. llama.cpp (1–64, default automatic) shares the context across slots. Strata (Inkling 1–64, Qwen4 1–8, NemoChonk 1, default 1) takes the context size per request. Requests wait when all slots are busy. |
+| Parallel requests | How many requests the model can answer at once. Blank or `0` uses the engine default. llama.cpp (1–64, default automatic) shares the context across slots. Strata (Inkling 1–64, Qwen4 1–8, NemoChonk 1–2, default 1) takes the context size per request. Requests wait when all slots are busy. |
 | Tensor split | For a model that spans GPUs, the share of its layers on each GPU, such as `3,2`. Empty lets Sibyl split by the memory that each GPU has left after the embedding models. |
 | KV cache | The precision of the context memory. In llama.cpp, `q8_0` roughly halves its size and an automatic context fits around the selected types. Strata has one setting for both keys and values. |
 | Speculative decoding | Speeds up generation with a small draft model or with n-gram lookup. |
 | Experts in system RAM | Mixture of Experts models only. See [Mixture of Experts models](#mixture-of-experts-models). |
 | Expert GPU cache | Mixture of Experts models only. See [Mixture of Experts models](#mixture-of-experts-models). |
 
-For **Strata** on AMD, choose the KV cache on the model. Stacks inherit that choice. Inkling supports automatic, `fp16` and `fp8`. Qwen4 defaults to `int8`. Choose `fp16` for 16-bit keys and values, `k8v4` for 8-bit keys and 4-bit values, or `q4_0` for 4-bit keys and values. Lower precision can free memory at the cost of accuracy. It does not raise the configured context size.
+For **Strata** on AMD, choose the KV cache on the model. Stacks inherit that choice. Inkling supports automatic, `fp16` and `fp8`. NemoChonk defaults to BF16 and offers `int8`. Qwen4 defaults to `int8` and also offers `fp16`, `k8v4` (8-bit keys and 4-bit values) and `q4_0` (4-bit keys and values). Lower precision can free memory at the cost of accuracy. It does not raise the configured context size.
 
 Changing the cache format makes stacks that use the model unavailable until you [measure the model again](#measure-a-models-memory). The measurement stops running models. Sibyl restores stacks that fit when the measurement finishes. Qwen4 also needs a new measurement after the move from the old engine.
 
@@ -353,7 +353,11 @@ On the AMD variant, the Strata engine runs the `.strata` packs of `strata-engine
 
 On AMD, choose `Compact` (35.53 GiB) or `Ultra` (47.22 GiB) from [the Strata repository](https://huggingface.co/strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata). Start with Compact for less traffic between RAM and the GPU. The download includes the tokenizer and vision companion. The optional DMTP5 drafter is not enabled.
 
-The HIP engine runs one request at a time on one GPU. **Span does not pool the cards**: it selects GPU 0. Pin the model to choose another GPU. Experts that do not fit use system RAM or disk. The engine manages its own KV precision. Context defaults to 32,768 tokens; an explicit size must be between 4,096 and 1,048,576. Measure at the settings you intend to use before adding it to a stack.
+The HIP engine uses one GPU. **Span does not pool the cards**: it selects GPU 0. Pin the model to choose another GPU. Experts that do not fit use system RAM or disk. Context defaults to 32,768 tokens per request; an explicit size must be between 4,096 and 1,048,576.
+
+For two active chats, set **Parallel requests** to `2`. Sibyl's patched engine alternates tokens between chats and lets a running chat advance between chunks of a new prompt. It shares the weights, not the context. A third request waits. Don't assume twice the throughput.
+
+Each slot reserves a full cache. Choose `int8` under **Strata KV cache** to reduce key and value storage; the attention index stays at BF16. Two INT8 slots still use more memory than one BF16 slot and can displace experts from the GPU. Measure again after an image update or a change to context, slot count, GPU, vision or cache format before using a stack.
 
 ## Qwen4-35B-A3B
 

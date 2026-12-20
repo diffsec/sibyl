@@ -574,7 +574,7 @@ func (m Model) MaxSlots() int {
 	case m.Engine == EngineEdge0 || m.Part():
 		return 0
 	case m.Engine == EngineStrata && m.Family == StrataNemoChonk:
-		return 1
+		return 2
 	case m.Engine == EngineStrata && m.Family == StrataQwen4:
 		return 8
 	default:
@@ -586,9 +586,6 @@ func (m Model) MaxSlots() int {
 func (m Model) SlotHint() string {
 	if m.MaxSlots() == 0 {
 		return "Parallel requests are not configurable."
-	}
-	if m.Engine == EngineStrata && m.Family == StrataNemoChonk {
-		return "1 slot only. Context is per request."
 	}
 	if m.Engine == EngineStrata {
 		return fmt.Sprintf("1–%d slots. Strata defaults to 1. Context is per request.", m.MaxSlots())

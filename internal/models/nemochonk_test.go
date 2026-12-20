@@ -52,13 +52,13 @@ func TestNemoChonkContextAndSlots(t *testing.T) {
 			t.Errorf("restricted another engine: %v", err)
 		}
 	}
-	for _, slots := range []int{-1, 0, 1, 2, MaxParallel} {
-		if err := m.CheckSlots(slots); (err != nil) != (slots < 0 || slots > 1) {
+	for _, slots := range []int{-1, 0, 1, 2, 3, MaxParallel} {
+		if err := m.CheckSlots(slots); (err != nil) != (slots < 0 || slots > 2) {
 			t.Errorf("slots %d: %v", slots, err)
 		}
 	}
-	if m.Slots(0) != 1 || m.MaxSlots() != 1 {
-		t.Fatal("NCX must run one slot by default and at most one slot")
+	if m.Slots(0) != 1 || m.MaxSlots() != 2 {
+		t.Fatal("NCX must default to one slot and support an opt-in second slot")
 	}
 }
 

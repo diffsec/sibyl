@@ -112,7 +112,7 @@ func TestStrataKVFamilies(t *testing.T) {
 	}{
 		{"qwen4", Model{Engine: EngineStrata, Family: StrataQwen4}, []string{"int8", "fp16", "k8v4", "q4_0"}},
 		{"inkling", Model{Engine: EngineStrata, Family: StrataInkling}, []string{"fp16", "fp8"}},
-		{"nemochonk", Model{Engine: EngineStrata, Family: StrataNemoChonk}, nil},
+		{"nemochonk", Model{Engine: EngineStrata, Family: StrataNemoChonk}, []string{"int8"}},
 		{"unknown family", Model{Engine: EngineStrata, Family: "unknown"}, nil},
 		{"llama.cpp", Model{Family: StrataQwen4}, nil},
 		{"edge0", Model{Engine: EngineEdge0}, nil},
@@ -121,7 +121,7 @@ func TestStrataKVFamilies(t *testing.T) {
 			if got := tc.model.StrataKVTypes(); !slices.Equal(got, tc.types) {
 				t.Fatalf("cache formats = %v, want %v", got, tc.types)
 			}
-			for _, kv := range []string{"", "int8", "fp16", "fp8", "k8v4", "q4_0", "f16", "unknown"} {
+			for _, kv := range []string{"", "int8", "bf16", "fp16", "fp8", "k8v4", "q4_0", "f16", "unknown"} {
 				wantErr := kv != "" && !slices.Contains(tc.types, kv)
 				if err := tc.model.CheckStrataKV(kv); (err != nil) != wantErr {
 					t.Errorf("cache %q: err = %v, wantErr %v", kv, err, wantErr)

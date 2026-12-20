@@ -1,0 +1,284 @@
+"""Run against a patched release with STRATA_TERMINAL=/path/to/terminal.
+
+Real HTTP server and StrataEngine, with a deterministic native-protocol subprocess.
+No GPU/model downloads; the fixture refuses GEN and unimplemented batch extensions.
+"""
+from __future__ import annotations
+
+import base64
+import concurrent.futures
+import io
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+
+TERMINAL = Path(os.environ.get("STRATA_TERMINAL", "/opt/strata/terminal"))
+sys.path[:0] = [str(TERMINAL), str(TERMINAL / "tools")]
+from serve import nemochonk_kind, server
+from serve.test_nemochonk_serve_e2e import Harness, get_json, post_error, post_json
+
+
+NATIVE = r'''import json, pathlib, queue, sys, threading, time
+args = sys.argv[1:]
+def arg(key): return args[args.index(key) + 1]
+assert arg('--slots') == '2', args
+scripts = json.loads(pathlib.Path(arg('--script')).read_text())
+record = pathlib.Path(arg('--record'))
+release = record.parent / 'release'
+admit_release = record.parent / 'admit-release'
+commands, stopping = queue.Queue(), threading.Event()
+def reader():
+    for line in sys.stdin:
+        if line.strip() == 'STOP': stopping.set()
+        else: commands.put(line.strip())
+    commands.put('QUIT')
+threading.Thread(target=reader, daemon=True).start()
+def log(event, **data):
+    with record.open('a') as out: out.write(json.dumps(dict(event=event, **data)) + '\n')
+def emit(text): print(text, flush=True)
+kv = arg('--kv-type') if '--kv-type' in args else 'bf16'
+emit(f'INFO engine=ncx-serve-0 arch=nemochonk backend=hip batch_slots=2 slot_read=1 kv={kv} images=1')
+emit('READY 4096 stop')
+active, held, serial = {}, {}, 0
+while True:
+    try: line = commands.get(timeout=.01)
+    except queue.Empty: line = ''
+    if line == 'QUIT': break
+    if line.startswith('BSTOP '):
+        slot = int(line.split()[1])
+        log('BSTOP', slot=slot)
+        if slot in active:
+            state = active.pop(slot)
+            held[slot] = state['prompt'] + state['out'][:-1]
+            emit(f"BDONE {slot} {len(state['out'])} cancel 7 hits=3 lookups=4")
+    elif line:
+        f = line.split()
+        log('command', head=f[:-1], prompt=f[-1])
+        if f[0] != 'BGEN':
+            emit('ERR unsupported native command ' + f[0]); continue
+        slot, limit = int(f[1]), int(f[2])
+        prompt = [int(t) for t in f[-1].split(',')]
+        keys = f[3:-1]
+        if any(k.split('=')[0] not in ('temperature','top_p','top_k','min_p','seed','image') for k in keys):
+            emit('ERR unsupported native sampling key'); continue
+        for key in keys:
+            if key.startswith('image='):
+                path = key[6:].replace('%20', ' ').replace('%25', '%')
+                if not pathlib.Path(path).is_file(): raise RuntimeError('image file vanished before admission')
+                log('image', path=path)
+        if 1000 + ord('!') in prompt:
+            emit('ERR invalid prompt'); continue
+        stopping.clear()
+        log('admitting', slot=slot)
+        while '--stall-admission' in args and not admit_release.exists() and not stopping.is_set():
+            emit(f'PP 1 {len(prompt)} 1 1'); time.sleep(.01)
+        cache = held.get(slot, [])
+        reused = 0
+        for a, b in zip(cache, prompt[:-1]):
+            if a != b: break
+            reused += 1
+        emit(f"DONE 0 {len(prompt)} 5 0 {'stopped' if stopping.is_set() else 'length'} 0 0 {reused} 2 3")
+        if stopping.is_set():
+            emit(f'BADM {slot} 0'); log('aborted', slot=slot); continue
+        assert slot not in active
+        active[slot] = dict(prompt=prompt, out=[], tokens=list(scripts[serial % len(scripts)])[:limit])
+        serial += 1
+        emit(f'BADM {slot} 1')
+        log('admitted', slot=slot, reused=reused, active=sorted(active))
+    if release.exists():
+        for slot in list(active):
+            state = active[slot]
+            token = state['tokens'].pop(0)
+            state['out'].append(token)
+            emit(f'BT {slot} {token}')
+            if not state['tokens'] or token == 2:
+                held[slot] = state['prompt'] + state['out'][:-1]
+                finish = 'stop' if token == 2 else 'length'
+                emit(f"BDONE {slot} {len(state['out'])} {finish} 7 hits=3 lookups=4")
+                log('done', slot=slot)
+                del active[slot]
+'''
+
+
+def events(h):
+    if not h.record_path.exists():
+        return []
+    return [json.loads(line) for line in h.record_path.read_text().splitlines()]
+
+
+def until(predicate, seconds=4):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        result = predicate()
+        if result:
+            return result
+        time.sleep(.01)
+    raise AssertionError("native protocol fixture did not reach expected state")
+
+
+def harness(root, *, extra=None, scripts=None):
+    h = Harness(root, scripts or ['[THINK]Plan.[/THINK]Answer.</s>', 'Second.</s>'],
+                cfg_extra={"parallel": 2, "backend": "hip"}, extra_args=extra,
+                env={"STRATA_PARALLEL_SOLO": "1", "STRATA_COALESCE_PREFILL": "2"})
+    h.exe.write_text('#!' + sys.executable + '\n' + NATIVE)
+    h.exe.chmod(0o755)
+    return h
+
+
+class NativeSlots(unittest.TestCase):
+    def test_http_overlapping_reasoning_sampling_metrics_and_cache(self):
+        with tempfile.TemporaryDirectory() as td:
+            h = harness(Path(td), extra=['--kv-type', 'int8'])
+            with h, concurrent.futures.ThreadPoolExecutor(2) as pool:
+                self.addCleanup(h.proc.stdout.close)
+                def request(text, **extra):
+                    return post_json(h.base + '/v1/chat/completions', {
+                        'messages': [{'role': 'user', 'content': text}], 'max_tokens': 128, **extra})
+                first = pool.submit(request, 'first', temperature=.2, top_p=.5, top_k=7, min_p=.02, seed=9)
+                until(lambda: any(e['event'] == 'admitted' for e in events(h)))
+                second = pool.submit(request, 'second')
+                until(lambda: any(e.get('active') == [0, 1] for e in events(h)))
+                metrics = get_json(h.base + '/metrics')
+                self.assertEqual(metrics['engine']['batch_slots'], 2)
+                self.assertEqual(metrics['engine']['kv'], 'int8')
+                self.assertIs(metrics['engine']['images'], True)
+                self.assertEqual(metrics['engine']['max_context'], 4096)
+                self.assertEqual(len([s for s in metrics['live']['slots'] if s['state'] == 'decoding']), 2)
+                self.assertFalse(first.done())
+                (Path(td) / 'release').touch()
+                one, two = first.result(5), second.result(5)
+                self.assertEqual(one['choices'][0]['message']['content'], 'Answer.')
+                self.assertEqual(one['choices'][0]['message']['reasoning_content'], 'Plan.')
+                self.assertEqual(two['choices'][0]['message']['content'], 'Second.')
+                commands = [e for e in events(h) if e['event'] == 'command']
+                self.assertTrue(all(e['head'][0] == 'BGEN' for e in commands))
+                self.assertEqual(commands[0]['head'][3:], ['temperature=0.2', 'top_p=0.5', 'top_k=7', 'min_p=0.02', 'seed=9'])
+                request('first', temperature=0)
+                admitted = [e for e in events(h) if e['event'] == 'admitted']
+                self.assertEqual(admitted[-1]['slot'], admitted[0]['slot'])
+                self.assertGreater(admitted[-1]['reused'], 0)
+                code, error = post_error(h.base + '/v1/chat/completions', {
+                    'messages': [{'role': 'user', 'content': 'x'}],
+                    'prediction': {'type': 'content', 'content': 'predicted'}, 'temperature': 0})
+                self.assertEqual(code, 400)
+                self.assertIn('prediction', str(error))
+
+    def test_http_image_path_survives_admission_and_bad_request_recovers(self):
+        from PIL import Image
+        image = io.BytesIO()
+        Image.new('RGB', (28, 28), 'red').save(image, format='PNG')
+        url = 'data:image/png;base64,' + base64.b64encode(image.getvalue()).decode()
+        with tempfile.TemporaryDirectory(prefix='ncx images ') as td:
+            h = harness(Path(td), scripts=['Picture.</s>'])
+            (Path(td) / 'release').touch()
+            with h:
+                self.addCleanup(h.proc.stdout.close)
+                result = post_json(h.base + '/v1/chat/completions', {'messages': [{'role': 'user', 'content': [
+                    {'type': 'text', 'text': 'Describe'}, {'type': 'image_url', 'image_url': {'url': url}}]}]})
+                self.assertEqual(result['choices'][0]['message']['content'], 'Picture.')
+                self.assertTrue(any(e['event'] == 'image' for e in events(h)))
+                code, _ = post_error(h.base + '/v1/chat/completions', {'messages': [{'role': 'user', 'content': '!'}]})
+                self.assertEqual(code, 400)
+                result = post_json(h.base + '/v1/chat/completions', {'messages': [{'role': 'user', 'content': 'recover'}]})
+                self.assertEqual(result['choices'][0]['message']['content'], 'Picture.')
+
+    def direct(self, h):
+        cfg = json.loads(h.cfg_path.read_text())
+        return server.StrataEngine(str(h.exe), ['--serve', *cfg['args'], '--slots', '2'])
+
+    def test_cancel_during_admission_drains_done_and_badm(self):
+        with tempfile.TemporaryDirectory() as td:
+            h = harness(Path(td), extra=['--stall-admission'])
+            engine = self.direct(h)
+            cancel = threading.Event()
+            try:
+                with concurrent.futures.ThreadPoolExecutor(1) as pool:
+                    work = pool.submit(lambda: list(engine.generate([1001, 1002], 10, {}, cancel)))
+                    until(lambda: any(e['event'] == 'admitting' for e in events(h)))
+                    cancel.set()
+                    self.assertEqual([t for t in work.result(3) if t is not None], [])
+                self.assertEqual(engine.slot_busy, [False, False])
+                (Path(td) / 'admit-release').touch()
+                (Path(td) / 'release').touch()
+                self.assertTrue(list(engine.generate([1003, 1004], 10, {}, threading.Event())))
+            finally:
+                engine.close()
+
+    def test_cancel_idle_slot_does_not_stop_sibling_and_metrics_are_own(self):
+        with tempfile.TemporaryDirectory() as td:
+            h = harness(Path(td))
+            engine = self.direct(h)
+            cancel = threading.Event()
+            try:
+                with concurrent.futures.ThreadPoolExecutor(2) as pool:
+                    def run(prompt, event):
+                        tokens = list(engine.generate(prompt, 128, {}, event))
+                        return tokens, dict(engine.last)
+                    first = pool.submit(run, [1001, 1002], cancel)
+                    until(lambda: any(e['event'] == 'admitted' for e in events(h)))
+                    second = pool.submit(run, [1003, 1004], threading.Event())
+                    until(lambda: any(e.get('active') == [0, 1] for e in events(h)))
+                    cancel.set()
+                    tokens, stats = first.result(2)
+                    self.assertFalse(tokens)
+                    self.assertEqual(stats['finish'], 'cancel')
+                    self.assertEqual(stats['generated'], 0)
+                    self.assertFalse(second.done())
+                    (Path(td) / 'release').touch()
+                    tokens, stats = second.result(4)
+                    self.assertTrue(tokens)
+                    self.assertEqual(stats['generated'], len(tokens))
+                    self.assertEqual(stats['hits'], 5)
+                    self.assertEqual(stats['lookups'], 7)
+                    self.assertEqual(stats['prompt_read'], 2)
+                    self.assertEqual(stats['prompt_ms'], 5)
+                    self.assertEqual(stats['decode_ms'], 7)
+            finally:
+                engine.close()
+
+    def test_native_silence_timeout_ends_stuck_slot(self):
+        with tempfile.TemporaryDirectory() as td:
+            h = harness(Path(td))
+            engine = self.direct(h)
+            engine.silence_s = .05
+            try:
+                with mock.patch.object(server, 'PP_CHUNK_MAX', 1):
+                    with self.assertRaises(server.EngineSilent):
+                        list(engine.generate([1001, 1002], 10, {}, threading.Event()))
+                self.assertFalse(engine.alive())
+            finally:
+                engine.close()
+
+    def test_native_config_limits(self):
+        cfg = {'arch': 'nemochonk', 'backend': 'hip', 'args': ['--model', 'native.strata'], 'parallel': 2}
+        with mock.patch.object(nemochonk_kind, 'memory_args', side_effect=lambda args, *a: args):
+            self.assertEqual(nemochonk_kind.engine_args(cfg)[-2:], ['--slots', '2'])
+            with self.assertRaisesRegex(ValueError, '1 or 2'):
+                nemochonk_kind.engine_args({**cfg, 'parallel': 3})
+            self.assertNotIn('--slots', nemochonk_kind.engine_args({**cfg, 'parallel': 1}))
+
+    def test_idle_time_is_not_charged_to_new_admission(self):
+        with tempfile.TemporaryDirectory() as td:
+            h = harness(Path(td), extra=['--stall-admission'])
+            engine = self.direct(h)
+            engine.silence_s = .05
+            cancel = threading.Event()
+            try:
+                engine.protocol_at = time.monotonic() - 1000
+                with concurrent.futures.ThreadPoolExecutor(1) as pool, mock.patch.object(server, 'PP_CHUNK_MAX', 1):
+                    work = pool.submit(lambda: list(engine.generate([1001, 1002], 10, {}, cancel)))
+                    until(lambda: any(e['event'] == 'admitting' for e in events(h)))
+                    cancel.set()
+                    self.assertEqual([t for t in work.result(3) if t is not None], [])
+            finally:
+                engine.close()
+
+
+if __name__ == '__main__':
+    unittest.main()

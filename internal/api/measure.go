@@ -34,7 +34,7 @@ type Measurement struct {
 	Measured time.Time `json:"measured"`
 	Parallel int       `json:"parallel,omitempty"`
 	// StrataKV is the measured native cache format. Empty is automatic for
-	// Inkling, but unrecorded for Qwen4, whose default is now int8.
+	// Inkling, but unrecorded for engines with an explicit default.
 	StrataKV string `json:"strata_kv,omitempty"`
 	// Qwen4 fills spare VRAM with experts. Keep the observed peak intact
 	// and record the part that can shrink when companions load first.
@@ -115,8 +115,13 @@ func strataKVFormat(m models.Model, st models.Settings) string {
 	if m.Engine != models.EngineStrata {
 		return ""
 	}
-	if st.StrataKV == "" && m.Family == models.StrataQwen4 {
-		return "int8"
+	if st.StrataKV == "" {
+		switch m.Family {
+		case models.StrataQwen4:
+			return "int8"
+		case models.StrataNemoChonk:
+			return "bf16"
+		}
 	}
 	return st.StrataKV
 }
@@ -267,7 +272,7 @@ func (s *Server) runMeasure(m models.Model, contexts []int) MeasureJob {
 			break
 		}
 		res.Bytes = append(res.Bytes, used)
-		if m.Engine == models.EngineStrata && m.Family == models.StrataQwen4 {
+		if singleCardCache(m) {
 			merr = s.measureExperts(m, orig, &res)
 		}
 	}
@@ -339,7 +344,7 @@ func (s *Server) measureExperts(m models.Model, st models.Settings, res *Measure
 	defer cancel()
 	raw, err := s.llamaSwapDo(ctx, http.MethodGet, "/upstream/"+url.PathEscape(m.ID)+"/metrics")
 	if err != nil {
-		return fmt.Errorf("read Strata expert cache: %w", err)
+		return fmt.Errorf("read Strata engine metrics: %w", err)
 	}
 	var metrics struct {
 		Engine struct {
@@ -354,8 +359,15 @@ func (s *Server) measureExperts(m models.Model, st models.Settings, res *Measure
 		return fmt.Errorf("read Strata metrics: %w", err)
 	}
 	e := metrics.Engine
-	if e.Context != res.Contexts[0] || max(1, e.Slots) != m.Slots(st.Parallel) || e.KV != res.StrataKV || e.Images != m.VisionEnabled(st) {
+	if e.Slots == 0 {
+		e.Slots = 1 // INFO batch_slots=0 is the native single-request mode.
+	}
+	if e.Context != res.Contexts[0] || e.Slots != m.Slots(st.Parallel) || e.KV != res.StrataKV || e.Images != m.VisionEnabled(st) {
 		return fmt.Errorf("%s: running Strata context, slots, KV or vision differ from the measurement settings", m.ID)
+	}
+	if m.Family == models.StrataNemoChonk {
+		res.Vision = e.Images
+		return nil // NCX reports no expert-cache bytes; reserve its full peak.
 	}
 	if e.Cache <= 0 || e.Cache >= slices.Max(res.Bytes[0])>>20 {
 		return fmt.Errorf("%s: missing or inconsistent Strata expert cache size", m.ID)

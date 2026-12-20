@@ -160,7 +160,7 @@ The result is `/var/lib/sibyl/config/measurements/<id>.json`, not `models.yaml`,
 
 The numbers above show the shape only. They are not measured values. `bytes[i][g]` is the VRAM on detected GPU `g` at `contexts[i]`, and `bytes_per_token` is the growth over all GPUs. Other processes that use a GPU during the measurement, such as ComfyUI, add to the figure.
 
-After an image update the fit uses the old figure with a warning until the owner measures again. A Strata stack needs a measurement for its model's KV cache format. For Qwen4, set the model to the stack's context, slots, GPU and vision settings before measuring. Older measurements without an expert cache size cannot establish a safe fit.
+After an image update most models can use the old figure with a warning. NemoChonk needs a new measurement on the current image. A Strata stack needs a measurement for its model's KV cache format. For Qwen4 and NemoChonk, set the model to the stack's context, slots, GPU and vision settings before measuring. Qwen4 also needs a measurement that includes the expert cache size.
 
 The measurement stops the models that llama-swap runs, like the benchmark. The TUI (`m`) and the console (Measure memory) start it, and the console says so on the Models page. One measurement or drafter test runs at a time.
 

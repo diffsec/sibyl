@@ -135,7 +135,7 @@ RUN set -eu; \
     tar -xzf q4.tgz -C /out/opt/strata/q4-lite; \
     tar -xzf nemochonk.tgz -C /out/opt/strata/nemochonk; \
     tar -xzf src.tgz -C /out/opt/strata --strip-components=1 --wildcards \
-        '*/terminal' '*/engine/third_party/strata-gguf-py'; \
+        '*/terminal' '*/engine/third_party/strata-gguf-py' '*/LICENSE'; \
     mkdir -p /out/opt/strata/components/shapes/q4_lite/engine; \
     ln -s ../../../../q4-lite /out/opt/strata/components/shapes/q4_lite/engine/hip; \
     test -x /out/opt/strata/inkling/strata-inkling; \
@@ -144,9 +144,30 @@ RUN set -eu; \
     test -x /out/opt/strata/nemochonk/strata-nemochonk; \
     test -f /out/opt/strata/terminal/serve/server.py
 
-COPY strata-ncx-vision.patch /dl/
+COPY strata-ncx-vision.patch strata-ncx-server.patch /dl/
 RUN apt-get update && apt-get install -y --no-install-recommends patch \
-    && patch --batch --fuzz=0 -p1 -d /out/opt/strata < /dl/strata-ncx-vision.patch
+    && patch --batch --fuzz=0 -p1 -d /out/opt/strata < /dl/strata-ncx-vision.patch \
+    && patch --batch --fuzz=0 -p1 -d /out/opt/strata < /dl/strata-ncx-server.patch
+
+# Build the pack runtime (ncx, not the GGUF target) against the same source
+# as the server. Keep the release's isolated HIP libraries and kernel tables.
+FROM docker.io/rocm/dev-ubuntu-24.04:7.2.4-complete@sha256:92f309c51b52cef8762867848f1529dee821624f23cd5df38455e819538f762f AS ncx-build
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends build-essential cmake ninja-build patch \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY --from=strata-dl /dl/src.tgz /tmp/src.tgz
+RUN tar -xzf /tmp/src.tgz --strip-components=1 --wildcards '*/engine'
+COPY strata-ncx-engine.patch /tmp/
+# Host translation units include HIP's BF16 types and need Clang builtins too.
+RUN patch --batch --fuzz=0 -p1 < /tmp/strata-ncx-engine.patch \
+    && HIP_PATH="$(hipconfig -R)" cmake -G Ninja -S engine/src/nemochonk/hip -B build \
+       -DCMAKE_BUILD_TYPE=Release -DNC_HIP_ARCH='gfx1100;gfx1101;gfx1102' \
+       -DCMAKE_CXX_COMPILER="$(hipconfig -l)/clang++" \
+       -DCMAKE_HIP_COMPILER="$(hipconfig -l)/clang++" -DCMAKE_PREFIX_PATH=/opt/rocm \
+       -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_INSTALL_RPATH='$ORIGIN' \
+    && cmake --build build --target ncx -j2
 
 # The Vulkan build of llama-server. It builds on the same Ubuntu release as
 # the final stage, so that it links against the final stage's libraries.
@@ -214,6 +235,8 @@ COPY edge0-launch.py /opt/edge0/launch.py
 # The Strata engines, their server, and the server's Python packages at the
 # versions that the project pins.
 COPY --from=strata-dl /out/ /
+COPY --from=ncx-build /src/build/strata-nemochonk /opt/strata/nemochonk/strata-nemochonk
+RUN LD_LIBRARY_PATH=/opt/strata/nemochonk /opt/strata/nemochonk/strata-nemochonk --version
 RUN python3 -m venv /opt/strata/venv \
     && /opt/strata/venv/bin/pip install --no-cache-dir -r /opt/strata/terminal/requirements.txt \
     && STRATA_COMPONENTS_DIR=/opt/strata/components /opt/strata/venv/bin/python -I -c \
@@ -227,6 +250,8 @@ RUN python3 -m venv /opt/strata/venv \
         assert f.engine_has('hip_linux_kv_grow'); assert all((setup.ROOT / p).is_file() for p in f.MAIN_TOOLS.values())" \
     && LD_LIBRARY_PATH=/opt/strata/inkling /opt/strata/inkling/strata-inkling --help \
        | grep -q -- '--vision-reader auto|gpu|cpu.*--kv auto|fp16|fp8'
+RUN --mount=type=bind,source=tests,target=/tmp/ncx-tests \
+    PYTHONDONTWRITEBYTECODE=1 /opt/strata/venv/bin/python /tmp/ncx-tests/test_strata_ncx_slots.py
 COPY strata-launch.py /opt/strata/launch.py
 COPY config.yaml /app/config/config.yaml
 COPY check-libs.sh /usr/local/bin/check-libs.sh

@@ -131,7 +131,7 @@ func TestNemoChonkStack(t *testing.T) {
 	write(t, filepath.Join(f.paths.Models, id, "NemoChonk-Nano-95B-A7B-Compact.strata"), "pack")
 	write(t, filepath.Join(f.paths.Models, id, "tokenizer", "tokenizer.json"), "{}")
 	f.do(t, "PUT", "/hardware", `{"backend":"hip","gpus":[0,1],"layout":"span"}`, true)
-	for _, body := range []string{`{"parallel":2}`, `{"ctx_size":1048577}`, `{"ctx_size":4095}`, `{"strata_kv":"int8"}`} {
+	for _, body := range []string{`{"parallel":3}`, `{"ctx_size":1048577}`, `{"ctx_size":4095}`, `{"strata_kv":"bf16"}`, `{"strata_kv":"fp16"}`} {
 		if code, out := f.putBytes(t, "/models/"+id, []byte(body)); code != http.StatusUnprocessableEntity {
 			t.Fatalf("invalid settings %s: %d %s", body, code, out)
 		}
@@ -144,18 +144,29 @@ func TestNemoChonkStack(t *testing.T) {
 		t.Fatalf("measurement contexts: %v", got)
 	}
 	for _, tc := range []struct {
-		ctx    int
-		peaks  []int64
-		vision bool
-		want   int
+		ctx      int
+		peaks    []int64
+		vision   bool
+		parallel int
+		kv       string
+		stale    bool
+		want     int
 	}{
-		{32768, []int64{0, 22 << 30}, false, http.StatusUnprocessableEntity},
-		{131072, []int64{22 << 30, 65536}, false, http.StatusUnprocessableEntity},
-		{131072, []int64{0, 22 << 30}, true, http.StatusUnprocessableEntity},
-		{131072, []int64{0, 24 << 30}, false, http.StatusUnprocessableEntity},
-		{131072, []int64{65536, 22 << 30}, false, http.StatusOK},
+		{32768, []int64{0, 22 << 30}, false, 0, "bf16", false, http.StatusUnprocessableEntity},
+		{131072, []int64{22 << 30, 65536}, false, 0, "bf16", false, http.StatusUnprocessableEntity},
+		{131072, []int64{0, 22 << 30}, true, 0, "bf16", false, http.StatusUnprocessableEntity},
+		{131072, []int64{0, 24 << 30}, false, 0, "bf16", false, http.StatusUnprocessableEntity},
+		{131072, []int64{0, 22 << 30}, false, 2, "bf16", false, http.StatusUnprocessableEntity},
+		{131072, []int64{0, 22 << 30}, false, 0, "int8", false, http.StatusUnprocessableEntity},
+		{131072, []int64{0, 22 << 30}, false, 0, "", false, http.StatusUnprocessableEntity},
+		{131072, []int64{0, 22 << 30}, false, 0, "bf16", true, http.StatusUnprocessableEntity},
+		{131072, []int64{65536, 22 << 30}, false, 0, "bf16", false, http.StatusOK},
 	} {
-		raw, err := json.Marshal(Measurement{Model: id, ImageTag: f.server.ImageTag, Vision: tc.vision,
+		tag := f.server.ImageTag
+		if tc.stale {
+			tag = "old-image"
+		}
+		raw, err := json.Marshal(Measurement{Model: id, ImageTag: tag, Vision: tc.vision, Parallel: tc.parallel, StrataKV: tc.kv,
 			Contexts: []int{tc.ctx}, Bytes: [][]int64{tc.peaks}})
 		if err != nil {
 			t.Fatal(err)
@@ -171,6 +182,32 @@ func TestNemoChonkStack(t *testing.T) {
 		fits[0].GPUs[0].Chat != 0 || fits[0].GPUs[1].Chat != 22<<30 {
 		t.Fatalf("stack did not reserve the peak on one GPU: %s", raw)
 	}
+	// A stack override must match the measured native slot count, not just
+	// the standalone model's inherited default.
+	if code, out := f.putBytes(t, "/stacks/nano", []byte(`{"chat":"`+id+`","parallel":2}`)); code != http.StatusUnprocessableEntity {
+		t.Fatalf("reused a one-slot peak for two slots: %d %s", code, out)
+	}
+	if code, out := f.putBytes(t, "/models/"+id, []byte(`{"ctx_size":131072,"layout":"gpu:1","parallel":2,"strata_kv":"int8"}`)); code != http.StatusOK {
+		t.Fatalf("opt-in model settings: %d %s", code, out)
+	}
+	raw, err := json.Marshal(Measurement{Model: id, ImageTag: f.server.ImageTag, Parallel: 2, StrataKV: "int8",
+		Contexts: []int{131072}, Bytes: [][]int64{{65536, 22 << 30}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, f.paths.measureFile(id), string(raw))
+	for _, slots := range []int{0, 1, 2, 3} {
+		body := `{"chat":"` + id + `","parallel":` + strconv.Itoa(slots) + `}`
+		code, out := f.putBytes(t, "/stacks/nano", []byte(body))
+		want := http.StatusOK
+		if slots == 1 || slots == 3 {
+			want = http.StatusUnprocessableEntity
+		}
+		if code != want {
+			t.Fatalf("stack override %d: %d %s", slots, code, out)
+		}
+	}
+	checkSlotCommands(t, f, map[string]string{id: "--parallel 2 --kv int8", "nano.chat": "--parallel 2 --kv int8"})
 }
 
 func TestNemoChonkReservesCardBeforeVoices(t *testing.T) {
@@ -186,7 +223,11 @@ func TestNemoChonkReservesCardBeforeVoices(t *testing.T) {
 	st := stacks.Stack{Chat: "nano", Speech: []stacks.Voice{{Name: "default", Model: "vox"}, {Name: "expressive", Model: "box"}}}
 	settings := map[string]models.Settings{"nano": {Layout: "gpu:0", CtxSize: 262144}}
 	for id, peak := range map[string][]int64{"nano": {22 * gib, 65536}, "vox": {0, 7 * gib}, "box": {0, 3 * gib}} {
-		raw, err := json.Marshal(Measurement{Model: id, ImageTag: f.server.ImageTag, Contexts: []int{262144}, Bytes: [][]int64{peak}})
+		kv := ""
+		if id == "nano" {
+			kv = "bf16"
+		}
+		raw, err := json.Marshal(Measurement{Model: id, ImageTag: f.server.ImageTag, StrataKV: kv, Contexts: []int{262144}, Bytes: [][]int64{peak}})
 		if err != nil {
 			t.Fatal(err)
 		}
