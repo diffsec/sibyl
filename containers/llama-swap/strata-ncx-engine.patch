@@ -327,7 +327,16 @@ Remove together with the server patch when upstream NCX supports both options.
      e.prof = std::getenv("NCX_PROF") != nullptr;
 --- a/engine/src/nemochonk/ncx/ncx_serve.inc
 +++ b/engine/src/nemochonk/ncx/ncx_serve.inc
-@@ -116,45 +116,73 @@
+@@ -9,6 +9,8 @@
+ //         PP <done> <total> <ms> <tok/s>
+ //         T <id>              one per generated token
+ //         DONE <gen> <prompt_tokens> <pp_ms> <tg_ms> <finish> <mtp_acc> <mtp_drafted> <reused> <expert_hits> <expert_lookups>
++//   BGEN admits after validation and checkpoint selection (DONE/BADM).
++//   BPP <slot> <new tokens read>, BT and BDONE then belong to that slot.
+ //
+ // Prefix reuse. The attention KV (DSA k/v/indexer keys) is positional and append-only, so a prefix of length L is reused by
+ // setting pos = L. The recurrent GDP state (conv tails + SSM, ~28 MiB for all 32 layers) cannot be rolled back, so the engine keeps
+@@ -116,45 +118,76 @@
          bool eof = false;
          // STOP cancels the GEN it follows: stop_for = number of GEN lines queued when the STOP arrived (a later GEN has a higher number and is not cancelled)
          std::atomic<uint64_t> stop_for{0};
@@ -390,11 +399,14 @@ Remove together with the server patch when upstream NCX supports both options.
 +        std::vector<int> live;
 +        uint64_t clock = 0, seq = 0;
 +        uint64_t hits = 0, misses = 0;
-+        bool cur_img = false;
++        bool cur_img = false, reading = false;
++        std::vector<uint16_t> image;
++        size_t image_next = 0;
++        int reused;
 +        int next, limit, generated, top_k;
 +        float temp, top_p, min_p;
 +        std::mt19937_64 rng;
-+        double started;
++        double started, read_ms;
 +    } slots[2];
      e.reset();
      std::vector<float> row(VOCAB);
@@ -417,40 +429,78 @@ Remove together with the server patch when upstream NCX supports both options.
          if (!prefix_cache || cur_img || e.pos < 16 || live.size() < (size_t)e.pos) return;
          for (auto& c : cks) if (c.toks.size() == (size_t)e.pos && ncx_lcp(c.toks, live, c.toks.size()) == c.toks.size()) { c.used = ++clock; return; }
          if ((int)cks.size() >= max_ckpts) {
-@@ -168,22 +196,80 @@
+@@ -168,22 +201,116 @@
          c.used = ++clock;
          cks.push_back(std::move(c));
      };
-+    // Advance at most one token, including during another slot's prefill.
-+    // Only admission uses the untagged control channel. Cancellation is
-+    // generation-scoped so a late BSTOP cannot kill the next occupant.
++    // A lone reader uses full chunks. Two readers rotate; with a decoder,
++    // trade some prefill efficiency for shorter gaps in the token stream.
++    // The budgets bound work per turn, not wall time on a given GPU.
++    constexpr int shared_chunk = 1024, mixed_chunk = 512, decode_burst = 8;
 +    auto step = [&](int b) {
 +        Slot& s = slots[b];
 +        if (!s.seq) return;
 +        e.select_slot(b);
-+        const char* finish = "cancel";
-+        if (q.cancel[b].load() < s.seq) {
++        const Slot& peer = slots[1 - b];
++        auto cancelled = [&]() { return q.cancel[b].load() >= s.seq; };
++        auto finish = [&](const char* reason) {
++            const double elapsed = (now_s() - s.started) * 1000.;
++            if (s.reading) {
++                s.live.resize((size_t)e.pos);  // never advertise an unprocessed suffix
++                s.read_ms = elapsed;
++            } else if (s.generated) checkpoint(s);
++            s.seq = 0;
++            std::printf("BDONE %d %d %s %.2f read=%.2f hits=%llu lookups=%llu\n", b, s.generated, reason,
++                        elapsed - s.read_ms, s.read_ms, (unsigned long long)s.hits, (unsigned long long)(s.hits + s.misses));
++            std::fflush(stdout);
++        };
++        auto forward = [&](const int* ids, int count) {
++            const uint64_t h = e.tier.hits, m = e.tier.misses;
++            e.forward(ids, count);
++            s.hits += e.tier.hits - h;
++            s.misses += e.tier.misses - m;
++        };
++        if (s.reading) {
++            if (cancelled()) return finish("cancel");
++            const int n = (int)s.live.size();
++            const int budget = !peer.seq ? tmax : std::min(tmax, peer.reading ? shared_chunk : mixed_chunk);
++            const int count = std::min({budget, n - e.pos, 4096 - e.pos % 4096});
++            if (s.cur_img) {
++                e.img_active = true;
++                e.img_emb.swap(s.image);
++                e.img_count = e.img_emb.size() / H;
++                e.img_next = s.image_next;
++            }
++            forward(s.live.data() + e.pos, count);
++            if (s.cur_img) {
++                e.img_active = false;
++                e.img_emb.swap(s.image);
++                s.image_next = e.img_next;
++            }
++            if (e.pos == n || e.pos % 4096 == 0) checkpoint(s);
++            std::printf("BPP %d %d\n", b, e.pos - s.reused);
++            std::fflush(stdout);
++            if (cancelled()) return finish("cancel");
++            if (e.pos < n) return;
++            if (!s.limit) return finish("length");
++            e.logits(count - 1, 1);
++            s.next = pick_token(s);  // sample before yielding shared logits
++            s.read_ms = (now_s() - s.started) * 1000.;
++            s.reading = false;
++        }
++        const int burst = peer.seq && peer.reading ? decode_burst : 1;
++        for (int i = 0; i < burst; ++i) {
++            if (cancelled()) return finish("cancel");
 +            std::printf("BT %d %d\n", b, s.next);
 +            std::fflush(stdout);
 +            ++s.generated;
-+            if (s.next == 2) finish = "stop";
-+            else if (s.generated >= s.limit || e.pos + 1 >= e.max_ctx) finish = "length";
-+            else {
-+                const uint64_t h = e.tier.hits, m = e.tier.misses;
-+                e.forward(&s.next, 1);
-+                s.hits += e.tier.hits - h;
-+                s.misses += e.tier.misses - m;
-+                s.live.push_back(s.next);
-+                e.logits(0, 1);
-+                s.next = pick_token(s);
-+                return;
-+            }
++            if (s.next == 2) return finish("stop");
++            if (s.generated >= s.limit || e.pos + 1 >= e.max_ctx) return finish("length");
++            forward(&s.next, 1);
++            s.live.push_back(s.next);
++            e.logits(0, 1);
++            s.next = pick_token(s);
 +        }
-+        checkpoint(s);
-+        s.seq = 0;
-+        std::printf("BDONE %d %d %s %.2f hits=%llu lookups=%llu\n", b, s.generated, finish, (now_s() - s.started) * 1000.,
-+                    (unsigned long long)s.hits, (unsigned long long)(s.hits + s.misses));
-+        std::fflush(stdout);
 +    };
  
      uint64_t gen_seq = 0;
@@ -461,12 +511,11 @@ Remove together with the server patch when upstream NCX supports both options.
 -            q.cv.wait(lk, [&]() { return !q.cmds.empty() || q.eof; });
 -            if (q.cmds.empty()) break;
 -            line = q.cmds.front();
-+            if (slots[0].seq || slots[1].seq) {
++            if (q.cmds.empty() && (slots[0].seq || slots[1].seq)) {
 +                lk.unlock();
 +                step(0);
 +                step(1);
-+                lk.lock();
-+                if (q.cmds.empty()) continue;
++                continue;
 +            } else {
 +                q.cv.wait(lk, [&]() { return !q.cmds.empty() || q.eof; });
 +                if (q.cmds.empty()) break;
@@ -484,7 +533,6 @@ Remove together with the server patch when upstream NCX supports both options.
          const uint64_t gen_no = ++gen_seq;
          auto stop_req = [&]() { return q.stop_for.load() >= gen_no; };
 -        std::istringstream iss(line.substr(4));
-+        uint64_t other_hits = 0, other_misses = 0;
 +        const int b = batch ? line[5] - '0' : 0;
 +        Slot& s = slots[b];
 +        if (s.seq) { std::printf("ERR BGEN: slot busy\n"); std::fflush(stdout); continue; }
@@ -503,49 +551,70 @@ Remove together with the server patch when upstream NCX supports both options.
          int max_new = 128;
          std::string mn;
          if (!(iss >> mn)) { std::printf("ERR invalid_max_new\n"); std::fflush(stdout); continue; }
-@@ -298,7 +384,7 @@
+@@ -291,6 +418,36 @@
+             e.mtp.mpos = 0;
+             live.clear();
+             cks.clear();
++        }
++        s.temp = temp;
++        s.top_p = top_p;
++        s.min_p = min_p;
++        s.top_k = top_k;
++        s.rng = std::move(rng);
++        if (batch) {
++            if (stop_req()) {
++                std::printf("DONE 0 %zu 0 0 cancel 0 0 %d 0 0\nBADM %d 0\n", ids.size(), reused, b);
++                std::fflush(stdout);
++                continue;
++            }
++            live = std::move(ids);
++            s.seq = gen_no;
++            s.limit = max_new;
++            s.generated = 0;
++            s.hits = s.misses = 0;
++            s.reused = reused;
++            s.reading = true;
++            s.started = t0;
++            if (has_img) {
++                s.image = std::move(e.img_emb);
++                s.image_next = 0;
++                e.img_active = false;
++            }
++            // Release the control channel now. Only BSTOP for this slot's
++            // generation can interrupt the read after BADM.
++            std::printf("DONE 0 %zu 0 0 length 0 0 %d 0 0\nBADM %d 1\n", live.size(), reused, b);
++            std::fflush(stdout);
++            continue;
+         }
+         live.insert(live.end(), ids.begin() + reused, ids.end());
+         // ---- prefill ----
+@@ -298,7 +455,7 @@
          int o = reused;
          bool stopped = false;
          double last_pp = t0;
 -        const int ppc = (mtp_live || has_img) ? tmax : e.pp_begin(n - o, tmax);  // sp-pp-pool: big prefill chunk on the row scratch borrowed from the cold hot slots (restored by the first decode step)
-+        const int ppc = (batch || mtp_live || has_img) ? tmax : e.pp_begin(n - o, tmax);
++        const int ppc = (mtp_live || has_img) ? tmax : e.pp_begin(n - o, tmax);
          while (o < n) {
              int T = std::min(ppc, n - o);
              const int to4k = 4096 - (o % 4096);
-@@ -322,28 +408,54 @@
-                 last_pp = nw;
+@@ -323,6 +480,7 @@
              }
              if (stop_req()) { stopped = true; break; }
--        }
-+            if (batch && o < n && slots[1 - b].seq) {
-+                e.img_active = false;
-+                const uint64_t h = e.tier.hits, m = e.tier.misses;
-+                step(1 - b);
-+                other_hits += e.tier.hits - h;
-+                other_misses += e.tier.misses - m;
-+                e.select_slot(b);
-+                e.img_active = has_img;
-+            }
-+        }
+         }
 +        e.img_active = false;
          const double pp_ms = (now_s() - t0) * 1000.0;
          if (stopped) {
              live.resize((size_t)o);
-             prune();
--            std::printf("DONE 0 %d %.2f 0.00 stopped 0 0 %d 0 0\n", n, pp_ms, reused);
-+            std::printf("DONE 0 %d %.2f 0.00 %s 0 0 %d 0 0\n", n, pp_ms, batch ? "cancel" : "stopped", reused);
-+            if (batch) std::printf("BADM %d 0\n", b);
-             std::fflush(stdout);
+@@ -332,18 +490,15 @@
              continue;
          }
          add_ckpt();  // end of prompt
-+        const auto hits = (unsigned long long)(e.tier.hits - h0 - other_hits);
-+        const auto lookups = hits + (e.tier.misses - m0 - other_misses);
++        const auto hits = (unsigned long long)(e.tier.hits - h0);
++        const auto lookups = hits + (e.tier.misses - m0);
          if (max_new == 0) {
 -            std::printf("DONE 0 %d %.2f 0.00 length 0 0 %d %llu %llu\n", n, pp_ms, reused, (unsigned long long)(e.tier.hits - h0),
 -                        (unsigned long long)(e.tier.hits - h0 + e.tier.misses - m0));
 +            std::printf("DONE 0 %d %.2f 0.00 length 0 0 %d %llu %llu\n", n, pp_ms, reused, hits, lookups);
-+            if (batch) std::printf("BADM %d 0\n", b);
              std::fflush(stdout);
              continue;
          }
@@ -555,24 +624,7 @@ Remove together with the server patch when upstream NCX supports both options.
 -            CK(cudaMemcpy(row.data(), e.d_logits, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost));
 -            return ncx_sample(row, temp, top_p, min_p, top_k, rng);
 -        };
-+        s.temp = temp;
-+        s.top_p = top_p;
-+        s.min_p = min_p;
-+        s.top_k = top_k;
-+        s.rng = std::move(rng);
 +        auto pick = [&]() { return pick_token(s); };
-+        if (batch) {
-+            s.seq = gen_no;
-+            s.limit = max_new;
-+            s.generated = 0;
-+            s.hits = s.misses = 0;
-+            s.next = pick();
-+            s.started = now_s();
-+            // Admission is complete; there is no untagged admission token.
-+            std::printf("DONE 0 %d %.2f 0.00 length 0 0 %d %llu %llu\nBADM %d 1\n", n, pp_ms, reused, hits, lookups, b);
-+            std::fflush(stdout);
-+            continue;
-+        }
          int next = pick();
          int gen_cnt = 0;
          const char* finish = "length";
