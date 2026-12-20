@@ -1,9 +1,13 @@
 package models
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"go.yaml.in/yaml/v3"
 )
 
 func touch(t *testing.T, path string, size int) {
@@ -125,6 +129,7 @@ func TestSettingsRoundTrip(t *testing.T) {
 	in := map[string]Settings{
 		"a":      {Layout: "gpu:0", CtxSize: 8192, Args: []string{"--temp=0.7"}},
 		"strata": {StrataKV: "k8v4", KVCache: KVCache{TypeK: "q8_0"}},
+		"ncx":    {StrataPrefill: 4096},
 	}
 	if err := SaveSettings(path, in); err != nil {
 		t.Fatal(err)
@@ -139,11 +144,14 @@ func TestSettingsRoundTrip(t *testing.T) {
 	if out["a"].StrataKV != "" || out["strata"].StrataKV != "k8v4" || out["strata"].KVCache.TypeK != "q8_0" {
 		t.Errorf("separate cache settings round trip = %+v", out)
 	}
+	if out["a"].StrataPrefill != 0 || out["ncx"].StrataPrefill != 4096 {
+		t.Errorf("prefill settings round trip = %+v", out)
+	}
 }
 
 func TestLoadSettingsMovesBatchArgs(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "models.yaml")
-	body := "a:\n  args: [--batch-size=4096, -ub, \"1024\", --mlock]\nb:\n  batch: 2048\n  args: [-b, \"512\"]\n"
+	body := "a:\n  strata_prefill: 2048\n  args: [--batch-size=4096, -ub, \"1024\", --mlock]\nb:\n  batch: 2048\n  args: [-b, \"512\"]\n"
 	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -151,11 +159,41 @@ func TestLoadSettingsMovesBatchArgs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if a := got["a"]; a.Batch != 4096 || a.UBatch != 1024 || len(a.Args) != 1 || a.Args[0] != "--mlock" {
+	if a := got["a"]; a.StrataPrefill != 2048 || a.Batch != 4096 || a.UBatch != 1024 || len(a.Args) != 1 || a.Args[0] != "--mlock" {
 		t.Errorf("a %+v", a)
 	}
 	if b := got["b"]; b.Batch != 2048 || len(b.Args) != 0 {
 		t.Errorf("b keeps its typed batch: %+v", b)
+	}
+}
+
+func TestStrataPrefillSerialization(t *testing.T) {
+	for _, codec := range []struct {
+		name      string
+		marshal   func(any) ([]byte, error)
+		unmarshal func([]byte, any) error
+	}{
+		{"json", json.Marshal, json.Unmarshal},
+		{"yaml", yaml.Marshal, yaml.Unmarshal},
+	} {
+		t.Run(codec.name, func(t *testing.T) {
+			for _, size := range []int{0, 2048, 4096} {
+				data, err := codec.marshal(Settings{StrataPrefill: size})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if strings.Contains(string(data), "strata_prefill") != (size != 0) {
+					t.Errorf("prefill %d: unexpected field presence in %s", size, data)
+				}
+				var out Settings
+				if err := codec.unmarshal(data, &out); err != nil {
+					t.Fatal(err)
+				}
+				if out.StrataPrefill != size {
+					t.Errorf("prefill %d: round trip = %d", size, out.StrataPrefill)
+				}
+			}
+		})
 	}
 }
 

@@ -2,6 +2,7 @@ package llamaswap
 
 import (
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -345,6 +346,83 @@ func TestNemoChonkPlacement(t *testing.T) {
 			}
 		} else if _, ok := cfg.Models[m.ID]; ok {
 			t.Errorf("unsupported NCX settings generated a model: %+v", st)
+		}
+	}
+}
+
+func TestGenerateStrataPrefill(t *testing.T) {
+	for _, tc := range []struct {
+		name, engine, family string
+		supported            bool
+	}{
+		{"nemochonk", models.EngineStrata, models.StrataNemoChonk, true},
+		{"qwen4", models.EngineStrata, models.StrataQwen4, false},
+		{"inkling", models.EngineStrata, models.StrataInkling, false},
+		{"unknown", models.EngineStrata, "unknown", false},
+		{"gguf", "", models.StrataNemoChonk, false},
+		{"edge0", models.EngineEdge0, models.StrataNemoChonk, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := models.Model{ID: tc.name, Path: tc.name + "/model", Engine: tc.engine, Family: tc.family}
+			for _, size := range []int{2048, 4096, -1, 1024, 2049, 8192} {
+				st := models.Settings{Layout: "gpu:0", StrataPrefill: size}
+				plans := []StackPlan{{Name: "stack", Members: []StackMember{{Entry: "stack.chat", Model: m.ID, Settings: st}}}}
+				cfg, issues := GenerateStacks(twoGPUs(hardware.LayoutPin), []models.Model{m}, map[string]models.Settings{m.ID: st}, plans)
+				valid := tc.supported && (size == 2048 || size == 4096)
+				for _, id := range []string{m.ID, "stack.chat"} {
+					entry, ok := cfg.Models[id]
+					if ok != valid {
+						t.Errorf("prefill %d: %s presence = %v, issues = %+v", size, id, ok, issues)
+					}
+					if valid && !strings.HasSuffix(entry.Cmd, " --prefill "+strconv.Itoa(size)) {
+						t.Errorf("prefill %d: %s command = %q", size, id, entry.Cmd)
+					}
+				}
+				if valid {
+					if len(issues) != 0 {
+						t.Errorf("prefill %d: issues = %+v", size, issues)
+					}
+				} else {
+					for _, id := range []string{m.ID, "stack.chat"} {
+						found := false
+						for _, issue := range issues {
+							if issue.ID == id && issue.Skipped && strings.Contains(issue.Reason, "strata_prefill") {
+								found = true
+							}
+						}
+						if !found {
+							t.Errorf("prefill %d: missing rejection for %s: %+v", size, id, issues)
+						}
+					}
+					if cfg.Routing != nil {
+						t.Errorf("prefill %d: rejected stack remains routable", size)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestGenerateStackStrataPrefill(t *testing.T) {
+	m := models.Model{ID: "nano", Path: "nano/NemoChonk-Nano-95B-A7B-Compact.strata", Engine: models.EngineStrata, Family: models.StrataNemoChonk}
+	for _, sizes := range [][2]int{{0, 2048}, {2048, 4096}, {4096, 0}} {
+		st := models.Settings{Layout: "gpu:0", StrataPrefill: sizes[0]}
+		stack := st
+		stack.StrataPrefill = sizes[1]
+		cfg, issues := GenerateStacks(twoGPUs(hardware.LayoutPin), []models.Model{m}, map[string]models.Settings{m.ID: st},
+			[]StackPlan{{Name: "stack", Members: []StackMember{{Entry: "stack.chat", Model: m.ID, Settings: stack}}}})
+		if len(issues) != 0 {
+			t.Fatalf("prefill %v: issues = %+v", sizes, issues)
+		}
+		for id, size := range map[string]int{m.ID: sizes[0], "stack.chat": sizes[1]} {
+			cmd := cfg.Models[id].Cmd
+			if size == 0 {
+				if cmd == "" || strings.Contains(cmd, "--prefill") {
+					t.Errorf("%s: automatic prefill command = %q", id, cmd)
+				}
+			} else if !strings.HasSuffix(cmd, " --prefill "+strconv.Itoa(size)) {
+				t.Errorf("%s: prefill %d command = %q", id, size, cmd)
+			}
 		}
 	}
 }

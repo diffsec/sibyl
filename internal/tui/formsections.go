@@ -47,7 +47,7 @@ var engineSections = []settingsSection{
 func visibleSections(m client.Model, list []client.Model) []settingsSection {
 	if m.Engine == models.EngineStrata {
 		return []settingsSection{
-			{"Model", []string{"Layout", "Parallel", "CtxSize", "Hidden", "Vision", "StrataKV"}},
+			{"Model", []string{"Layout", "Parallel", "CtxSize", "Hidden", "Vision", "StrataKV", "StrataPrefill"}},
 			{"Sampling defaults", []string{"Preset", "Temperature", "TopK", "TopP", "MinP", "RepeatPenalty", "PresencePenalty"}},
 		}
 	}

@@ -226,6 +226,10 @@ func build(hw hardware.Config, m models.Model, s models.Settings, byID map[strin
 		b.issues = append(b.issues, Issue{ID: m.ID, Reason: err.Error(), Skipped: true})
 		return b, false
 	}
+	if err := m.CheckStrataPrefill(s.StrataPrefill); err != nil {
+		b.issues = append(b.issues, Issue{ID: m.ID, Reason: err.Error(), Skipped: true})
+		return b, false
+	}
 	loadsProjector := m.VisionEnabled(s) || m.Voice()
 	if strings.ContainsAny(m.Path, " \t\r\n\"'\\") || (loadsProjector && strings.ContainsAny(m.VisionPath, " \t\r\n\"'\\")) {
 		b.issues = append(b.issues, Issue{ID: m.ID, Reason: "file path contains spaces, quotes or backslashes", Skipped: true})
@@ -496,6 +500,9 @@ func strataCommand(m models.Model, s models.Settings, p placement, selected int)
 	}
 	if s.StrataKV != "" {
 		args = append(args, "--kv", s.StrataKV)
+	}
+	if s.StrataPrefill != 0 {
+		args = append(args, "--prefill", strconv.Itoa(s.StrataPrefill))
 	}
 	args = append(args, s.Sampling.Flags()...)
 	if m.VisionEnabled(s) {

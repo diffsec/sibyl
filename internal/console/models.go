@@ -89,7 +89,15 @@ func benchText(b *client.Benchmark) string {
 // fitText describes the configured concurrency and context for one model.
 func fitText(m *client.Model) string {
 	if m.Engine == models.EngineStrata {
-		return fmt.Sprintf("parallel requests %d · %d tokens per request", m.Slots(m.Settings.Parallel), models.StrataContext(m.Settings.CtxSize))
+		s := fmt.Sprintf("parallel requests %d · %d tokens per request", m.Slots(m.Settings.Parallel), models.StrataContext(m.Settings.CtxSize))
+		if m.Family == models.StrataNemoChonk {
+			chunk := "Automatic"
+			if m.Settings.StrataPrefill != 0 {
+				chunk = strconv.Itoa(m.Settings.StrataPrefill)
+			}
+			s += " · Prefill chunk " + chunk
+		}
+		return s
 	}
 	f := m.Fit
 	if f == nil {
@@ -253,6 +261,7 @@ func (c *Console) modelForm(w http.ResponseWriter, r *http.Request, id string, p
 		"VisionMemory":  gib(m.VisionWeights(models.Settings{})),
 		"EngineContext": engineCtx, "EngineNote": engineNote,
 		"StrataKVTypes": m.StrataKVTypes(), "StrataKVHelp": modelform.StrataKVHelp(m.Model), "StrataKVDefault": modelform.StrataKVDefault(m.Model),
+		"StrataPrefill": m.Engine == models.EngineStrata && m.Family == models.StrataNemoChonk, "StrataPrefillHelp": modelform.StrataPrefillHelp,
 	} {
 		data[k] = v
 	}
@@ -277,7 +286,7 @@ func formFromPost(r *http.Request) modelform.Form {
 		RepeatPenalty: sampling.RepeatPenalty, PresencePenalty: sampling.PresencePenalty,
 		SpecTypes: r.PostForm["spectypes"], DraftModel: v("draftmodel"), DraftMax: v("draftmax"), DraftMin: v("draftmin"),
 		NgramModMin: v("ngrammodmin"), NgramModMax: v("ngrammodmax"), KVTypeK: v("kvtypek"), KVTypeV: v("kvtypev"),
-		StrataKV:  v("stratakv"),
+		StrataKV: v("stratakv"), StrataPrefill: v("strataprefill"),
 		MoELayers: v("moelayers"), MoECacheMiB: v("moecachemib"), Fit: v("fit"), Preset: sampling.Preset, Args: v("args"),
 		ReasoningVar: v("reasoningvar"), Reasoning: v("reasoning"),
 		Adapters: r.PostForm["adapters"], AdapterScales: adapterScales(r, r.PostForm["adapters"]),

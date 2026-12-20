@@ -524,6 +524,8 @@ func TestStrataModel(t *testing.T) {
 		{"PUT", "/models/" + id, `{"strata_kv":"fp8"}`},
 		{"PUT", "/models/" + id, `{"strata_kv":"unknown"}`},
 		{"PUT", "/models/chat-14b", `{"strata_kv":"int8"}`},
+		{"PUT", "/models/" + id, `{"strata_prefill":2048}`},
+		{"PUT", "/models/chat-14b", `{"strata_prefill":4096}`},
 		{"POST", "/models/" + id + "/benchmark", ""},
 		{"POST", "/models/" + id + "/optimize", `{"profile":"single"}`},
 	} {
@@ -573,6 +575,7 @@ func TestEdge0Model(t *testing.T) {
 		{"PUT", "/models/" + id, `{"parallel":1}`},
 		{"PUT", "/models/" + id, `{"backend":"vulkan"}`},
 		{"PUT", "/models/" + id, `{"strata_kv":"fp16"}`},
+		{"PUT", "/models/" + id, `{"strata_prefill":2048}`},
 		{"POST", "/models/" + id + "/benchmark", ""},
 		{"POST", "/models/" + id + "/optimize", `{"profile":"single"}`},
 	} {

@@ -61,3 +61,71 @@ func TestStrataKVFormEdits(t *testing.T) {
 		})
 	}
 }
+
+func TestStrataPrefillFormEdits(t *testing.T) {
+	for _, tc := range []struct {
+		engine, family string
+	}{
+		{models.EngineStrata, models.StrataNemoChonk},
+		{models.EngineStrata, models.StrataQwen4},
+		{models.EngineStrata, models.StrataInkling},
+		{models.EngineEdge0, models.StrataNemoChonk},
+		{"", models.StrataNemoChonk},
+	} {
+		t.Run(tc.engine+"/"+tc.family, func(t *testing.T) {
+			ncx := tc.engine == models.EngineStrata && tc.family == models.StrataNemoChonk
+			m := client.Model{Model: models.Model{ID: "chat", Engine: tc.engine, Family: tc.family}}
+			if ncx {
+				m.Settings = models.Settings{StrataPrefill: 4096, StrataKV: "int8", Parallel: 2, CtxSize: 32768}
+			}
+			v := newModelsView(nil)
+			v.list = []client.Model{m}
+			run(v, v.editForm(m), 0)
+			v.update(tea.WindowSizeMsg{Width: 160, Height: 100})
+			view := ansi.Strip(v.render(160))
+			if !ncx {
+				if strings.Contains(view, "Prefill chunk") || strings.Contains(ansi.Strip(v.details(m)), "Prefill chunk") {
+					t.Fatal("unsupported model exposes prefill chunks")
+				}
+				return
+			}
+			for _, text := range []string{"Prefill chunk", "Automatic", "2048", "4096", "throughput", "cached experts", "measure the model again"} {
+				if !strings.Contains(view, text) {
+					t.Fatalf("missing %q: %s", text, view)
+				}
+			}
+			// Traverse the actual form to the selector after Strata KV.
+			for range 5 {
+				run(v, v.update(tea.KeyPressMsg{Code: tea.KeyTab}), 0)
+			}
+			for _, step := range []struct {
+				key  rune
+				size int
+			}{{tea.KeyLeft, 2048}, {tea.KeyLeft, 0}, {tea.KeyRight, 2048}, {tea.KeyRight, 4096}, {tea.KeyLeft, 2048}, {tea.KeyLeft, 0}} {
+				run(v, v.update(tea.KeyPressMsg{Code: step.key}), 0)
+				s, err := v.fields.Settings()
+				if err != nil || s.StrataPrefill != step.size || s.StrataKV != "int8" || s.Parallel != 2 || s.CtxSize != 32768 {
+					t.Fatalf("selection %d lost settings: %+v, %v", step.size, s, err)
+				}
+			}
+			if !strings.Contains(ansi.Strip(v.render(160)), "Model •") {
+				t.Fatal("prefill change has no dirty marker")
+			}
+			if !strings.Contains(summary(m.Settings), "Prefill chunk 4096") || strings.Contains(summary(models.Settings{}), "Prefill chunk") {
+				t.Fatal("summary does not distinguish explicit and automatic chunks")
+			}
+			if !strings.Contains(ansi.Strip(v.details(m)), "Prefill chunk  4096") {
+				t.Fatal("details omit the configured chunk")
+			}
+			m.Settings.StrataPrefill = 0
+			if !strings.Contains(ansi.Strip(v.details(m)), "Prefill chunk  Automatic") {
+				t.Fatal("details omit the automatic chunk")
+			}
+			v.form = nil
+			run(v, v.update(modelSaved{id: m.ID, err: errors.New("prefill rejected")}), 0)
+			if v.form == nil || v.fields.StrataPrefill != "" || v.fields.StrataKV != "int8" {
+				t.Fatal("API validation failure discarded prefill edits")
+			}
+		})
+	}
+}

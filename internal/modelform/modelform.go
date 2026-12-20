@@ -42,6 +42,7 @@ type Form struct {
 	KVTypeK         string
 	KVTypeV         string
 	StrataKV        string // empty = the Strata family default
+	StrataPrefill   string // empty = the NemoChonk native default
 	MoELayers       string // empty, "all", or a number of layers
 	MoECacheMiB     string
 	Fit             string // quality (or empty) or context
@@ -105,6 +106,9 @@ func FromSettings(s models.Settings) Form {
 	}
 	if s.CtxSize > 0 {
 		f.CtxSize = strconv.Itoa(s.CtxSize)
+	}
+	if s.StrataPrefill != 0 {
+		f.StrataPrefill = strconv.Itoa(s.StrataPrefill)
 	}
 	if s.Reasoning != nil {
 		f.Reasoning = s.Reasoning.Var + "=" + s.Reasoning.Value
@@ -234,6 +238,11 @@ func (f Form) Settings() (models.Settings, error) {
 	} else if n != nil {
 		s.Parallel = *n
 	}
+	if n, e := ParseInt("prefill chunk", f.StrataPrefill); e != nil {
+		return s, e
+	} else if n != nil {
+		s.StrataPrefill = *n
+	}
 	if n, e := ParseInt("batch size", f.Batch); e != nil {
 		return s, e
 	} else if n != nil {
@@ -342,6 +351,9 @@ func StrataKVHelp(m models.Model) string {
 	}
 	return "Empty uses Strata's recommended int8 cache. fp16 keeps full cache precision and uses more GPU memory; k8v4 uses 8-bit keys and 4-bit values, and q4_0 uses 4-bit keys and values. Lower precision saves cache memory but can reduce answer quality." + stacks
 }
+
+// StrataPrefillHelp explains NemoChonk's native prompt chunk tradeoff.
+const StrataPrefillHelp = "Automatic uses the native engine default. Larger chunks can improve prompt throughput but use more GPU memory, leaving less room for cached experts. Compare 2048 and 4096 on your workload. Changing the chunk disables stacks with existing memory measurements until you measure the model again; stacks inherit the model's choice."
 
 // NumberCheck is a form validator for optional numbers.
 func NumberCheck(whole bool) func(string) error {

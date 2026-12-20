@@ -311,6 +311,11 @@ func (v *modelsView) engineForm(m client.Model, layouts []huh.Option[string]) te
 		fields = append(fields, huh.NewSelect[string]().Title("Strata KV cache").Inline(true).
 			Options(choices...).Value(&f.StrataKV).Description(modelform.StrataKVHelp(m.Model)))
 	}
+	if m.Engine == models.EngineStrata && m.Family == models.StrataNemoChonk {
+		fields = append(fields, huh.NewSelect[string]().Title("Prefill chunk").Inline(true).Options(
+			huh.NewOption("Automatic", ""), huh.NewOption("2048", "2048"), huh.NewOption("4096", "4096"),
+		).Value(&f.StrataPrefill).Description(modelform.StrataPrefillHelp))
+	}
 	groups := []*huh.Group{modelGroup(m, f, fields...)}
 	if m.Engine == models.EngineStrata {
 		groups = append(groups, modelSamplingGroup(m, f))
@@ -664,6 +669,9 @@ func summary(s models.Settings) string {
 	if s.StrataKV != "" {
 		parts = append(parts, "Strata KV "+s.StrataKV)
 	}
+	if s.StrataPrefill != 0 {
+		parts = append(parts, "Prefill chunk "+strconv.Itoa(s.StrataPrefill))
+	}
 	if r := s.Reasoning; r != nil {
 		parts = append(parts, r.Var+" "+r.Value)
 	}
@@ -790,6 +798,13 @@ func (v *modelsView) details(m client.Model) string {
 			cache = modelform.StrataKVDefault(m.Model)
 		}
 		fmt.Fprintf(&b, "Strata KV cache  %s\n", cache)
+	}
+	if m.Engine == models.EngineStrata && m.Family == models.StrataNemoChonk {
+		chunk := "Automatic"
+		if m.Settings.StrataPrefill != 0 {
+			chunk = strconv.Itoa(m.Settings.StrataPrefill)
+		}
+		fmt.Fprintf(&b, "Prefill chunk  %s\n", chunk)
 	}
 	if f := m.Fit; f != nil {
 		ctx := fmt.Sprintf("%s tokens", thousands(f.Ctx))

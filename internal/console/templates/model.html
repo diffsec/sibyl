@@ -23,6 +23,14 @@
   </select></label>
   <p class="muted" id="strata-kv-help">{{.StrataKVHelp}}</p>
   {{end}}
+  {{if .StrataPrefill}}
+  <label>Prefill chunk <select name="strataprefill" aria-describedby="strata-prefill-help">
+    <option value=""{{if eq $f.StrataPrefill ""}} selected{{end}}>Automatic</option>
+    <option value="2048"{{if eq $f.StrataPrefill "2048"}} selected{{end}}>2048</option>
+    <option value="4096"{{if eq $f.StrataPrefill "4096"}} selected{{end}}>4096</option>
+  </select></label>
+  <p class="muted" id="strata-prefill-help">{{.StrataPrefillHelp}}</p>
+  {{end}}
   {{template "vision" .}}
   <label class="check"><input type="checkbox" name="hidden"{{if $f.Hidden}} checked{{end}}> Hide from the model list</label>
 </section>
