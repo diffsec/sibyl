@@ -137,6 +137,14 @@ def harness(root, *, extra=None, scripts=None):
     return h
 
 
+def picture(width=28):
+    from PIL import Image
+    image = io.BytesIO()
+    Image.new('RGB', (width, 28), 'red').save(image, format='PNG')
+    url = 'data:image/png;base64,' + base64.b64encode(image.getvalue()).decode()
+    return {'type': 'image_url', 'image_url': {'url': url}}
+
+
 class NativeSlots(unittest.TestCase):
     def test_http_overlapping_reasoning_sampling_metrics_and_cache(self):
         with tempfile.TemporaryDirectory() as td:
@@ -181,23 +189,51 @@ class NativeSlots(unittest.TestCase):
                 self.assertIn('prediction', str(error))
 
     def test_http_image_path_survives_admission_and_bad_request_recovers(self):
-        from PIL import Image
-        image = io.BytesIO()
-        Image.new('RGB', (28, 28), 'red').save(image, format='PNG')
-        url = 'data:image/png;base64,' + base64.b64encode(image.getvalue()).decode()
+        image = picture()
         with tempfile.TemporaryDirectory(prefix='ncx images ') as td:
             h = harness(Path(td), scripts=['Picture.</s>'])
             (Path(td) / 'release').touch()
             with h:
                 self.addCleanup(h.proc.stdout.close)
                 result = post_json(h.base + '/v1/chat/completions', {'messages': [{'role': 'user', 'content': [
-                    {'type': 'text', 'text': 'Describe'}, {'type': 'image_url', 'image_url': {'url': url}}]}]})
+                    {'type': 'text', 'text': 'Describe'}, image]}]})
                 self.assertEqual(result['choices'][0]['message']['content'], 'Picture.')
                 self.assertTrue(any(e['event'] == 'image' for e in events(h)))
                 code, _ = post_error(h.base + '/v1/chat/completions', {'messages': [{'role': 'user', 'content': '!'}]})
                 self.assertEqual(code, 400)
                 result = post_json(h.base + '/v1/chat/completions', {'messages': [{'role': 'user', 'content': 'recover'}]})
                 self.assertEqual(result['choices'][0]['message']['content'], 'Picture.')
+
+    def test_browser_screenshots_keep_their_tool_role_and_image_order(self):
+        with tempfile.TemporaryDirectory() as td:
+            h = harness(Path(td), scripts=['Picture.</s>'])
+            (Path(td) / 'release').touch()
+            with h:
+                self.addCleanup(h.proc.stdout.close)
+                parts = [{'type': 'text', 'text': 'literal [IMG] before'}, picture(56),
+                         {'type': 'text', 'text': 'after'}]
+                messages = [
+                    {'role': 'user', 'content': 'Inspect'},
+                    {'role': 'assistant', 'content': '', 'tool_calls': [
+                        {'type': 'function', 'id': 'shot', 'function': {'name': 'browser_exec', 'arguments': '{}'}}]},
+                    {'role': 'tool', 'tool_call_id': 'shot', 'content': parts},
+                ]
+                for followup in (False, True):
+                    if followup:
+                        messages[0]['content'] = [picture(), {'type': 'text', 'text': 'Inspect'}]
+                        parts.extend([picture(84), {'type': 'text', 'text': 'end'}])
+                        messages.extend([{'role': 'assistant', 'content': 'Picture.'},
+                                         {'role': 'user', 'content': 'Compare'}])
+                    post_json(h.base + '/v1/chat/completions', {'messages': messages})
+                    command = [e for e in events(h) if e['event'] == 'command'][-1]
+                    ids = list(map(int, command['prompt'].split(',')))
+                    self.assertEqual([i for i in ids if i in (10, 13)],
+                                     [10, 13, 10, 10, 13, 10, 10, 10, 13] if followup else [10, 10, 13])
+                    prompt = h.tok.decode(ids)
+                    screen = h.tok.decode([10, 10, 13])
+                    extra = h.tok.decode([10, 10, 10, 13]) + 'end' if followup else ''
+                    self.assertIn(f'[TOOL_RESULTS]literal [IMG] before{screen}after{extra}[/TOOL_RESULTS]', prompt)
+                    self.assertNotIn('data:image/', prompt)
 
     def direct(self, h):
         cfg = json.loads(h.cfg_path.read_text())

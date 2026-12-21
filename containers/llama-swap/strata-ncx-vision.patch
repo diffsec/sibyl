@@ -1,6 +1,35 @@
-Strata v0.2.35 renders one [IMG] per picture but NCX consumes one per
-merged patch plus a row separator. Remove when upstream expands these
-before checking the context. See ncx_vision_img.cpp and ncx_vision.cu.
+Strata v0.2.35 serializes tool screenshots as JSON. Render their image
+markers in place in the pinned template, without changing the pack or
+the source list used to fetch the images. NCX consumes one marker per
+merged patch plus a row separator. See ncx_vision_img.cpp and ncx_vision.cu.
+
+--- a/terminal/serve/nemochonk_dialect.py
++++ b/terminal/serve/nemochonk_dialect.py
+@@ -441,13 +441,22 @@
+ JSON_OBJECT_SCHEMA = {"anyOf": [{"type": "object"}, {"type": "array"}]}
+ 
+ 
++_TOOL_PARTS = """{%- for part in msg["content"] -%}
++    {%- if part["type"] == "image" -%}
++        {{- "[IMG]" -}}
++    {%- elif part["type"] == "text" -%}
++        {{- part["text"] -}}
++    {%- endif -%}
++{%- endfor -%}"""
++
++
+ def pinned_template(source: str) -> str | None:
+-    """The pack's template with the one block that writes `[MODEL_SETTINGS]` taking a ready `model_settings` text (so a response schema can go in), or None when `source` is not the pinned
+-    template (then nothing is changed).  With no `model_settings` the template renders exactly as before."""
++    """Extend the pinned pack's settings and tool-result blocks only."""
+     import hashlib
+     text = str(source or "").replace("\r\n", "\n")
+     if hashlib.sha256(text.encode("utf-8")).hexdigest() != PINNED_TEMPLATE_SHA256 or text.count(_SETTINGS_OLD) != 1:
+         return None
++    text = text.replace('{{- msg["content"] | tojson -}}', _TOOL_PARTS)
+     return text.replace(_SETTINGS_OLD, _SETTINGS_NEW)
+ 
+ 
 
 --- a/terminal/serve/nemochonk_kind.py
 +++ b/terminal/serve/nemochonk_kind.py
