@@ -398,7 +398,27 @@ image inputs. Apply after strata-ncx-vision.patch.
              engine["nemochonk"] = nemochonk_kind.stats_view(getattr(self.engine, "info", None), getattr(self.engine, "last", None), getattr(self.engine, "stat", None), self.totals)
          if getattr(self.vision, "cpu_note", None):         # the card had no room for the picture reader: the Terminal says so in its summary
              engine["vision_note"] = self.vision.cpu_note
-@@ -6167,6 +6294,9 @@
+@@ -5970,10 +6097,18 @@
+             ("strata:requests_total", "counter", "Requests finished", t["requests"]),
+             ("strata:drafts_offered_total", "counter", "Speculative draft tokens offered", t["drafts_offered"]),
+             ("strata:drafts_accepted_total", "counter", "Speculative draft tokens accepted", t["drafts_accepted"]),
+-            ("strata:tool_calls_unread_total", "counter", "<tool_call> blocks returned as text (an undeclared name or a form the template does not use)",
++            ("strata:tool_calls_unread_total", "counter", "Tool call blocks or groups rejected by the parser",
+              t.get("tool_calls_unread", 0)),
+             ("strata:tool_markup_retries_total", "counter", "Replies that ended in tool-call markup that is no call and were written again once (STRATA_TOOL_MARKUP_RETRY)",
+              t.get("tool_markup_retries", 0)),
++            ("strata:tool_native_calls_total", "counter", "Validated native NemoChonk calls released",
++             t.get("tool_native_calls", 0)),
++            ("strata:tool_literal_markup_total", "counter", "NemoChonk replies withheld for literal tool syntax",
++             t.get("tool_literal_markup", 0)),
++            ("strata:tool_validation_failures_total", "counter", "NemoChonk native attempts failing parsing or validation",
++             t.get("tool_validation_failures", 0)),
++            ("strata:tool_recoveries_total", "counter", "NemoChonk corrections yielding a valid tool group",
++             t.get("tool_recoveries", 0)),
+             ("strata:tool_args_repaired_total", "counter", "Tool call arguments (a JSON array or object) that were damaged and read as written",
+              t.get("tool_args_repaired", 0)),
+             ("strata:model_loaded", "gauge", "1 while the model is loaded", int(self.loaded())),
+@@ -6167,6 +6302,9 @@
          """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
          the rest of the context.  `force` (forced_call): without thinking the reply starts with it, so it ends the
          prompt; with thinking, Service.run writes it once the thinking is over."""
@@ -408,7 +428,7 @@ image inputs. Apply after strata-ncx-vision.patch.
          with contextlib.ExitStack() as retained:
              return self._prepare(messages, tools, kwargs, max_new, force, req, cancel, retained)
  
-@@ -6639,9 +6769,15 @@
+@@ -6639,9 +6777,17 @@
                      print(f"[strata] thinking capped at {max_new - reserve} of max_tokens {max_new} to leave room for "
                            f"the answer (budget {budget})", flush=True)
                  budget = max(1, max_new - reserve)
@@ -420,6 +440,8 @@ image inputs. Apply after strata-ncx-vision.patch.
 +            if schemas is None or offered is not tools:
 +                schemas = ToolSchemas(tools)
 +            parser = ToolReply(schemas, self.tok, force)
++            tool_stats = dict(tool_native_calls=0, tool_literal_markup=0, tool_validation_failures=0,
++                              tool_markup_retries=0, tool_recoveries=0, tool_calls_unread=0)
 +        else:
 +            parser = self.parser_cls(thinking=thinking, tools=with_history_tools(tools, sampling), stream_tools=True,
 +                                     recover=self.tool_call_recovery, declared_only=declared_only,
@@ -427,7 +449,7 @@ image inputs. Apply after strata-ncx-vision.patch.
          inkling_special_ids = None
          if self.inkling and hasattr(parser, "feed_token"):
              types = getattr(self.tok, "token_types", None)
-@@ -6658,10 +6794,10 @@
+@@ -6658,10 +6804,10 @@
          stops = StopMatcher(stop_list) if stop_list else None
  
          # the names the parser takes as declared: the request's tools and those its history called (#4663)
@@ -440,7 +462,7 @@ image inputs. Apply after strata-ncx-vision.patch.
                                     and issubclass(self.parser_cls, OutputParser)))
          parser_done, markup_retried = False, None
  
-@@ -6690,7 +6826,11 @@
+@@ -6690,7 +6836,11 @@
          forced_text = force                             # (a): the retry opens a forced call again (tool_choice)
          opening = []                                    # without thinking the prompt ends with the forced opening:
          if force and not thinking:                      # the parser reads it as if the model had written it
@@ -453,7 +475,7 @@ image inputs. Apply after strata-ncx-vision.patch.
          tail = ""                                       # the last characters written (the newlines before a call)
          answered, close_retried = False, False          # #1053: content or a call came out; the thinking was closed
          nf_retried = False                              # #879: the request was sent again after non-finite logits
-@@ -6845,6 +6985,8 @@
+@@ -6845,6 +6995,8 @@
                              # (STRATA_INKLING_PROMPT_CKPT=0: no pass saves one: for an exactness A/B against an engine that has none)
                              pass_sampling = {**(pass_sampling or {}), KEEP_CKPT_KEY: True}
                          pass_n += 1
@@ -462,7 +484,7 @@ image inputs. Apply after strata-ncx-vision.patch.
                          if emb and self.inkling:
                              self.engine.picture_allow_s = float(getattr(self.embeddings, "inkling_allow", 0.0) or 0.0)   # #7043 (read once by generate)
                          gen = self.engine.generate(prompt, max_new - n, pass_sampling, cancel, embeddings=emb) if emb \
-@@ -6893,7 +7035,9 @@
+@@ -6893,7 +7045,9 @@
                                      break
                                  piece = detok.push(t)
                                  tail = (tail + piece)[-2:]
@@ -473,7 +495,7 @@ image inputs. Apply after strata-ncx-vision.patch.
                                      evs = cut(parser.feed_token(piece, is_special=(t in inkling_special_ids)))
                                  else:
                                      evs = cut(parser.feed(piece))
-@@ -6933,7 +7077,7 @@
+@@ -6933,7 +7087,7 @@
                                          wrap = True
                                          break
                                  if force:
@@ -482,7 +504,7 @@ image inputs. Apply after strata-ncx-vision.patch.
                                          force = None    # the model is writing a call of its own
                                      elif parser.state == "content" and parser.clean and not detok.pending() and not getattr(parser, "reasoning_now", False):    # NemoChonk: its thinking is a dialect channel, not parser state: the forced call waits for its [/THINK]
                                          opens = True
-@@ -7062,6 +7206,34 @@
+@@ -7062,6 +7216,39 @@
                              # tokens, a tag held back) or the reasoning count is short: on from the live session
                              prompt = prompt + seg
                              continue
@@ -491,8 +513,11 @@ image inputs. Apply after strata-ncx-vision.patch.
 +                                      and segment_done.get("finish") == "tool_json_error")
 +                            events = parser.finish("tool_json_error" if failed else finish)
 +                            if parser.invalid:
-+                                with self.status_lock:
-+                                    self.totals["tool_calls_unread"] = self.totals.get("tool_calls_unread", 0) + 1
++                                tool_stats["tool_calls_unread"] += 1
++                                if parser.literal:
++                                    tool_stats["tool_literal_markup"] += 1
++                                elif failed or finish == "stop":
++                                    tool_stats["tool_validation_failures"] += 1
 +                                if (tools and self.tool_markup_retry and not parser.correcting
 +                                        and (finish == "stop" or failed) and n < max_new
 +                                        and not (repeated or looped or getattr(cancel, "_sibyl_prepare", False))
@@ -501,15 +526,17 @@ image inputs. Apply after strata-ncx-vision.patch.
 +                                    if retry is not None:
 +                                        prompt, left = retry
 +                                        max_new = n + left
-+                                        markup_retried = {"reason": "invalid", "chars": len(parser.body), "names": []}
-+                                        with self.status_lock:
-+                                            self.totals["tool_markup_retries"] = self.totals.get("tool_markup_retries", 0) + 1
++                                        markup_retried = {"reason": "literal" if parser.literal else "invalid",
++                                                          "chars": len(parser.body), "names": []}
++                                        tool_stats["tool_markup_retries"] += 1
 +                                        parser = ToolReply(schemas, self.tok, forced_text, correcting=True)
-+                                        if forced_text:
-+                                            parser.prime()
++                                        parser.prime()
 +                                        detok, tail, force, budget = Detokenizer(self.tok), "", None, None
 +                                        run_tok, run_len, finish = None, 0, "length"
 +                                        continue
++                            elif parser.calls:
++                                tool_stats["tool_native_calls"] = len(parser.calls)
++                                tool_stats["tool_recoveries"] = int(parser.correcting)
 +                            parser_done = True
 +                            for ev in cut(events):
 +                                yield "event", ev
@@ -517,7 +544,7 @@ image inputs. Apply after strata-ncx-vision.patch.
                          if (hold.armed and not hold.calls and finish == "stop" and not (wrap or opens)
                                  and not cancel.is_set() and not repeated and not looped
                                  and parser.state != "reasoning" and not getattr(parser, "reasoning_now", False)
-@@ -7141,11 +7313,12 @@
+@@ -7141,11 +7328,12 @@
                              text = (getattr(parser, "wrap_up", None) or REASONING_WRAP_UP.replace(THINK_END, self.think_end)) + opener + (force or "")
                          else:
                              text = ("" if self.nemochonk else "\n" * (2 - (len(tail) - len(tail.rstrip("\n"))))) + force      # NemoChonk writes [TOOL_CALLS] straight after [/THINK]: no Qwen-style blank line
@@ -531,7 +558,7 @@ image inputs. Apply after strata-ncx-vision.patch.
                          if max_new - n - len(extra) < 1:
                              break                       # no room left to answer: "length", as without a budget
                          if wrap:
-@@ -7156,7 +7329,8 @@
+@@ -7156,7 +7344,8 @@
                              n += 1
                              raw_ids.append(t)
                              thinking_n += (parser.state in ("reasoning", "rcall") or getattr(parser, "reasoning_now", False))
@@ -541,7 +568,22 @@ image inputs. Apply after strata-ncx-vision.patch.
                              self._note(n, evs, st, rate)
                              for ev in evs:
                                  yield "event", ev
-@@ -8715,6 +8889,8 @@
+@@ -7231,9 +7420,14 @@
+                                 record["ling32"] = ling32_kind.stats_view(getattr(self.engine, "info", None), last, getattr(self.engine, "stat", None))["last_request"]
+                             if getattr(self.engine, "nemochonk_engine", False) is True:     # NemoChonk-Nano-95B-A7B: the same, serve/nemochonk_kind.py stats_view
+                                 record["nemochonk"] = nemochonk_kind.stats_view(getattr(self.engine, "info", None), last, getattr(self.engine, "stat", None))["last_request"]
++                            if self.nemochonk:
++                                record.update(tool_stats)
+                             self.history.append(record)
+                             if not admission_rejected:                  # #3040: a refused admission did no work
+                                 t = self.totals
++                                if self.nemochonk:
++                                    for key, count in tool_stats.items():
++                                        t[key] = t.get(key, 0) + count
+                                 t["requests"] += 1
+                                 t["prompt_tokens"] += seen
+                                 t["reused"] += last.get("reused") or 0
+@@ -8715,6 +8909,8 @@
                  svc.drop_embeddings()                        # the images' file of a request that never got to run()
                  if self.watch_done is not None:
                      self.watch_done.set()
@@ -550,7 +592,7 @@ image inputs. Apply after strata-ncx-vision.patch.
                  if self.cancel_event is not None:
                      with svc.status_lock:
                          svc.active_cancels.discard(self.cancel_event)
-@@ -9078,6 +9254,12 @@
+@@ -9078,6 +9274,12 @@
              svc.validate_loop_request(req)                    # ... and an unsupported loop_passes value
              cancel = threading.Event()
              self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
@@ -563,7 +605,7 @@ image inputs. Apply after strata-ncx-vision.patch.
              ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
              _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
              run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
-@@ -9394,6 +9576,8 @@
+@@ -9394,6 +9596,8 @@
              svc.validate_loop_request(req)                    # ... and an unsupported loop_passes value
              cancel = threading.Event()
              self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
