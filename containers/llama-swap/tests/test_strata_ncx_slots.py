@@ -66,7 +66,7 @@ while True:
         slot, limit = int(f[1]), int(f[2])
         prompt = [int(t) for t in f[-1].split(',')]
         keys = f[3:-1]
-        if any(k.split('=')[0] not in ('temperature','top_p','top_k','min_p','seed','image') for k in keys):
+        if any(k.split('=')[0] not in ('temperature','top_p','top_k','min_p','seed','image','speculative') for k in keys):
             emit('ERR unsupported native sampling key'); continue
         for key in keys:
             if key.startswith('image='):
@@ -187,6 +187,41 @@ class NativeSlots(unittest.TestCase):
                     'prediction': {'type': 'content', 'content': 'predicted'}, 'temperature': 0})
                 self.assertEqual(code, 400)
                 self.assertIn('prediction', str(error))
+
+    def test_speculation_refuses_duplicate_then_yields_to_foreground(self):
+        with tempfile.TemporaryDirectory() as td:
+            h = harness(Path(td), scripts=['OK</s>'])
+            with h, concurrent.futures.ThreadPoolExecutor(3) as pool:
+                self.addCleanup(h.proc.stdout.close)
+                url = h.base + '/v1/chat/completions'
+                prep = {'messages': [{'role': 'user', 'content': 'handoff'}], 'sibyl_prepare': True}
+                first = pool.submit(post_error, url, prep)
+                until(lambda: any(e['event'] == 'admitted' for e in events(h)))
+                self.assertEqual(post_error(url, prep)[0], 409)
+                peers = [pool.submit(post_json, url, {'messages': [{'role': 'user', 'content': text}]})
+                         for text in ('ordinary', 'urgent')]
+                until(lambda: any(e['event'] == 'BSTOP' for e in events(h)))
+                (Path(td) / 'release').touch()
+                self.assertEqual(first.result(5)[0], 409)
+                for peer in peers:
+                    self.assertEqual(peer.result(5)['choices'][0]['message']['content'], 'OK')
+
+    def test_speculation_cannot_evict_either_parked_chat(self):
+        with tempfile.TemporaryDirectory() as td:
+            engine = self.direct(harness(Path(td)))
+            self.addCleanup(engine.close)
+            engine.slot_held[:] = [[11] * 2800, [12] * 3000]
+            self.assertFalse(engine.claim_prepare(threading.Event()))
+            engine.slot_held[1] = []
+            cancel = threading.Event()
+            self.assertTrue(engine.claim_prepare(cancel))
+            with engine.slot_cv:
+                self.assertEqual(engine._ncx_admit([11] * 2801, cancel), 1)
+                engine.slot_busy[1] = True
+                self.assertEqual(engine._ncx_admit([11] * 2801, threading.Event()), 0)
+                self.assertFalse(cancel.is_set())
+                self.assertIsNone(engine._ncx_admit([13] * 30, threading.Event()))
+                self.assertTrue(cancel.is_set())
 
     def test_approvals_leave_the_long_conversation_warm(self):
         with tempfile.TemporaryDirectory() as td:

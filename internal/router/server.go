@@ -813,7 +813,16 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	e = entryFor(c, "chat", d)
-	if st, ok := s.stackOf(d); ok && len(st.Preload) == 0 {
+	if req.Prepare {
+		// Speculation may not warm a stopped stack, fall back to another
+		// provider or silently run as ordinary inference on an old image.
+		if d.Stack != req.Model || !d.Route.Local() || len(d.Fallback) != 0 ||
+			!s.canPrepare(r.Context(), d.Route.Model) {
+			w.Header().Set("X-Should-Retry", "false")
+			fail(refuse(http.StatusConflict, "no spare slot for summary preparation"))
+			return
+		}
+	} else if st, ok := s.stackOf(d); ok && len(st.Preload) == 0 {
 		s.warmStack(st, st.Chat)
 	}
 	conv, _ := json.Marshal(req.Messages)
@@ -835,6 +844,9 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { _ = resp.Body.Close() }()
 	e.Status = resp.StatusCode
+	if req.Prepare && e.Status != http.StatusOK {
+		w.Header().Set("X-Should-Retry", "false")
+	}
 	if resp.StatusCode == http.StatusOK {
 		s.regen.note(rkey, rt.String(), start)
 	}
@@ -1113,7 +1125,13 @@ func (s *Server) models(w http.ResponseWriter, r *http.Request) {
 		}
 		data = append(data, b)
 	}
-	data = append(data, stackModels(cfg)...)
+	var prepare string
+	if name := r.URL.Query().Get("sibyl_prepare"); name != "" {
+		if st, ok := cfg.stack(name); ok && s.canPrepare(r.Context(), st.Chat) {
+			prepare = name
+		}
+	}
+	data = append(data, stackModels(cfg, prepare)...)
 	names := make([]string, 0, len(cfg.Profiles.Profiles))
 	for n := range cfg.Profiles.Profiles {
 		names = append(names, n)

@@ -37,6 +37,9 @@ func (f *fakeAudio) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.URL.Path == "/running":
 		_, _ = io.WriteString(w, f.running)
 		return
+	case r.URL.Path == "/upstream/hermes.chat/metrics":
+		_, _ = io.WriteString(w, `{"engine":{"sibyl_prepare":1}}`)
+		return
 	case strings.HasPrefix(r.URL.Path, "/upstream/"):
 		f.loads = append(f.loads, strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/upstream/"), "/health"))
 		_, _ = io.WriteString(w, "{}")
@@ -295,5 +298,44 @@ func TestStackChatAndModels(t *testing.T) {
 	_ = resp.Body.Close()
 	if !strings.Contains(string(b), `"id":"expressive"`) {
 		t.Errorf("voices = %s", b)
+	}
+}
+
+func TestPreparedSummaryRequiresResidentStack(t *testing.T) {
+	srv, local := newStackHarness(t, false)
+	available := func() bool {
+		req, _ := http.NewRequest(http.MethodGet, srv.URL+"/v1/models?sibyl_prepare=hermes", nil)
+		req.Header.Set("Authorization", "Bearer "+cloneKey)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		data, _ := io.ReadAll(resp.Body)
+		return bytes.Contains(data, []byte(`"sibyl_prepare":{"version":1}`))
+	}
+	body := map[string]any{"model": "hermes", "messages": []any{}, "sibyl_prepare": true}
+	if !available() {
+		t.Fatal("no capability for the ready stack")
+	}
+	if status, out := postJSON(t, srv, "/v1/chat/completions", cloneKey, body); status != 200 {
+		t.Fatalf("ready: %d %s", status, out)
+	}
+	if got := local.lastBody(t); got["model"] != "hermes.chat" || got["sibyl_prepare"] != true {
+		t.Fatalf("lost prepare marker: %v", got)
+	}
+	local.mu.Lock()
+	local.running = `{"running":[]}`
+	local.mu.Unlock()
+	if available() {
+		t.Fatal("stopped stack advertised preparation")
+	}
+	if status, _ := postJSON(t, srv, "/v1/chat/completions", cloneKey, body); status != 409 {
+		t.Fatalf("stopped stack: %d", status)
+	}
+	local.mu.Lock()
+	defer local.mu.Unlock()
+	if len(local.paths) != 1 || len(local.loads) != 0 {
+		t.Fatal("speculative request loaded or reached a stopped stack")
 	}
 }

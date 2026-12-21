@@ -14,6 +14,7 @@ type chatRequest struct {
 	Messages            []chatMessage   `json:"messages"`
 	Tools               json.RawMessage `json:"tools"`
 	Stream              bool            `json:"stream"`
+	Prepare             bool            `json:"sibyl_prepare"`
 	MaxTokens           *int            `json:"max_tokens"`
 	MaxCompletionTokens *int            `json:"max_completion_tokens"`
 	ResponseFormat      *struct {
