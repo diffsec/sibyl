@@ -37,7 +37,15 @@ image inputs. Apply after strata-ncx-vision.patch.
          self.stat = {}                   # the last request's STAT line (Ling / NemoChonk: lookahead hit rate, bytes per token, tok/s), see ling32_kind.parse_stat
          self.session_save_reclaim = '--session-save-reclaim' in args
          paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack") or ((self.ling32_engine or self.nemochonk_engine) and k == "--model")}
-@@ -1192,6 +1192,7 @@
+@@ -1161,6 +1161,7 @@
+         self.slot_gs = gs if groups > 1 and groups_run > 1 and not self.info.get("slot_read") else 0
+         self.slot_q = [queue.Queue() for _ in range(self.batch)]
+         self.slot_busy = [False] * self.batch
++        self.preparing = None
+         # #1603: who owns a busy flag.  slot_claims: slots a request of this server picked or reserved and has not
+         # given back; slot_releasing: slots handed to the background BDONE wait.  A busy slot in neither has no owner
+         # (its flag leaked) and would keep every later request waiting for a slot that nothing will free.
+@@ -1192,6 +1193,7 @@
          self._ctl_erred = False                         # #1059: the control lines ended on an ERR
          self._yielded = None                            # (slot, tokens read): the last request on them gave way
          self.wlock = threading.Lock()                   # stdin writes from several request threads
@@ -45,7 +53,7 @@ image inputs. Apply after strata-ncx-vision.patch.
          self.pump = threading.Thread(target=self._pump, daemon=True)
          self.pump.start()
  
-@@ -1209,6 +1210,8 @@
+@@ -1209,6 +1211,8 @@
          log = getattr(self, "log", None)                # retain this process's log across a restart
          line = None
          for line in proc.stdout:
@@ -54,7 +62,16 @@ image inputs. Apply after strata-ncx-vision.patch.
              # stderr already reaches the log; native ERR diagnostics use the protocol pipe.
              if line.startswith("ERR ") and log not in (None, subprocess.DEVNULL):
                  try:
-@@ -1242,7 +1245,7 @@
+@@ -1228,7 +1232,7 @@
+                 except OSError:
+                     pass
+                 break                           # publish EOF, never the trailing DONE
+-            if line.startswith("INFO expert_slots="):
++            if line.startswith(("INFO expert_slots=", "INFO snapshot_saves=")):
+                 if self.proc is proc:
+                     self._update_info(line)
+                 continue
+@@ -1242,7 +1246,7 @@
                  if sample is not None and self.proc is proc:
                      self.terminal_stage_sample = {**sample, "observed_monotonic": time.monotonic()}
                  continue
@@ -63,11 +80,10 @@ image inputs. Apply after strata-ncx-vision.patch.
                  try:
                      b = int(line.split()[1])
                      if 0 <= b < len(slot_q) and not slot_busy[b]:
-@@ -1782,6 +1785,20 @@
-                 with self.slot_cv:
+@@ -1783,6 +1787,20 @@
                      self.slot_cv.notify_all()
          threading.Thread(target=run, daemon=True).start()
-+
+ 
 +    @property
 +    def _ncx_slots(self) -> bool:
 +        return (getattr(self, "nemochonk_engine", False) and self.batch > 1
@@ -81,10 +97,11 @@ image inputs. Apply after strata-ncx-vision.patch.
 +            age = time.monotonic() - self.protocol_at
 +            if age >= allow:
 +                raise self._silent(f"the native batch engine said nothing for {age:.0f} s during the request")
- 
++
      def _control(self, cancel, on_token, stop_when=None, on_quiet=None, want_lp=False, lines_q=None):
          """Reads the control lines of the request on them (GEN / BGEN), yielding None heartbeats.  Calls on_token(id)
-@@ -1809,6 +1826,8 @@
+         for each `T`; returns ("done", None) at DONE, or ("badm", continues) at BADM (after DONE).  `stop_when()`
+@@ -1809,6 +1827,8 @@
                      # the ten-second HTTP heartbeat is independent of how promptly STOP reaches the engine.
                      line = lines_q.get(timeout=0.5)
                  except queue.Empty:
@@ -93,7 +110,7 @@ image inputs. Apply after strata-ncx-vision.patch.
                      if cancel.is_set() and not stopped:
                          send_stop()
                          stopped = True
-@@ -1939,6 +1958,8 @@
+@@ -1939,6 +1959,8 @@
                      if colon and offered.isdigit() and accepted.isdigit():
                          self.last["drafts_offered"] = (self.last.get("drafts_offered") or 0) + int(offered)
                          self.last["drafts_accepted"] = (self.last.get("drafts_accepted") or 0) + int(accepted)
@@ -102,7 +119,7 @@ image inputs. Apply after strata-ncx-vision.patch.
  
      def _raise_if_fatal_gpu(self, line: str) -> None:
          """#4350: the engine's ERR line "fatal GPU error: ..." means it is ending (its GPU context is gone).  The request in flight fails
-@@ -2229,7 +2250,7 @@
+@@ -2229,7 +2251,7 @@
          """A request decoding in a slot that is alone now (no other slot busy, nobody waiting) goes back to the solo
          path with its MTP drafts: the engine continues it from the slot's sessions (its slot cache; INFO
          slot_cache=1).  STRATA_PARALLEL_SOLO=0 keeps it in the slot."""
@@ -111,7 +128,59 @@ image inputs. Apply after strata-ncx-vision.patch.
                  not (self.info or {}).get("slot_cache") or os.environ.get("STRATA_PARALLEL_SOLO") == "0"):
              return False
          if self.slot_read and self._several_chats():        # its next turn is read in this slot: it stays
-@@ -2337,7 +2358,9 @@
+@@ -2323,6 +2345,51 @@
+         with self.slot_cv:
+             return any(e[0] * 2 <= plen for e in self.wait_lens)
+ 
++    def _spare(self):
++        # Under slot_cv. Short side requests are disposable, a parked chat isn't.
++        if not self.waiting and not self.admitting:
++            for b in self.slot_order:
++                if not self.slot_busy[b] and len(self.slot_held[b]) < self.SIDE_REQUEST_MIN:
++                    return b
++        return None
++
++    def prepare_available(self):
++        with self.slot_cv:
++            return self.preparing is None and self._spare() is not None
++
++    def claim_prepare(self, cancel):
++        with self.slot_cv:
++            if self.preparing is not None or self._spare() is None:
++                return False
++            self.preparing = cancel
++            cancel._sibyl_prepare = True
++            return True
++
++    def release_prepare(self, cancel):
++        with self.slot_cv:
++            if self.preparing is cancel:
++                self.preparing = None
++
++    def _ncx_admit(self, prompt, cancel):
++        # Recheck the reservation after tokenisation and control acquisition.
++        if getattr(cancel, "_sibyl_prepare", False):
++            b = self._spare()
++            if self.preparing is not cancel or b is None or cancel.is_set():
++                raise ModelBusy("summary preparation yielded to interactive work")
++            cancel._sibyl_slot = b
++            return b
++        b = self.pick_slot(prompt)
++        if self.preparing is not None:
++            # Do not force an unrelated foreground request into the other
++            # agent's long chat. Let BSTOP drain the speculative slot first.
++            if b is None or (len(self.slot_held[b]) >= self.SIDE_REQUEST_MIN and
++                             2 * self._slot_prefix(b, prompt, {}) < len(self.slot_held[b])):
++                self.preparing.set()
++                other = getattr(self.preparing, "_sibyl_slot", None)
++                if other is not None and self.slot_busy[other]:
++                    return None
++        return b
++
+     def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None):
+         """--batch.  Alone (no slot busy, nobody waiting): the solo path (GEN, with drafts: the fastest stream)
+         - and when another request arrives meanwhile, this one is STOPped and continues in a batch slot (BGEN with
+@@ -2337,7 +2404,9 @@
          self.progress, self.progress_ms, self.reused = None, 0, 0
          born = self.gen                                 # the engine process this request is sent to
          hold = (sampling or {}).get(HOLD_KEY)           # the thinking budget's hold (P2b): the reasoning tokens left when this pass starts, and </think>'s id
@@ -122,7 +191,7 @@ image inputs. Apply after strata-ncx-vision.patch.
                                     hy4=getattr(self, "hy4_engine", False),
                                     inkling=getattr(self, "inkling_engine", False),
                                     ling32=getattr(self, "ling32_engine", False),
-@@ -2371,7 +2394,7 @@
+@@ -2371,7 +2440,7 @@
          carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path (the final DONE adds to them)
          yielded_legs = []    # prompt reads that gave way before producing output
          ok = yield from self._take_control(cancel, len(prompt), new=True,
@@ -131,7 +200,7 @@ image inputs. Apply after strata-ncx-vision.patch.
          if not ok:
              self._release_preslot(cancel)
              return
-@@ -2399,7 +2422,9 @@
+@@ -2399,7 +2468,9 @@
                      lines_q, sq = self.lines, self.slot_q           # (it holds no slot of the engine before: nothing to lose)
                  with self.slot_cv:
                      alone = not any(self.slot_busy) and self.waiting == 0
@@ -142,7 +211,27 @@ image inputs. Apply after strata-ncx-vision.patch.
                      solo = alone and left > 1 and not embeddings and self._inkling_route(prompt) == 0
                  else:
                      solo = alone and left > 1 and not (not embeddings and self._turn_in_slot(prompt))
-@@ -2553,7 +2578,7 @@
+@@ -2495,7 +2566,7 @@
+                                 raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                             patience = pick_t0 + self.OWN_SLOT_WAIT_S
+                             with self.slot_cv:
+-                                slot = self.pick_slot(prompt, patience_until=patience)
++                                slot = self._ncx_admit(prompt, cancel) if native_slots else self.pick_slot(prompt, patience_until=patience)
+                                 if slot is not None:
+                                     self.slot_busy[slot] = True
+                                     self.slot_claims.add(slot)
+@@ -2513,7 +2584,9 @@
+                                 self.ctl.release()
+                                 holding = False
+                             with self.slot_cv:
+-                                if self.pick_slot(prompt, patience_until=patience) is None:
++                                if native_slots and self.preparing is not None and self.preparing.is_set():
++                                    self.slot_cv.wait(timeout=0.1)
++                                elif self.pick_slot(prompt, patience_until=patience) is None:
+                                     if (ENGINE_STALL_S or 0) > 0 and time.monotonic() - admit_since >= ENGINE_STALL_S:
+                                         # the stall check of #1317 only watches a request on the control lines; one
+                                         # waiting here is covered by looking for a slot nobody owns, and by saying so
+@@ -2553,9 +2626,11 @@
                      while not sq[slot].empty():
                          sq[slot].get_nowait()
                      pf = self.pen_from_key(orig_len, len(prompt))
@@ -150,8 +239,12 @@ image inputs. Apply after strata-ncx-vision.patch.
 +                    sr = " slot_read=1" if self.slot_read and not native_slots else ""
                      head = (f"BGENI {slot} {left}{leg_keys()}{pf} {embeddings}" if embeddings
                              else f"BGEN {slot} {left}{leg_keys()}{pf}{sr}")
++                    if getattr(cancel, "_sibyl_prepare", False):
++                        head += " speculative=1"
                      live = {"slot": slot, "request_id": getattr(cancel, "_strata_request_id", None),
-@@ -2564,7 +2589,9 @@
+                             "state": "reading", "prompt_tokens": len(prompt), "prompt_read": 0, "generated": 0,
+                             "started": began, "first_token": None}
+@@ -2564,7 +2639,9 @@
                          raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                      self.slot_live[slot] = live
                      self._last_done = None                  # (#879: this admission's DONE decides below)
@@ -162,7 +255,7 @@ image inputs. Apply after strata-ncx-vision.patch.
                          self._coalesce(cancel, prompt)
                      self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
                      if deadline is not None:
-@@ -2584,7 +2611,7 @@
+@@ -2584,7 +2661,7 @@
  
                      def ask():        # as give_way above, for the slot this admission reads into
                          nonlocal asked
@@ -171,7 +264,7 @@ image inputs. Apply after strata-ncx-vision.patch.
                                  self._shorter_waiting(len(prompt))):
                              self._send_for(born, f"BYIELD {slot}")
                              asked = True
-@@ -2644,13 +2671,16 @@
+@@ -2644,13 +2721,16 @@
                      return
                  # slot_read: a turn read in the slot itself has no admission token - the slot's first BT is the reply's first
                  adm_tok = len(out) > adm_from
@@ -191,7 +284,7 @@ image inputs. Apply after strata-ncx-vision.patch.
                      except queue.Empty:
                          if self.gen != born:                # #4451: the engine it was admitted on is gone (and so is its slot)
                              phase = "none"
-@@ -2658,11 +2688,25 @@
+@@ -2658,11 +2738,25 @@
                          if cancel.is_set() and not stop_sent:
                              self._send_for(born, f"BSTOP {slot}")
                              stop_sent = True
@@ -218,7 +311,18 @@ image inputs. Apply after strata-ncx-vision.patch.
                      if line.startswith("BT "):
                          t = int(line.split()[2])
                          out.append(t)
-@@ -2833,6 +2877,8 @@
+@@ -2686,6 +2780,10 @@
+                         admission_pending = False
+                         # what the slot's sessions hold now: the prompt and every token fed (all but the last one)
+                         self.slot_held[slot] = list(prompt) + out[gen0:-1] if len(out) > gen0 else []
++                        if getattr(cancel, "_sibyl_prepare", False):
++                            self.slot_held[slot] = []
++                            if cancel.is_set() or f[3:4] == ["cancel"]:
++                                raise ModelBusy("summary preparation preempted")
+                         if f[3:4] == ["nonfinite"]:              # #879: the engine dropped the slot's state
+                             self.slot_held[slot] = []
+                             raise EngineNonFinite("the engine's logits became non-finite (#879)")
+@@ -2833,6 +2931,8 @@
          h = self.slot_held[b]
          if not h:
              return 0
@@ -227,7 +331,7 @@ image inputs. Apply after strata-ncx-vision.patch.
          if len(h) < len(prompt) and prompt[:len(h)] == h:
              return len(h)
          if getattr(self, "inkling_engine", False):
-@@ -2901,6 +2947,22 @@
+@@ -2901,6 +3001,22 @@
                  return any(self.slot_busy[x] for x in range(b + 1, g0 + gs))
              return min(free, key=lambda b: (not fills_hole(b), self.slot_order.index(b)))
          agreed = {}
@@ -250,7 +354,7 @@ image inputs. Apply after strata-ncx-vision.patch.
          held_prefix = lambda b: self._slot_prefix(b, prompt, agreed)
          best = max(free, key=held_prefix)
          # #7226: slot 0 holds a long chat and another slot is free: the drafter's preference gives way (the chat keeps its slot; the request takes an empty or the
-@@ -4819,6 +4881,8 @@
+@@ -4819,6 +4935,8 @@
          self.nemochonk = getattr(engine, "nemochonk_engine", False) is True    # the NemoChonk-Nano-95B-A7B engine: </s> ends a turn; every control token's text typed into a message stays text
          if self.nemochonk:
              self.stop_ids = set(self.stop_ids) | nemochonk_kind.end_ids(tokenizer)
@@ -259,12 +363,36 @@ image inputs. Apply after strata-ncx-vision.patch.
              self.literals = literal_tags(list(getattr(tokenizer, "control_tokens", ())) + nemochonk_kind.literal_tags(tokenizer))
          if self.hy4:
              self.stop_ids |= hy4_kind.end_ids(tokenizer)
-@@ -5928,6 +5992,8 @@
+@@ -5928,6 +6046,10 @@
          if getattr(self.engine, "ling32_engine", False) is True:     # Ling-3.2-Air: the memory tier, experts per tier, the lookahead hit rate, tok/s (serve/ling32_kind.py)
              engine["ling32"] = ling32_kind.stats_view(getattr(self.engine, "info", None), getattr(self.engine, "last", None), getattr(self.engine, "stat", None), self.totals, args=(getattr(self.engine, "spawn", None) or (None, []))[1])
          if getattr(self.engine, "nemochonk_engine", False) is True:   # NemoChonk-Nano-95B-A7B: the memory tier, experts per tier, tok/s (serve/nemochonk_kind.py)
 +            # INFO carries an integer. The metrics API exposes vision as a boolean.
 +            engine["images"] = self.has_vision()
++            if isinstance(self.engine, StrataEngine) and self.engine._ncx_slots:
++                engine["sibyl_prepare"] = int(self.engine.prepare_available())
              engine["nemochonk"] = nemochonk_kind.stats_view(getattr(self.engine, "info", None), getattr(self.engine, "last", None), getattr(self.engine, "stat", None), self.totals)
          if getattr(self.vision, "cpu_note", None):         # the card had no room for the picture reader: the Terminal says so in its summary
              engine["vision_note"] = self.vision.cpu_note
+@@ -8715,6 +8837,8 @@
+                 svc.drop_embeddings()                        # the images' file of a request that never got to run()
+                 if self.watch_done is not None:
+                     self.watch_done.set()
++                    if getattr(self, "_prepare_engine", None) is not None:
++                        self._prepare_engine.release_prepare(self.cancel_event)
+                 if self.cancel_event is not None:
+                     with svc.status_lock:
+                         svc.active_cancels.discard(self.cancel_event)
+@@ -9078,6 +9202,12 @@
+             svc.validate_loop_request(req)                    # ... and an unsupported loop_passes value
+             cancel = threading.Event()
+             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
++            if req.get("sibyl_prepare") is True:
++                engine = svc.engine
++                if not (isinstance(engine, StrataEngine) and engine._ncx_slots and engine.claim_prepare(cancel)):
++                    return self._json(409, {"error": {"type": "model_busy", "message": "no spare summary slot"}},
++                                      headers={"X-Should-Retry": "false"})
++                self._prepare_engine = engine
+             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
+             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
+             run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,

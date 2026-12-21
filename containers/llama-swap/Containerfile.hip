@@ -154,12 +154,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends patch \
 FROM docker.io/rocm/dev-ubuntu-24.04:7.2.4-complete@sha256:92f309c51b52cef8762867848f1529dee821624f23cd5df38455e819538f762f AS ncx-build
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends build-essential cmake ninja-build patch \
+    && apt-get install -y --no-install-recommends build-essential cmake ninja-build patch libssl-dev \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY --from=strata-dl /dl/src.tgz /tmp/src.tgz
 RUN tar -xzf /tmp/src.tgz --strip-components=1 --wildcards '*/engine'
 COPY strata-ncx-engine.patch /tmp/
+COPY ncx_store.hpp engine/src/nemochonk/ncx/
 # Host translation units include HIP's BF16 types and need Clang builtins too.
 RUN patch --batch --fuzz=0 -p1 < /tmp/strata-ncx-engine.patch \
     && HIP_PATH="$(hipconfig -R)" cmake -G Ninja -S engine/src/nemochonk/hip -B build \

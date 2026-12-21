@@ -508,7 +508,7 @@ func strataCommand(m models.Model, s models.Settings, p placement, selected int)
 		args = append(args, "--dynamic-prefill")
 		// Never forward arbitrary llama-server arguments to Strata.
 		if s.Parallel == 2 {
-			for _, flag := range []string{"--no-weighted-prefill", "--no-tail-cache", "--batch-moe"} {
+			for _, flag := range []string{"--no-weighted-prefill", "--no-tail-cache", "--batch-moe", "--persistent-cache"} {
 				if slices.Contains(s.Args, flag) {
 					args = append(args, flag)
 				}

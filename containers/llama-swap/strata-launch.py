@@ -80,6 +80,8 @@ def configure(opt, gpus, work):
         raise SystemExit("strata: --dynamic-prefill is only supported for nemochonk")
     if (opt.no_weighted_prefill or opt.no_tail_cache or opt.batch_moe) and not (opt.dynamic_prefill and parallel == 2):
         raise SystemExit("strata: --no-weighted-prefill, --no-tail-cache and --batch-moe require --dynamic-prefill and --parallel 2")
+    if opt.persistent_cache and not (family == "nemochonk" and opt.dynamic_prefill and parallel == 2):
+        raise SystemExit("strata: --persistent-cache requires two Dynamic NemoChonk slots")
     max_parallel = 64 if family == "inkling" else 2 if family == "nemochonk" else 8
     if parallel < 0 or parallel > max_parallel:
         raise SystemExit("strata: --parallel for %s must be 0 (default) or between 1 and %d"
@@ -177,6 +179,18 @@ def configure_nemochonk(cfg, opt):
         cfg[nc.VISION_RAM_KEY] = (2 * os.path.getsize(opt.vision) + RAM_OVERHEAD) / (1 << 30)
     if not opt.print_config:
         prepare_nemochonk(cache, tokenizer, pack)
+        if opt.persistent_cache:
+            # Scope by alias, file generation and engine ABI. A pack can be
+            # tens of GB: use its immutable mount's change stamp, not a full
+            # second scan of the weights at every load.
+            files = [Path(cfg["exe"]), tokenizer / "tokenizer.json", tokenizer / "chat_template.jinja"]
+            identity = hashlib.sha256(json.dumps([opt.alias, opt.kv, opt.context, source_key(pack),
+                                                   pack.stat().st_ino]).encode())
+            for file in files:
+                with file.open("rb") as f:
+                    identity.update(hashlib.file_digest(f, "sha256").digest())
+            cfg["env"]["NCX_SNAPSHOT_ID"] = identity.hexdigest()
+            cfg["env"]["NCX_SNAPSHOT_DIR"] = str(Path(opt.cache).absolute() / "snapshots")
 
 
 def prepare_nemochonk(cache, tokenizer, pack):
@@ -312,6 +326,7 @@ def main():
     ap.add_argument("--no-weighted-prefill", action="store_true", help="Alternate two Dynamic prompt readers equally")
     ap.add_argument("--no-tail-cache", action="store_true", help="Use only periodic and turn checkpoints for Dynamic reads")
     ap.add_argument("--batch-moe", action="store_true", help="Share expert batches between two Dynamic text slots")
+    ap.add_argument("--persistent-cache", action="store_true", help="Save encrypted text checkpoints for two Dynamic NemoChonk slots")
     # The same flags as llama-server, but the Strata server takes these
     # defaults in its sampling block, not on the native engine command line.
     sampling = ap.add_argument_group("sampling")
