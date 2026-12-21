@@ -66,7 +66,7 @@ while True:
         slot, limit = int(f[1]), int(f[2])
         prompt = [int(t) for t in f[-1].split(',')]
         keys = f[3:-1]
-        if any(k.split('=')[0] not in ('temperature','top_p','top_k','min_p','seed','image','speculative') for k in keys):
+        if any(k.split('=')[0] not in ('temperature','top_p','top_k','min_p','seed','image','speculative','tool_json') for k in keys):
             emit('ERR unsupported native sampling key'); continue
         for key in keys:
             if key.startswith('image='):
@@ -106,6 +106,8 @@ while True:
             if not state['tokens'] or token == 2:
                 held[slot] = state['prompt'] + state['out'][:-1]
                 finish = 'stop' if token == 2 else 'length'
+                if '--fail-grammar-first' in args and serial == 1:
+                    finish = 'tool_json_error'
                 emit(f"BDONE {slot} {len(state['out'])} {finish} 7 read=5 hits=5 lookups=7")
                 log('done', slot=slot)
                 del active[slot]

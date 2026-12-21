@@ -148,6 +148,7 @@ COPY strata-ncx-vision.patch strata-ncx-server.patch /dl/
 RUN apt-get update && apt-get install -y --no-install-recommends patch \
     && patch --batch --fuzz=0 -p1 -d /out/opt/strata < /dl/strata-ncx-vision.patch \
     && patch --batch --fuzz=0 -p1 -d /out/opt/strata < /dl/strata-ncx-server.patch
+COPY ncx_tools.py ncx_tool_schema.py /out/opt/strata/terminal/serve/
 
 # Build the pack runtime (ncx, not the GGUF target) against the same source
 # as the server. Keep the release's isolated HIP libraries and kernel tables.
@@ -160,7 +161,7 @@ WORKDIR /src
 COPY --from=strata-dl /dl/src.tgz /tmp/src.tgz
 RUN tar -xzf /tmp/src.tgz --strip-components=1 --wildcards '*/engine'
 COPY strata-ncx-engine.patch /tmp/
-COPY ncx_store.hpp engine/src/nemochonk/ncx/
+COPY ncx_store.hpp ncx_tool_json.hpp engine/src/nemochonk/ncx/
 # Host translation units include HIP's BF16 types and need Clang builtins too.
 RUN patch --batch --fuzz=0 -p1 < /tmp/strata-ncx-engine.patch \
     && HIP_PATH="$(hipconfig -R)" cmake -G Ninja -S engine/src/nemochonk/hip -B build \
@@ -240,6 +241,7 @@ COPY --from=ncx-build /src/build/strata-nemochonk /opt/strata/nemochonk/strata-n
 RUN LD_LIBRARY_PATH=/opt/strata/nemochonk /opt/strata/nemochonk/strata-nemochonk --version
 RUN python3 -m venv /opt/strata/venv \
     && /opt/strata/venv/bin/pip install --no-cache-dir -r /opt/strata/terminal/requirements.txt \
+       jsonschema==4.26.0 jsonschema-specifications==2025.9.1 referencing==0.37.0 attrs==26.1.0 rpds-py==2026.9.1 \
     && STRATA_COMPONENTS_DIR=/opt/strata/components /opt/strata/venv/bin/python -I -c \
        "import sys; sys.path.insert(0, '/opt/strata/terminal'); import setup; from serve import server; \
         from strata_control import qwen4_family as f, nemochonk_fit as n; from _paths import add_gguf_py; add_gguf_py(); import gguf; \
@@ -282,6 +284,7 @@ RUN --mount=type=bind,source=tests,target=/ncx-tests \
     TMPDIR="$(mktemp -d)"; export TMPDIR; \
     trap 'rm -rf "$TMPDIR"' EXIT; \
     /opt/strata/venv/bin/python /ncx-tests/test_strata_ncx_slots.py; \
+    /opt/strata/venv/bin/python /ncx-tests/test_ncx_tools.py; \
     test ! -e /tmp/strata-nemochonk-images
 EXPOSE 8080
 HEALTHCHECK CMD ["curl", "-fsS", "http://127.0.0.1:8080/health"]
