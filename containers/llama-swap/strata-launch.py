@@ -12,6 +12,7 @@ import json
 import os
 import resource
 import shutil
+import struct
 import sys
 from pathlib import Path
 
@@ -164,6 +165,7 @@ def configure_nemochonk(cfg, opt):
     # No peer flags: the shipped HIP NCX peer implementation is a stub.
     cfg[nc.RESOURCE_PROFILE_KEY] = "work"
     cfg["env"] = {"NCX_RAM_KEEP_GIB": str(nc.RAM_KEEP_MAX_GIB)}
+    cfg["env"]["NCX_TOOL_TOKENIZER"] = str(tokenizer / "tool-vocab-v1.bin")
     if opt.no_weighted_prefill:
         cfg["env"]["NCX_WEIGHTED_PREFILL"] = "0"
     if opt.no_tail_cache:
@@ -193,6 +195,22 @@ def configure_nemochonk(cfg, opt):
             cfg["env"]["NCX_SNAPSHOT_DIR"] = str(Path(opt.cache).absolute() / "snapshots")
 
 
+def write_tool_vocab(tokenizer, vocab):
+    """Share Strata's exact byte pieces with the native JSON decoder."""
+    from strata_control import nemochonk_family as nc
+
+    for token in (nc.EOS_ID, nc.TOOL_CALLS_ID, nc.ARGS_ID, nc.THINK_ID, nc.THINK_END_ID):
+        if vocab.tokens[token] != nc.TOKEN_TEXTS[token] or vocab.token_types[token] != 3:
+            raise ValueError("Unexpected NemoChonk control token")
+    with (tokenizer / "tool-vocab-v1.bin").open("wb") as out:
+        out.write(struct.pack("<8sII", b"NCXTV1", len(vocab.tokens), nc.SPECIAL_TOKENS))
+        out.write(bytes(4 * nc.SPECIAL_TOKENS))
+        for token in range(nc.SPECIAL_TOKENS, len(vocab.tokens)):
+            piece = vocab.token_bytes(token)
+            out.write(struct.pack("<I", len(piece)))
+            out.write(piece)
+
+
 def prepare_nemochonk(cache, tokenizer, pack):
     """Convert the model's tokenizer offline, never writing beside the pack."""
     from tools import nemochonk_tokenizer as tok
@@ -208,7 +226,8 @@ def prepare_nemochonk(cache, tokenizer, pack):
         fcntl.flock(lock, fcntl.LOCK_EX)
         stamp = cache / "tokenizer-inputs.json"
         inputs = json.dumps([source_key(p) for p in files])
-        outputs = ("vocab.json", "merges.txt", "token_type.json", "tokenizer.json", "chat_template.jinja")
+        outputs = ("vocab.json", "merges.txt", "token_type.json", "tokenizer.json", "chat_template.jinja",
+                   "tool-vocab-v1.bin")
         if (stamp.is_file() and stamp.read_text() == inputs
                 and all((tokenizer / name).is_file() for name in outputs)):
             return
@@ -216,6 +235,7 @@ def prepare_nemochonk(cache, tokenizer, pack):
         if tokenizer.exists():
             shutil.rmtree(tokenizer)
         tok.convert_files(files[0], files[1], tokenizer)
+        write_tool_vocab(tokenizer, tok.load_dir(tokenizer))
         stamp.write_text(inputs)
 
 
