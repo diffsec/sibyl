@@ -9,7 +9,7 @@
 # diagnostics and inference watchdog. sibyl-docker-shim gives Arcane the
 # BuildKit endpoints that Podman lacks. They run on the host, so they are
 # built here.
-FROM cgr.dev/chainguard/go:latest@sha256:6cb5a7c7770325e11dac1b5a4908a47cf7c83110724ace6341ecd1518d5e7378 AS hostd
+FROM cgr.dev/chainguard/go:latest@sha256:f8fda60027ffbcb6beae29a71e6abc21baa4fa5c62997dc33c8f2e3d1b310890 AS hostd
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
