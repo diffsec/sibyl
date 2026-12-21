@@ -5,7 +5,7 @@ merged patch plus a row separator. See ncx_vision_img.cpp and ncx_vision.cu.
 
 --- a/terminal/serve/nemochonk_dialect.py
 +++ b/terminal/serve/nemochonk_dialect.py
-@@ -441,11 +441,20 @@
+@@ -441,13 +441,22 @@
  JSON_OBJECT_SCHEMA = {"anyOf": [{"type": "object"}, {"type": "array"}]}
  
  
@@ -28,6 +28,8 @@ merged patch plus a row separator. See ncx_vision_img.cpp and ncx_vision.cu.
          return None
 +    text = text.replace('{{- msg["content"] | tojson -}}', _TOOL_PARTS)
      return text.replace(_SETTINGS_OLD, _SETTINGS_NEW)
+ 
+ 
 
 --- a/terminal/serve/nemochonk_kind.py
 +++ b/terminal/serve/nemochonk_kind.py
