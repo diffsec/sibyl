@@ -188,6 +188,52 @@ class NativeSlots(unittest.TestCase):
                 self.assertEqual(code, 400)
                 self.assertIn('prediction', str(error))
 
+    def test_approvals_leave_the_long_conversation_warm(self):
+        with tempfile.TemporaryDirectory() as td:
+            h = harness(Path(td), scripts=['OK</s>'])
+            engine = self.direct(h)
+            self.addCleanup(engine.close)
+            (Path(td) / 'release').touch()
+
+            def run(prompt):
+                list(engine.generate(prompt, 8, {}, threading.Event()))
+                return [e for e in events(h) if e['event'] == 'admitted'][-1]
+
+            header = [1001] * 300
+            chat = header + [1002] * 3200
+            first = run(chat)
+            # A template match, repeated approval and larger tool check
+            # must all leave the chat's original slot available.
+            for size in (406, 406, 2259):
+                side = run(header + [1003] * (size - len(header)))
+                self.assertNotEqual(first['slot'], side['slot'])
+            resumed = run(chat + [1004])
+            self.assertEqual(resumed['slot'], first['slot'])
+            self.assertGreaterEqual(resumed['reused'], len(chat))
+
+    def test_ncx_cache_pressure_and_busy_slots(self):
+        with tempfile.TemporaryDirectory() as td:
+            engine = self.direct(harness(Path(td)))
+            self.addCleanup(engine.close)
+            short = [11] * 1600
+            chat = short + [12] * 1200
+            other = [13] * 3700
+            with engine.slot_cv:
+                engine.slot_held[:] = [other, chat]
+                engine.slot_used[:] = [1, 2]
+                # No empty slot: protect the larger cache, not the newer one.
+                self.assertEqual(engine.pick_slot([14] * 350), 1)
+                self.assertEqual(engine.pick_slot(other[:-10] + [15]), 0)
+                engine.slot_held[0] = []
+                # Even a long shared instruction block is not a reason
+                # to sacrifice the chat for a small auxiliary request.
+                self.assertEqual(engine.pick_slot(short + [16]), 0)
+                self.assertEqual(engine.pick_slot(chat + [17]), 1)
+                engine.slot_busy[0] = True
+                self.assertEqual(engine.pick_slot(short), 1)
+                engine.slot_busy[1] = True
+                self.assertIsNone(engine.pick_slot(short))
+
     def test_http_image_path_survives_admission_and_bad_request_recovers(self):
         image = picture()
         with tempfile.TemporaryDirectory(prefix='ncx images ') as td:
