@@ -151,6 +151,9 @@ class ToolSchemas:
             # Never expose declarations, schemas, argument data or resolver URLs.
             raise ValueError("Invalid tool declarations.") from None
 
+    def __bool__(self):
+        return bool(self._validators)
+
     def parse(self, raw: str):
         """Decode one complete JSON value, without normalization or repair."""
         try:
