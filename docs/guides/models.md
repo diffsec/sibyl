@@ -353,6 +353,8 @@ On the AMD variant, the Strata engine runs the `.strata` packs of `strata-engine
 
 On AMD, choose `Compact` (35.53 GiB) or `Ultra` (47.22 GiB) from [the Strata repository](https://huggingface.co/strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata). Start with Compact for less traffic between RAM and the GPU. The download includes the tokenizer and vision companion. The optional DMTP5 drafter is not enabled.
 
+With the vision companion, chat requests can include screenshots in tool results as well as images in user messages. Send screenshots as `image_url` parts alongside the tool's text, not as base64 inside a JSON string.
+
 The HIP engine uses one GPU. **Span does not pool the cards**: it selects GPU 0. Pin the model to choose another GPU. Experts that do not fit use system RAM or disk. Context defaults to 32,768 tokens per request; an explicit size must be between 4,096 and 1,048,576.
 
 For two active chats, set **Parallel requests** to `2`. The chats share weights, not context. Long prompts normally take turns reading full chunks. When the shorter prompt has at most one base chunk left to read, it normally goes first. This includes a short follow-up to a cached conversation. Once one chat starts replying, the other reads smaller chunks between bursts of reply tokens. Two replies alternate tokens. A third request waits.
