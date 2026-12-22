@@ -1,0 +1,115 @@
+--- a/engine/src/nemochonk/ncx/ncx_serve.inc
++++ b/engine/src/nemochonk/ncx/ncx_serve.inc
+@@ -80,6 +80,22 @@
+     return i;
+ }
+ 
++// Image placeholder IDs do not identify their embeddings. Only the text
++// before the first one is reusable, even for a replacement of the same size.
++static size_t ncx_text_limit(const std::vector<int>& ids, bool image, bool batch) {
++    if (!image) return ids.size();
++    return batch ? (size_t)(std::find(ids.begin(), ids.end(), 10) - ids.begin()) : 0;
++}
++
++static const NcxCkpt* ncx_prefix(const std::vector<NcxCkpt>& cks, const std::vector<int>& ids, size_t limit) {
++    const NcxCkpt* best = nullptr;
++    for (const auto& c : cks) {
++        const size_t n = c.toks.size();
++        if (n <= limit && (!best || n > best->toks.size()) && ncx_lcp(c.toks, ids, n) == n) best = &c;
++    }
++    return best;
++}
++
+ // host sampler over the top candidates of one logits row (temperature, top_k, top_p, min_p)
+ static int ncx_sample(const std::vector<float>& lg, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
+     const int NC = 512;
+@@ -226,6 +242,7 @@
+         uint64_t clock = 0, seq = 0;
+         uint64_t hits = 0, misses = 0;
+         bool cur_img = false, reading = false;
++        size_t text_limit = 0;
+         bool speculative = false;
+         size_t prompt_size = 0;
+         bool dirty = false;
+@@ -292,8 +309,8 @@
+         auto& cks = s.cks;
+         auto& live = s.live;
+         auto& clock = s.clock;
+-        const bool cur_img = s.cur_img;
+-        if (!prefix_cache || max_ckpts <= 0 || cur_img || e.pos < 16 || live.size() < (size_t)e.pos) return;
++        if (!prefix_cache || max_ckpts <= 0 || e.pos < 16 || live.size() < (size_t)e.pos ||
++            (s.cur_img && (size_t)e.pos > s.text_limit)) return;
+         for (auto& c : cks) {
+             if (c.toks.size() == (size_t)e.pos && ncx_lcp(c.toks, live, c.toks.size()) == c.toks.size()) {
+                 c.used = ++clock;
+@@ -417,13 +434,17 @@
+         auto cancelled = [&]() { return q.cancel[b].load() >= s.seq; };
+         auto finish = [&](const char* reason) {
+             if (pause.owner == b) {
+-                // Some layers advanced and others did not. Never checkpoint
+-                // that state or use it as the start of the next request.
++                // Partial layers have only appended KV. Restore a committed
++                // recurrent state, never snapshot the interrupted chunk.
+                 pause.owner = -1;
+                 pause.next = 0;
+                 ++e.layer_discards;
+-                e.reset();
+-                s.cks.clear();
++                if (auto* saved = ncx_prefix(s.cks, s.live, (size_t)e.pos)) {
++                    ncx_ckpt_restore(e, *saved);
++                } else {
++                    e.reset();
++                    s.cks.clear();
++                }
+                 e.pp_report();
+             }
+             e.pp_end();  // cancellation, zero output or early stop
+@@ -436,8 +457,11 @@
+             s.dirty = disk && !s.speculative && !s.cur_img && !s.reading && s.generated > 0 &&
+                       s.prompt_size > min_snapshot && (std::strcmp(reason, "stop") == 0 || std::strcmp(reason, "length") == 0);
+             s.seq = 0;
+-            std::printf("BDONE %d %d %s %.2f read=%.2f hits=%llu lookups=%llu\n", b, s.generated, reason,
+-                        elapsed - s.read_ms, s.read_ms, (unsigned long long)s.hits, (unsigned long long)(s.hits + s.misses));
++            // Only committed checkpoints are useful for routing a retry.
++            size_t held = 0;
++            if (!s.speculative) for (const auto& c : s.cks) held = std::max(held, c.toks.size());
++            std::printf("BDONE %d %d %s %.2f read=%.2f hits=%llu lookups=%llu held=%zu\n", b, s.generated, reason,
++                        elapsed - s.read_ms, s.read_ms, (unsigned long long)s.hits, (unsigned long long)(s.hits + s.misses), held);
+             std::fflush(stdout);
+         };
+         auto forward = [&](const int* ids, int count, Engine::LayerPause* slice = nullptr) {
+@@ -677,6 +701,7 @@
+         s.dirty = false;
+         s.speculative = speculative;
+         s.prompt_size = ids.size();
++        s.text_limit = ncx_text_limit(ids, has_img, batch);
+         cur_img = has_img;
+         e.img_active = false;
+         if (has_img) {
+@@ -707,17 +732,8 @@
+             e.img_count = total;
+             e.img_next = 0;
+             e.img_active = true;
+-            cks.clear();   // the KV of an image prompt is not described by token ids alone
+-            live.clear();
+         }
+-        if (prefix_cache && !has_img) {
+-            for (auto& c : cks) {
+-                const size_t pc = c.toks.size();
+-                if (pc >= ids.size()) continue;
+-                if (ncx_lcp(c.toks, ids, pc) < pc) continue;
+-                if (!best || pc > best->toks.size()) best = &c;
+-            }
+-        }
++        if (prefix_cache) best = ncx_prefix(cks, ids, std::min(s.text_limit, ids.size() - 1));
+         const double t0 = now_s();
+         if (disk && !has_img && !speculative && ids.size() > min_snapshot) {
+             ncxdisk::State state;
+@@ -775,6 +791,7 @@
+             s.tail = tail_cache && !has_img && (int)live.size() - reused > tmax &&
+                      (int)live.size() - prior > 512 ? (int)live.size() - 64 : 0;
+             s.reading = true;
++            if (has_img && prefix_cache && s.text_limit >= 16) s.tail = (int)s.text_limit;
+             s.started = t0;
+             if (has_img) {
+                 s.image = std::move(e.img_emb);

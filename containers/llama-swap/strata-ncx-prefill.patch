@@ -1,0 +1,169 @@
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -2001,6 +2001,20 @@
+         if self.gen == born and self.alive():
+             self._silent(what)
+ 
++    @staticmethod
++    def _held_after(fields, prompt, stream):
++        """Prefer the engine's committed prefix over the legacy last-token estimate."""
++        if fields[3:4] == ["nonfinite"]:
++            return []
++        for field in fields[5:]:
++            if field.startswith("held="):
++                value = field[5:]
++                tokens = stream or prompt
++                if value.isdecimal() and len(value) <= 9 and int(value) <= len(tokens):
++                    return tokens if int(value) == len(tokens) else tokens[:int(value)]
++                return []
++        return stream[:-1] if stream else []
++
+     def _release_slot_when_done(self, slot: int, stream: list[int] | None = None, born: int | None = None):
+         """A slot whose consumer left (a stop token, a stop string, a disconnect): BSTOP it and free it once the engine
+         says BDONE (in the background).  `stream`: the prompt and every token of it so far - with the tokens still to
+@@ -2015,6 +2029,7 @@
+         except EngineDied:
+             pass
+         q, busy, held = self.slot_q[slot], self.slot_busy, self.slot_held   # this process's: restart() replaces them
++        prompt = self.slot_prompt[slot] if self._ncx_slots else []
+         releasing, claims = self.slot_releasing, self.slot_claims
+         if self.gen != born:     # #5657: a restart came in since the check above (its number moves before its objects
+             return               # do): these sets may be the NEW engine's, whose request holds this slot number now
+@@ -2054,7 +2069,7 @@
+                 # #4451: no BDONE in the quarantine from an engine that still runs: the slot is NOT handed on with its
+                 # lines still to come - the engine is ended instead (a dead engine's slots are free by being gone)
+                 self._end_out_of_step(born, "the engine did not end a stopped batch slot (BSTOP) in time")
+-            held[slot] = tail[:-1] if stream and tail else []
++            held[slot] = self._held_after(line.split(), prompt, tail if stream else None) if confirmed else []
+             with self.slot_cv:
+                 busy[slot] = False
+                 releasing.discard(slot)
+@@ -2371,7 +2386,7 @@
+             if self.preparing is cancel:
+                 self.preparing = None
+ 
+-    def _ncx_admit(self, prompt, cancel):
++    def _ncx_admit(self, prompt, cancel, patience_until=None):
+         # Recheck the reservation after tokenisation and control acquisition.
+         if getattr(cancel, "_sibyl_prepare", False):
+             b = self._spare()
+@@ -2379,7 +2394,7 @@
+                 raise ModelBusy("summary preparation yielded to interactive work")
+             cancel._sibyl_slot = b
+             return b
+-        b = self.pick_slot(prompt)
++        b = self.pick_slot(prompt, patience_until=patience_until)
+         if self.preparing is not None:
+             # Do not force an unrelated foreground request into the other
+             # agent's long chat. Let BSTOP drain the speculative slot first.
+@@ -2569,7 +2584,7 @@
+                                 raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                             patience = pick_t0 + self.OWN_SLOT_WAIT_S
+                             with self.slot_cv:
+-                                slot = self._ncx_admit(prompt, cancel) if native_slots else self.pick_slot(prompt, patience_until=patience)
++                                slot = self._ncx_admit(prompt, cancel, patience) if native_slots else self.pick_slot(prompt, patience_until=patience)
+                                 if slot is not None:
+                                     self.slot_busy[slot] = True
+                                     self.slot_claims.add(slot)
+@@ -2728,6 +2743,10 @@
+                             first_token=(first_at or time.time()) if adm_tok else None, generated=len(out))
+                 if native_slots:
+                     live["prompt_read"] = self.last["prompt_read"] = 0
++                    report = getattr(cancel, "_sibyl_progress", False)
++                    if report:
++                        cancel._sibyl_read = dict(read=0, total=len(prompt), cached=self.last.get("reused", 0))
++                        yield None
+                 gen0 = len(out) - 1 if adm_tok else len(out)   # the admission's own token: the slot feeds it first
+                 going_solo = False
+                 slot_beat = time.monotonic()
+@@ -2755,9 +2774,13 @@
+                         if cancel.is_set() and not stop_sent:
+                             self._send_for(born, f"BSTOP {slot}")
+                             stop_sent = True
+-                        if time.monotonic() - slot_beat >= 10.0:
++                        if report and not stop_sent:
++                            cancel._sibyl_read = dict(read=live["prompt_read"], total=len(prompt), cached=self.last.get("reused", 0))
+                             slot_beat = time.monotonic()
+                             yield None
++                        elif time.monotonic() - slot_beat >= 10.0:
++                            slot_beat = time.monotonic()
++                            yield None
+                         continue
+                     slot_beat = time.monotonic()
+                     if line.startswith("BT "):
+@@ -2782,7 +2805,8 @@
+                         self._apply_bdone(f)
+                         admission_pending = False
+                         # what the slot's sessions hold now: the prompt and every token fed (all but the last one)
+-                        self.slot_held[slot] = list(prompt) + out[gen0:-1] if len(out) > gen0 else []
++                        stream = prompt + out[gen0:] if len(out) > gen0 else None
++                        self.slot_held[slot] = self._held_after(f, prompt, stream)
+                         if getattr(cancel, "_sibyl_prepare", False):
+                             self.slot_held[slot] = []
+                             if cancel.is_set() or f[3:4] == ["cancel"]:
+@@ -2886,8 +2910,8 @@
+                 live_slots[slot] = None
+                 used[slot] = time.time()
+                 if phase == "slot" and bdone_in:
+-                    stream = list(prompt) + out[gen0:] if gen0 is not None and len(out) > gen0 else None
+-                    held[slot] = stream[:-1] if stream else []     # as the BDONE wait leaves it
++                    stream = prompt + out[gen0:] if gen0 is not None and len(out) > gen0 else None
++                    held[slot] = self._held_after(bd.split(), prompt, stream)
+                     with self.slot_cv:
+                         busy[slot] = False
+                         claims.discard(slot)
+@@ -2982,6 +3006,13 @@
+         """A free slot for `prompt` (the caller holds slot_cv): the one whose held tokens are the longest start of the
+         prompt (the engine then reads only the rest), else an empty one, else the one used longest ago - so the
+         conversations other slots hold stay for their next turns.  None: every slot is busy."""
++        if self._ncx_slots and patience_until is not None and time.monotonic() < patience_until:
++            # A disconnected client can retry before BSTOP drains. Do not
++            # evict the other conversation while its own slot is freeing.
++            for b in self.slot_releasing:
++                sp = self.slot_prompt[b]
++                if len(sp) >= self.SIDE_REQUEST_MIN and len(prompt) >= len(sp) and prompt[:len(sp)] == sp:
++                    return None
+         if patience_until is not None and getattr(self, "inkling_engine", False) and time.monotonic() < patience_until:
+             # a second pass of a request (the thinking budget's wrap-up: the prompt plus what the first pass wrote plus the wrap-up) arrives while
+             # the first pass's slot is still being released: it waits for that slot, instead of taking the only free one (the chat's) and wiping it
+@@ -7736,6 +7767,8 @@
+     # llama.cpp's flag, and its default: a client that wants prompt progress asks for it, and nothing changes for one
+     # that does not.  Strata already sends a keep-alive comment on every PP line, so this only fills that line in.
+     want_progress = bool(req.get("return_progress"))
++    if req.get("stream") is True and req.get("sibyl_progress") is True:
++        cancel._sibyl_progress = True
+ 
+     def chunk(delta, finish=None):
+         return {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
+@@ -7770,6 +7803,13 @@
+         if kind == "ping":
+             # a PP line: the prompt is being read and there is nothing to say yet.  It used to be only the SSE comment;
+             # now it carries the progress when the client asked, and stays the comment when there is nothing to report.
++            reading = getattr(cancel, "_sibyl_read", None)
++            if reading is not None:
++                cancel._sibyl_read = None
++                if not opened:
++                    yield {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
++                           "choices": [], "sibyl_progress": reading}
++                    continue
+             pp = prompt_progress(svc) if want_progress else None
+             if pp is not None:
+                 yield from first()
+@@ -7854,7 +7894,7 @@
+             if buffered is None:
+                 yield chunk
+                 continue
+-            progress = chunk is not None and "prompt_progress" in chunk
++            progress = chunk is not None and ("prompt_progress" in chunk or "sibyl_progress" in chunk)
+             if chunk is not None and not progress and (chunk.get("choices") or [{}])[0].get("delta", {}).get("tool_calls"):
+                 yield from buffered
+                 yield chunk
+@@ -9133,7 +9173,7 @@
+                 for item in items:
+                     if item is not None:
+                         if api == "openai":
+-                            delta = item["choices"][0]["delta"]
++                            delta = (item["choices"] or [{}])[0].get("delta", {})
+                             content, reasoning = delta.get("content", ""), delta.get("reasoning_content", "")
+                             usage, timings = item.get("usage"), item.get("timings")
+                         elif api == "responses":
