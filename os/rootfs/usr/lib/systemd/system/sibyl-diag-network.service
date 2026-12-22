@@ -1,0 +1,24 @@
+[Unit]
+Description=Sibyl startup Ethernet transmit stall detection and recovery
+ConditionPathIsDirectory=/sys/bus/pci/drivers/r8169
+After=NetworkManager.service systemd-tmpfiles-setup.service
+Before=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/sibyl-diag network-boot
+TimeoutStartSec=85s
+TimeoutStopSec=5s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+# The PCI driver's bind/unbind and the device reset attribute need writable sysfs.
+ProtectSystem=strict
+ReadWritePaths=/var/lib/sibyl-diag
+RuntimeDirectory=sibyl-diag-network
+RuntimeDirectoryPreserve=yes
+MemoryMax=128M
+
+[Install]
+WantedBy=network-online.target

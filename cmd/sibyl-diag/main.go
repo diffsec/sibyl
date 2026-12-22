@@ -41,7 +41,7 @@ Commands:
                          show or set upload consent
   safe-mode [on|off]     show, set or clear safe mode
 
-Started by systemd: metrics, watchdog, boot-check, clean-shutdown, upload-pending
+Started by systemd: metrics, watchdog, boot-check, network-boot, clean-shutdown, upload-pending
 `
 
 func main() {
@@ -73,6 +73,8 @@ func run(ctx context.Context, d *diag.Diag, cmd string, args []string) error {
 		return d.RunMetrics(ctx)
 	case "watchdog":
 		return d.RunWatchdog(ctx)
+	case "network-boot":
+		return d.NetworkBoot(ctx)
 	case "boot-check":
 		// Finish before the unit's TimeoutStartSec, so that systemd runs
 		// ExecStop at the next clean shutdown.
