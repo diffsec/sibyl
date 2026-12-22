@@ -24,6 +24,16 @@ import (
 // keeps its tail, where the failure is.
 const maxCaptureFile = 20 << 20
 
+func (d *Diag) incidentMetadata(now time.Time, reason string, details map[string]any) map[string]any {
+	safe, why := d.SafeMode()
+	return map[string]any{
+		"reason": reason, "details": details, "time": now, "boot_id": d.bootID(),
+		"device_id": d.DeviceID(), "version": d.readShare("version"),
+		"gpu_variant": d.readShare("gpu-variant"), "image_tag": d.readShare("image-tag"),
+		"safe_mode": safe, "safe_mode_reason": why,
+	}
+}
+
 // Capture records an incident and returns its directory. A failed step does
 // not stop the others. The errors go to capture-errors.txt.
 func (d *Diag) Capture(ctx context.Context, reason string, details map[string]any, previousBoot bool) (string, error) {
@@ -65,14 +75,8 @@ func (d *Diag) Capture(ctx context.Context, reason string, details map[string]an
 		return cmd(time.Minute, "setpriv", AsSibyl("podman", args...)...)
 	}
 
-	safe, why := d.SafeMode()
 	step("incident.json", func() (any, error) {
-		return map[string]any{
-			"reason": reason, "details": details, "time": now, "boot_id": d.bootID(),
-			"device_id": d.DeviceID(), "version": d.readShare("version"),
-			"gpu_variant": d.readShare("gpu-variant"), "image_tag": d.readShare("image-tag"),
-			"safe_mode": safe, "safe_mode_reason": why,
-		}, nil
+		return d.incidentMetadata(now, reason, details), nil
 	})
 	if previousBoot {
 		step("journal-previous-boot.txt", journal("-b", "-1", "-n", "20000"))

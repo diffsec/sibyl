@@ -17,6 +17,7 @@ This document describes failure capture, performance metrics, the hardware inven
 | Unit | Command | Purpose |
 |---|---|---|
 | `sibyl-diag-boot.service` | `boot-check`, and `clean-shutdown` at stop | Finds an unclean shutdown, and sets safe mode after a boot loop. Runs before `user@1001.service`. |
+| `sibyl-diag-network.service` | `network-boot` | Checks for a stalled onboard Ethernet controller while NetworkManager starts. |
 | `sibyl-diag-metrics.service` | `metrics` | Samples the GPUs, the host and llama-server. Sandboxed, writes only `/var/lib/sibyl-diag`. |
 | `sibyl-diag-watchdog.service` | `watchdog` | Probes inference and climbs the recovery ladder. |
 | `sibyl-diag-upload.timer` | `upload-pending` | Sends queued bundles every hour, in automatic mode only. |
@@ -87,6 +88,14 @@ The box keeps 50 incidents or 2 GB, whichever limit it reaches first. `sudo siby
 ## Hardware inventory
 
 `sudo sibyl-diag hardware` prints the Sibyl version, image tag and variant, OS release, kernel and command line, the bootc image and digest of the booted, staged and rollback slots, CPU model and relevant flags, memory, board and BIOS, each GPU from `gpu.Detect` with its VBIOS, disks, watchdog devices, pstore backend, EFI and Secure Boot state. It leaves out serial numbers, MAC addresses and the machine ID.
+
+## Ethernet recovery at startup
+
+When Sibyl boots but cannot transmit, SSH and the console look just as unavailable as during a kernel hang. After reconnecting, run `sudo sibyl-diag incidents` and look for `network-tx-stall`. Read that incident's `incident.json` under `/var/lib/sibyl-diag/incidents/` for the boot ID, image, interface, PCI address, transmit counters and recovery outcome. `journalctl -b <boot-id> -u sibyl-diag-network.service` shows the sequence. Compare it with `journalctl -k -b <boot-id> -g 'NETDEV WATCHDOG'`. A later unclean shutdown can be the result of a manual reset rather than the original fault.
+
+The check runs alongside NetworkManager's startup wait and finishes before the network-dependent first boot tasks. It targets the Gigabyte onboard Realtek RTL8168h (`10ec:8168`, subsystem `1458:e000`, revision `15`, driver `r8169`). Within the first minute it needs carrier, at least three queue 0 transmit timeouts, a rising timeout count and no transmitted packet progress between samples. A missing DHCP lease alone never triggers a reset.
+
+Sibyl records a small local incident before touching the controller. It only resets a dedicated PCI bus with one endpoint, no stacked interfaces, and an autoconnecting DHCP profile still waiting for IP configuration with no global address. It unbinds that device, requests a reset and rebinds even if the reset fails. NetworkManager can autoconnect or retry the original profile. `address-restored` means carrier and a global IPv4 address returned with no new queue timeout, not that an external service answered. There is at most one attempt per boot, never a host reboot. To disable the check, mask `sibyl-diag-network.service`.
 
 ## Watchdog
 
