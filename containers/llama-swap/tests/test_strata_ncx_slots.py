@@ -22,7 +22,7 @@ from unittest import mock
 TERMINAL = Path(os.environ.get("STRATA_TERMINAL", "/opt/strata/terminal"))
 sys.path[:0] = [str(TERMINAL), str(TERMINAL / "tools")]
 from serve import nemochonk_kind, server
-from serve.test_nemochonk_serve_e2e import Harness, get_json, post_error, post_json
+from serve.test_nemochonk_serve_e2e import Harness, get_json, post_error, post_json, post_sse
 
 
 NATIVE = r'''import json, pathlib, queue, sys, threading, time
@@ -57,7 +57,9 @@ while True:
         if slot in active:
             state = active.pop(slot)
             held[slot] = state['prompt'] + state['out'][:-1] if state['out'] else []
-            emit(f"BDONE {slot} {len(state['out'])} cancel 0 read=3 hits=1 lookups=2")
+            if '--retain' in args:
+                held[slot] = state['prompt'][:4096]
+            emit(f"BDONE {slot} {len(state['out'])} cancel 0 read=3 hits=1 lookups=2 held={len(held[slot])}")
     elif line:
         f = line.split()
         log('command', head=f[:-1], prompt=f[-1])
@@ -93,7 +95,7 @@ while True:
         emit(f'BADM {slot} 1')
         # Keep the first read in flight while the later one can finish.
         active[slot]['held'] = '--hold-first' in args and serial == 1
-        count = 1 if active[slot]['held'] else len(prompt) - reused
+        count = (4096 if '--retain' in args else 1) if active[slot]['held'] else len(prompt) - reused
         emit(f'BPP {slot} {count}')
         log('admitted', slot=slot, reused=reused, active=sorted(active))
     if release.exists():
@@ -247,6 +249,61 @@ class NativeSlots(unittest.TestCase):
             resumed = run(chat + [1004])
             self.assertEqual(resumed['slot'], first['slot'])
             self.assertGreaterEqual(resumed['reused'], len(chat))
+
+    def test_stream_prefill_is_opt_in_and_separates_cached_work(self):
+        with tempfile.TemporaryDirectory() as td:
+            h = harness(Path(td), scripts=['Answer.</s>'])
+            (Path(td) / 'release').touch()
+            with h:
+                self.addCleanup(h.proc.stdout.close)
+                url = h.base + '/v1/chat/completions'
+                req = {'messages': [{'role': 'user', 'content': 'go' * 1500}]}
+                plain = post_sse(url, req)
+                self.assertFalse(any('sibyl_progress' in c for c in plain))
+                items = post_sse(url, dict(req, sibyl_progress=True, stream_options={'include_usage': True}))
+                frames = [c for c in items if 'sibyl_progress' in c]
+                self.assertTrue(all(c['choices'] == [] for c in frames))
+                start, end = [c['sibyl_progress'] for c in frames]
+                self.assertGreater(start['cached'], 0)
+                self.assertEqual(start['read'], 0)
+                self.assertEqual(end['read'] + end['cached'], end['total'])
+                self.assertEqual(end['total'], items[-1]['usage']['prompt_tokens'])
+                self.assertEqual(''.join(c['choices'][0]['delta'].get('content') or ''
+                                         for c in items if c['choices']).strip(), 'Answer.')
+
+    def test_disconnect_keeps_only_committed_checkpoint_for_retry(self):
+        with tempfile.TemporaryDirectory() as td:
+            h = harness(Path(td), extra=['--hold-first', '--retain'])
+            engine = self.direct(h)
+            self.addCleanup(engine.close)
+            prompt = [1100] * 9000
+            cancel = threading.Event()
+            cancel._sibyl_progress = True
+            request = engine.generate(prompt, 128, {}, cancel)
+            for _ in request:
+                if getattr(cancel, '_sibyl_read', {}).get('read') == 4096:
+                    break
+            request.close()
+            until(lambda: not any(engine.slot_busy))
+            self.assertIn(prompt[:4096], engine.slot_held)
+            (Path(td) / 'release').touch()
+            list(engine.generate(prompt, 128, {}, threading.Event()))
+            self.assertEqual(engine.last['reused'], 4096)
+            self.assertEqual(engine.last['prompt_read'], 4904)
+
+    def test_retry_waits_only_for_own_draining_slot(self):
+        with tempfile.TemporaryDirectory() as td:
+            engine = self.direct(harness(Path(td)))
+            self.addCleanup(engine.close)
+            prompt = [1100] * 4096
+            with engine.slot_cv:
+                engine.slot_prompt[0] = prompt
+                engine.slot_busy[0] = True
+                engine.slot_releasing.add(0)
+                deadline = time.monotonic() + 2
+                self.assertIsNone(engine.pick_slot(prompt, deadline))
+                self.assertEqual(engine.pick_slot([1101] * 4096, deadline), 1)
+                self.assertEqual(engine.pick_slot(prompt, time.monotonic() - 1), 1)
 
     def test_ncx_cache_pressure_and_busy_slots(self):
         with tempfile.TemporaryDirectory() as td:
