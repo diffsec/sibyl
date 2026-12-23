@@ -212,6 +212,36 @@ func TestNemoChonkStack(t *testing.T) {
 	checkSlotCommands(t, f, map[string]string{id: "--parallel 2 --kv int8", "nano.chat": "--parallel 2 --kv int8"})
 }
 
+func TestNemoChonkPeerReservation(t *testing.T) {
+	f := newFixture(t)
+	const id = "nemochonk-nano-95b-a7b-compact"
+	write(t, filepath.Join(f.paths.Models, id, "NemoChonk-Nano-95B-A7B-Compact.strata"), "pack")
+	raw, err := json.Marshal(Measurement{Model: id, ImageTag: f.server.ImageTag, StrataKV: "int8", Parallel: 2,
+		StrataPrefill: 2048, StrataDynamicPrefill: true, Contexts: []int{32768}, Bytes: [][]int64{{20 << 30, 0}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, f.paths.measureFile(id), string(raw))
+	m := models.Model{ID: id, Engine: models.EngineStrata, Family: models.StrataNemoChonk}
+	hw := hardware.Config{GPUs: []int{0, 1}}
+	cards := []gpu.GPU{{Index: 0, VRAMTotal: 24 << 30}, {Index: 1, VRAMTotal: 24 << 30}}
+	settings := models.Settings{Layout: "gpu:0", CtxSize: 32768, Parallel: 2, StrataKV: "int8", StrataDynamicPrefill: true, Args: []string{"--hip-peer"}}
+	fit := func(held int64) chatFit {
+		_, cf := f.server.stackChat(m, settings, 0, hw, cards, map[int]int64{1: held}, nil)
+		return cf
+	}
+	if cf := fit(11 << 30); cf.err != nil || cf.perGPU[1] != 8<<30 || cf.perGPU[0] != 20<<30 {
+		t.Fatalf("peer and primary budget: %+v", cf)
+	}
+	if cf := fit(17 << 30); cf.err == nil || !strings.Contains(cf.err.Error(), "--hip-peer") {
+		t.Fatalf("peer cannot crowd out companions: %+v", cf)
+	}
+	settings.Args = nil
+	if cf := fit(17 << 30); cf.err != nil || cf.perGPU[1] != 0 {
+		t.Fatalf("single card: %+v", cf)
+	}
+}
+
 func TestNemoChonkPrefillStack(t *testing.T) {
 	f := newFixture(t)
 	for _, addr := range []string{"0000:03:00.0", "0000:83:00.0"} {

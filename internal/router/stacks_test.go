@@ -38,7 +38,7 @@ func (f *fakeAudio) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, f.running)
 		return
 	case r.URL.Path == "/upstream/hermes.chat/metrics":
-		_, _ = io.WriteString(w, `{"engine":{"sibyl_prepare":1}}`)
+		_, _ = io.WriteString(w, `{"engine":{"sibyl_prepare":1,"sibyl_tool_prefill":1}}`)
 		return
 	case strings.HasPrefix(r.URL.Path, "/upstream/"):
 		f.loads = append(f.loads, strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/upstream/"), "/health"))
@@ -302,9 +302,15 @@ func TestStackChatAndModels(t *testing.T) {
 }
 
 func TestPreparedSummaryRequiresResidentStack(t *testing.T) {
+	for _, key := range []string{"sibyl_prepare", "sibyl_tool_prefill"} {
+		t.Run(key, func(t *testing.T) { checkPreparation(t, key) })
+	}
+}
+
+func checkPreparation(t *testing.T, key string) {
 	srv, local := newStackHarness(t, false)
 	available := func() bool {
-		req, _ := http.NewRequest(http.MethodGet, srv.URL+"/v1/models?sibyl_prepare=hermes", nil)
+		req, _ := http.NewRequest(http.MethodGet, srv.URL+"/v1/models?"+key+"=hermes", nil)
 		req.Header.Set("Authorization", "Bearer "+cloneKey)
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
@@ -312,16 +318,16 @@ func TestPreparedSummaryRequiresResidentStack(t *testing.T) {
 		}
 		defer func() { _ = resp.Body.Close() }()
 		data, _ := io.ReadAll(resp.Body)
-		return bytes.Contains(data, []byte(`"sibyl_prepare":{"version":1}`))
+		return bytes.Contains(data, []byte(`"`+key+`":{"version":1}`))
 	}
-	body := map[string]any{"model": "hermes", "messages": []any{}, "sibyl_prepare": true}
+	body := map[string]any{"model": "hermes", "messages": []any{}, key: true}
 	if !available() {
 		t.Fatal("no capability for the ready stack")
 	}
 	if status, out := postJSON(t, srv, "/v1/chat/completions", cloneKey, body); status != 200 {
 		t.Fatalf("ready: %d %s", status, out)
 	}
-	if got := local.lastBody(t); got["model"] != "hermes.chat" || got["sibyl_prepare"] != true {
+	if got := local.lastBody(t); got["model"] != "hermes.chat" || got[key] != true {
 		t.Fatalf("lost prepare marker: %v", got)
 	}
 	local.mu.Lock()

@@ -1,0 +1,118 @@
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -1233,7 +1233,7 @@
+                 except OSError:
+                     pass
+                 break                           # publish EOF, never the trailing DONE
+-            if line.startswith(("INFO expert_slots=", "INFO snapshot_saves=")):
++            if line.startswith(("INFO expert_slots=", "INFO snapshot_saves=", "INFO hip_peer_device=")):
+                 if self.proc is proc:
+                     self._update_info(line)
+                 continue
+@@ -2130,6 +2130,8 @@
+         entry = [plen, time.monotonic(), new, prompt, cancel]           # (length, arrival, ordered: STRATA_ADMIT_SHORT_FIRST; the prompt and request, for STRATA_COALESCE_PREFILL)
+         with self.slot_cv:
+             self.waiting += 1
++            if new and getattr(self.preparing, "_sibyl_tool_prefill", False) and self.preparing is not cancel:
++                self.preparing.set()
+             self.wait_lens.append(entry)
+             self.arrivals.append(entry[1])
+         beat = time.monotonic()
+@@ -2381,10 +2383,20 @@
+             cancel._sibyl_prepare = True
+             return True
+ 
++    def tool_prefill_available(self, claim=None):
++        with self.slot_cv:
++            if self.preparing is not None or self.waiting or self.admitting or any(self.slot_busy):
++                return False
++            if claim is not None:
++                claim._sibyl_tool_prefill = True
++                self.preparing = claim
++            return True
++
+     def release_prepare(self, cancel):
+         with self.slot_cv:
+             if self.preparing is cancel:
+                 self.preparing = None
++                self.slot_cv.notify_all()
+ 
+     def _ncx_admit(self, prompt, cancel, patience_until=None):
+         # Recheck the reservation after tokenisation and control acquisition.
+@@ -2394,6 +2406,21 @@
+                 raise ModelBusy("summary preparation yielded to interactive work")
+             cancel._sibyl_slot = b
+             return b
++        if getattr(cancel, "_sibyl_tool_prefill", False):
++            if (self.preparing is not cancel or cancel.is_set() or self.waiting or
++                    self.admitting or any(self.slot_busy)):
++                raise ModelBusy("tool prefill yielded to foreground work")
++            # Only extend a committed prefix or take a genuinely empty slot.
++            # Never displace another parked conversation for speculative work.
++            candidates = [b for b in self.slot_order if len(self.slot_held[b]) < len(prompt)
++                          and prompt[:len(self.slot_held[b])] == self.slot_held[b]]
++            if not candidates:
++                raise ModelBusy("no matching tool prefix")
++            return max(candidates, key=lambda b: len(self.slot_held[b]))
++        if getattr(self.preparing, "_sibyl_tool_prefill", False):
++            self.preparing.set()
++            if any(self.slot_busy):
++                return None
+         b = self.pick_slot(prompt, patience_until=patience_until)
+         if self.preparing is not None:
+             # Do not force an unrelated foreground request into the other
+@@ -2807,6 +2834,9 @@
+                         # what the slot's sessions hold now: the prompt and every token fed (all but the last one)
+                         stream = prompt + out[gen0:] if len(out) > gen0 else None
+                         self.slot_held[slot] = self._held_after(f, prompt, stream)
++                        if getattr(cancel, "_sibyl_tool_prefill", False) and (
++                                cancel.is_set() or f[3:4] != ["length"] or not self.slot_held[slot]):
++                            raise ModelBusy("tool prefill preempted or no checkpoint committed")
+                         if getattr(cancel, "_sibyl_prepare", False):
+                             self.slot_held[slot] = []
+                             if cancel.is_set() or f[3:4] == ["cancel"]:
+@@ -6086,6 +6116,7 @@
+             engine["images"] = self.has_vision()
+             if isinstance(self.engine, StrataEngine) and self.engine._ncx_slots:
+                 engine["sibyl_prepare"] = int(self.engine.prepare_available())
++                engine["sibyl_tool_prefill"] = int(self.engine.tool_prefill_available())
+             engine["nemochonk"] = nemochonk_kind.stats_view(getattr(self.engine, "info", None), getattr(self.engine, "last", None), getattr(self.engine, "stat", None), self.totals)
+         if getattr(self.vision, "cpu_note", None):         # the card had no room for the picture reader: the Terminal says so in its summary
+             engine["vision_note"] = self.vision.cpu_note
+@@ -9314,6 +9345,36 @@
+             svc.validate_loop_request(req)                    # ... and an unsupported loop_passes value
+             cancel = threading.Event()
+             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
++            if req.get("sibyl_tool_prefill") is True:
++                engine = svc.engine
++                if (req.get("sibyl_prepare") or req.get("stream") or use_mcp or force or validator
++                        or not messages or messages[-1].get("role") != "tool"
++                        or any(isinstance(m.get("content"), list) and
++                               any(not isinstance(p, dict) or p.get("type") != "text" for p in m["content"])
++                               for m in messages)
++                        or not isinstance(engine, StrataEngine) or not engine._ncx_slots
++                        or not engine.tool_prefill_available(cancel)):
++                    return self._json(409, {"error": {"type": "model_busy", "message": "tool prefill unavailable"}},
++                                      headers={"X-Should-Retry": "false"})
++                self._prepare_engine = engine
++                ids, _, _ = svc.prepare(messages, tools, kw, 1, req=req, cancel=cancel)
++                try:
++                    # Leave the variable closing/template suffix for the real request.
++                    # NCX restores only an exact token match; BGEN limit zero never samples.
++                    if len(ids) < 48:
++                        raise ModelBusy("tool prefix too short")
++                    for token in engine.generate(ids[:-32], 0, {}, cancel):
++                        if token is not None:
++                            raise RuntimeError("unexpected output during tool prefill")
++                    if cancel.is_set():
++                        raise ModelBusy("tool prefill yielded")
++                    n = len(ids) - 32
++                    return self._json(200, {"id": "chatcmpl-prefill", "object": "chat.completion",
++                        "created": int(time.time()), "model": req.get("model", ""),
++                        "choices": [{"index": 0, "message": {"role": "assistant", "content": ""}, "finish_reason": "stop"}],
++                        "usage": {"prompt_tokens": n, "completion_tokens": 0, "total_tokens": n}})
++                finally:
++                    svc.forget_prompt(ids)
+             if req.get("sibyl_prepare") is True:
+                 engine = svc.engine
+                 if not (isinstance(engine, StrataEngine) and engine._ncx_slots and engine.claim_prepare(cancel)):

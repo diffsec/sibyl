@@ -1,0 +1,535 @@
+--- a/engine/src/nemochonk/hip/CMakeLists.txt
++++ b/engine/src/nemochonk/hip/CMakeLists.txt
+@@ -141,3 +141,14 @@
+ set_target_properties(ncx PROPERTIES OUTPUT_NAME strata-nemochonk)
+ set_target_properties(strata-nemochonk PROPERTIES OUTPUT_NAME strata-nemochonk-pr)
+ target_compile_definitions(ncx PRIVATE NCX_VERSION="${NEMOCHONK_VERSION}")
++
++option(NCX_HIP_PEER_TESTS "Build focused HIP peer tests" OFF)
++if(NCX_HIP_PEER_TESTS)
++  add_executable(ncx_hip_peer_plan_test ${_nc_dir}/ncx/ncx_hip_peer_plan_test.cpp)
++  target_include_directories(ncx_hip_peer_plan_test PRIVATE ${_nc_dir}/ncx)
++  set_source_files_properties(${_nc_dir}/ncx/ncx_hip_peer_test.cu PROPERTIES LANGUAGE HIP)
++  add_executable(ncx_hip_peer_test ${_nc_dir}/ncx/ncx_hip_peer_test.cu
++    ${_nc_dir}/ncx/ncx_kernels.cu ${_nc_dir}/ncx/ncx_pack.cpp)
++  target_include_directories(ncx_hip_peer_test PRIVATE ${_nc_dir}/ncx)
++  target_link_libraries(ncx_hip_peer_test PRIVATE nemochonk_core ncx_zstd OpenSSL::Crypto)
++endif()
+--- a/engine/src/nemochonk/ncx/ncx_main.cu
++++ b/engine/src/nemochonk/ncx/ncx_main.cu
+@@ -18,6 +18,7 @@
+ #include "ncx_pack.hpp"
+ #include "ncx_elastic_hip.hpp"
+ #include "ncx_peer.hpp"
++#include "ncx_hip_peer.hpp"
+ #include "ncx_vision.hpp"
+ #include "nc_pdl.cuh"
+ 
+@@ -448,6 +449,9 @@
+     bool peer_staged = false;
+     double peer_share0 = -1, vram_cap1_gib = 0;
+     void setup_experts_peer();
++#if defined(STRATA_USE_HIP)
++    std::unique_ptr<ncx::HipPeerExperts> hip_peer;
++#endif
+     int cpu_threads = -1, cpu_admit = 3;
+     double link_gbs = 0;  // measured pinned H2D bandwidth at load (CPU-expert policy, nc-vast)
+     double cpu_calib_ratio = std::getenv("NCX_CPU_CALIB_RATIO") ? std::atof(std::getenv("NCX_CPU_CALIB_RATIO")) : 1.0;
+@@ -1639,6 +1643,9 @@
+     std::fprintf(stderr, "[ncx] experts: POOL %d exact-size hot slots + %d scratch x %.2f MiB (%.2f GiB VRAM), pinned RAM %.2f GiB, seeded %d hot experts in %.1fs\n", tier.nhot, tier.nscratch,
+                  tier.slot_bytes / 1048576.0, pool_bytes / 1073741824.0, tier.pin_bytes / 1073741824.0, std::min(hot_slots, (int)order.size()),
+                  now_s() - t0);
++#if defined(STRATA_USE_HIP)
++    hip_peer = ncx::HipPeerExperts::create(pack, h_tab_meta, tier.res, std::max(Tmax, pp_max));
++#endif
+ }
+ 
+ // sp-pp-pool: borrow the row scratch of a big prefill chunk from the coldest hot expert slots (see the members of Engine). Returns the chunk the caller should use.
+@@ -1921,6 +1928,17 @@
+         account(resident, joint.hits, false);
+         account(missing, joint.misses, true);
+     }
++#if defined(STRATA_USE_HIP)
++    std::vector<int> peer_experts;
++    if (hip_peer && hip_peer->available(T)) {
++        for (int e : missing) if (hip_peer->owns(base_g + e)) peer_experts.push_back(e);
++        if (!peer_experts.empty() &&
++            hip_peer->dispatch(base_g, T, h_ids, d_latent, by_e, peer_experts, CLAMP, st)) {
++            missing.erase(std::remove_if(missing.begin(), missing.end(),
++                [&](int e) { return hip_peer->owns(base_g + e); }), missing.end());
++        } else peer_experts.clear(); // unavailable peer: the ordinary pool owns every pair
++    }
++#endif
+     auto run_group = [&](const std::vector<int>& experts) { pool_group(experts, by_e, base_g, T); };
+     // sp-pp-pool: a prefill chunk issues the copies of its first two groups of missing experts BEFORE anything else is launched (they run on the copy engine while the mixer / the resident experts compute)
+     const bool pf_pipe = !decode_like && pool_overlap && tier.nscratch >= 2 && !missing.empty();
+@@ -2120,6 +2138,21 @@
+         pp.redo = !cjobs.empty() || !missing.empty();
+         if (!pp.redo) return;  // nothing missed: the combine queued in phase 4 is the result
+     }
++#if defined(STRATA_USE_HIP)
++    if (!peer_experts.empty() && !hip_peer->finish(xs.y, st)) {
++        // A peer failure never publishes partial results. Recompute its entire
++        // disjoint set through the normal primary scratch/kernel path.
++        for (int e : peer_experts) {
++            const int g = base_g + e, s = tier.nhot;
++            fetch_expert(g, s, st);
++            tier.res[(size_t)g] = s;
++            ++tier.misses;
++            ++tier.scratch_fetch;
++            pool_group(std::vector<int>{e}, by_e, base_g, T);
++            tier.res[(size_t)g] = -1;
++        }
++    }
++#endif
+     ncx::launch_expert_combine(xs.y, d_topk_wts, T, TOPK, d_zroute, st);
+ }
+ 
+--- a/engine/src/nemochonk/ncx/ncx_kernels.hpp
++++ b/engine/src/nemochonk/ncx/ncx_kernels.hpp
+@@ -23,6 +23,10 @@
+     float* y = nullptr;   // [P,768]
+     int8_t* aq = nullptr; // [P,8192] activation planes of the second matrix (Ampere int8 expert path, ncx_sm86_experts.cuh)
+     float* as = nullptr;  // [P,32] its per-128 scales
++    // Optional caller-owned grouped workspace (HIP peer); avoids sharing the
++    // primary's device pointers or making unbudgeted allocations on the peer.
++    int *group_order = nullptr, *group_wl = nullptr, *group_ng = nullptr;
++    int group_cap = 0, group_cap2 = 0;
+ };
+ 
+ void launch_decode_bf16(int code, const uint8_t* src, int rows, int cols, bool fwht, const uint8_t* e8p,
+--- a/engine/src/nemochonk/ncx/ncx_expert_grouped.inc
++++ b/engine/src/nemochonk/ncx/ncx_expert_grouped.inc
+@@ -233,7 +233,7 @@
+     int* ng = nullptr;
+     int cap = 0, cap2 = 0;
+ };
+-static GroupedScratch g_gs;
++static GroupedScratch g_gs_default;
+ static bool g_grouped_attr = false;
+ 
+ // true when the grouped path ran
+@@ -243,6 +243,9 @@
+     // that made the same pair TF32 in one run and dp4a in another (plain vs drafted prefill, golden md5). Rows of the call decide: chunks of >= 32 rows only, never decode windows.
+     if (!g_grouped_on || g_cur_T < NCX_GROUPED_MIN_T || np < 1 || np > (1 << 20) || g_expert_mode != 0 || sc.a == nullptr) return false;
+     const int need2 = 512 + (np + NCX_GPC - 1) / NCX_GPC;
++    GroupedScratch external{sc.group_order, sc.group_wl, sc.group_ng, sc.group_cap, sc.group_cap2};
++    GroupedScratch& g_gs = sc.group_order ? external : g_gs_default;
++    if (sc.group_order && (np > g_gs.cap || need2 > g_gs.cap2)) return false;
+     if (np > g_gs.cap || need2 > g_gs.cap2) {
+         if (g_gs.order) { cudaFree(g_gs.order); cudaFree(g_gs.wl); cudaFree(g_gs.ng); }
+         const int cap = std::max(np, 1 << 15), cap2 = 512 + (cap + NCX_GPC - 1) / NCX_GPC;
+--- /dev/null
++++ b/engine/src/nemochonk/ncx/ncx_hip_peer.hpp
+@@ -0,0 +1,196 @@
++#pragma once
++#if defined(STRATA_USE_HIP)
++#include <hip/hip_runtime.h>
++#include <algorithm>
++#include <cstdio>
++#include <cstring>
++#include <memory>
++#include <vector>
++#include "ncx_kernels.hpp"
++#include "ncx_pack.hpp"
++#include "ncx_hip_peer_plan.hpp"
++
++namespace ncx {
++__global__ void hip_peer_gather(const float* y, const int* pairs, int n, float* out) {
++    const int i = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i < n * 768) out[i] = y[(size_t)pairs[i / 768] * 768 + i % 768];
++}
++
++// Independent HIP pool lane; deliberately unrelated to the CUDA mailbox peer.
++// One call is completely joined before returning to the scheduler. No slot or
++// request owns peer buffers past its MoE layer, including cancellation/yields.
++class HipPeerExperts {
++    int primary_ = 0, device_ = -1, max_rows_ = 0, nexp_ = 0;
++    bool enabled_ = false, pending_ = false;
++    uint64_t limit_ = 0, bytes_ = 0, rows_ = 0, pairs_ = 0;
++    int pending_rows_ = 0, np_ = 0;
++    hipStream_t stream_ = nullptr;
++    std::vector<void*> device_alloc_, host_alloc_;
++    std::vector<uint8_t> owned_, row_used_;
++    std::vector<ExpDesc> table_;
++    ExpDesc* d_table_ = nullptr;
++    int *d_ids_ = nullptr, *d_pairs_ = nullptr, *h_pairs_ = nullptr, *mapped_pairs_ = nullptr;
++    int* h_ids_ = nullptr;
++    __nv_bfloat16 *d_latent_ = nullptr, *h_latent_ = nullptr;
++    float *d_compact_ = nullptr, *h_result_ = nullptr, *mapped_result_ = nullptr;
++    uint8_t* d_e8p_ = nullptr;
++    ExpertScratch scratch_;
++
++    template<class T> bool alloc(T*& p, size_t n, bool host = false) {
++        const uint64_t b = (n * sizeof(T) + 255) & ~uint64_t(255);
++        if (b > limit_ - bytes_) return false;
++        void* q = nullptr;
++        const auto e = host ? hipHostMalloc(&q, b, hipHostMallocPortable | hipHostMallocMapped) : hipMalloc(&q, b);
++        if (e != hipSuccess) return false;
++        p = static_cast<T*>(q);
++        (host ? host_alloc_ : device_alloc_).push_back(q);
++        bytes_ += b;
++        return true;
++    }
++    void report() const {
++        std::printf("INFO hip_peer_device=%d hip_peer_experts=%zu hip_peer_bytes=%llu hip_peer_rows=%llu hip_peer_pairs=%llu\n",
++                    enabled_ ? device_ : -1, enabled_ ? owned_count() : size_t(0),
++                    (unsigned long long)bytes_, (unsigned long long)rows_, (unsigned long long)pairs_);
++        std::fflush(stdout);
++    }
++    size_t owned_count() const { return (size_t)std::count(owned_.begin(), owned_.end(), uint8_t(1)); }
++    bool failed() {
++        if (hipSetDevice(device_) == hipSuccess && stream_) (void)hipStreamSynchronize(stream_);
++        enabled_ = pending_ = false;
++        (void)hipGetLastError();
++        (void)hipSetDevice(primary_);
++        report();
++        return false;
++    }
++public:
++    ~HipPeerExperts() {
++        int previous = primary_;
++        (void)hipGetDevice(&previous);
++        if (device_ >= 0 && hipSetDevice(device_) == hipSuccess) {
++            if (stream_) (void)hipStreamSynchronize(stream_);
++            for (void* p : device_alloc_) (void)hipFree(p);
++            if (stream_) (void)hipStreamDestroy(stream_);
++        }
++        for (void* p : host_alloc_) (void)hipHostFree(p);
++        (void)hipSetDevice(previous);
++        (void)hipGetLastError();
++    }
++    static std::unique_ptr<HipPeerExperts> create(const Pack& pack, const std::vector<ExpDesc>& meta,
++                                                 const std::vector<int>& primary, int max_rows) {
++        uint64_t dev = 0, mib = 0;
++        if (!hip_peer_uint(std::getenv("NCX_HIP_PEER_DEVICE"), dev) || dev > INT_MAX ||
++            !hip_peer_uint(std::getenv("NCX_HIP_PEER_MIB"), mib) || !mib || mib > (UINT64_MAX >> 20)) return {};
++        auto p = std::unique_ptr<HipPeerExperts>(new HipPeerExperts);
++        const bool ok = p->init(pack, meta, primary, (int)dev, mib << 20, max_rows);
++        (void)hipSetDevice(p->primary_);
++        if (!ok) {
++            p.reset();
++            std::printf("INFO hip_peer_device=-1 hip_peer_experts=0 hip_peer_bytes=0 hip_peer_rows=0 hip_peer_pairs=0\n");
++            std::fflush(stdout);
++            return {};
++        }
++        p->report();
++        return p;
++    }
++    bool init(const Pack& pack, const std::vector<ExpDesc>& meta, const std::vector<int>& primary,
++              int device, uint64_t cap, int max_rows) {
++        int count = 0;
++        if (hipGetDevice(&primary_) != hipSuccess || hipGetDeviceCount(&count) != hipSuccess ||
++            device >= count || device == primary_ || max_rows < 9) return false;
++        // Matching ISA preserves the primary's expert arithmetic/tuning policy.
++        hipDeviceProp_t a{}, b{};
++        if (hipGetDeviceProperties(&a, primary_) != hipSuccess || hipGetDeviceProperties(&b, device) != hipSuccess ||
++            std::strcmp(a.gcnArchName, b.gcnArchName)) return false;
++        device_ = device;
++        max_rows_ = max_rows;
++        nexp_ = pack.n_experts;
++        size_t free = 0, total = 0;
++        if (hipSetDevice(device_) != hipSuccess || hipMemGetInfo(&free, &total) != hipSuccess) return false;
++        constexpr uint64_t headroom = 512ull << 20;
++        if (free <= headroom) return false;
++        limit_ = std::min<uint64_t>(cap, free - headroom);
++        const size_t P = (size_t)max_rows * 10;
++        // Host staging counts against the cap too; no extra primary VRAM pool.
++        if (hipSetDevice(primary_) != hipSuccess || !alloc(h_latent_, (size_t)max_rows * 768, true) ||
++            !alloc(h_ids_, P, true) || !alloc(h_pairs_, P, true) || !alloc(h_result_, P * 768, true) ||
++            hipHostGetDevicePointer((void**)&mapped_result_, h_result_, 0) != hipSuccess ||
++            hipHostGetDevicePointer((void**)&mapped_pairs_, h_pairs_, 0) != hipSuccess ||
++            hipSetDevice(device_) != hipSuccess || hipStreamCreateWithFlags(&stream_, hipStreamNonBlocking) != hipSuccess) return false;
++        const int cap2 = 512 + (P + 15) / 16;
++        if (!alloc(d_table_, meta.size()) || !alloc(d_ids_, P) || !alloc(d_pairs_, P) ||
++            !alloc(d_latent_, (size_t)max_rows * 768) || !alloc(d_e8p_, 2048) ||
++            !alloc(scratch_.h, P * 4096) || !alloc(scratch_.a, P * 4096) || !alloc(scratch_.y, P * 768) ||
++            !alloc(scratch_.aq, P * 8192) || !alloc(scratch_.as, P * 32) || !alloc(d_compact_, P * 768) ||
++            !alloc(scratch_.group_order, P) || !alloc(scratch_.group_wl, (size_t)cap2 * 3) || !alloc(scratch_.group_ng, 1)) return false;
++        scratch_.group_cap = (int)P;
++        scratch_.group_cap2 = cap2;
++        uint64_t weight_bytes = 0;
++        const auto selected = hip_peer_plan(pack.experts, primary, limit_ - bytes_ > 255 ? limit_ - bytes_ - 255 : 0, weight_bytes);
++        if (selected.empty()) return false;
++        uint8_t* weights = nullptr;
++        if (!alloc(weights, (size_t)weight_bytes)) return false;
++        table_ = meta;
++        owned_.assign(meta.size(), 0);
++        row_used_.resize((size_t)max_rows);
++        size_t off = 0;
++        // Synchronous load-time copies may read the pack's mmap directly;
++        // request-time transfers exclusively use the pinned buffers above.
++        for (int g : selected) {
++            const auto& x = pack.experts[(size_t)g];
++            if (hipMemcpy(weights + off, pack.map + x.off, x.bytes, hipMemcpyHostToDevice) != hipSuccess) return false;
++            table_[(size_t)g].base = weights + off;
++            owned_[(size_t)g] = 1;
++            off += x.bytes;
++        }
++        if (hipMemcpy(d_table_, table_.data(), table_.size() * sizeof(ExpDesc), hipMemcpyHostToDevice) != hipSuccess ||
++            hipMemcpy(d_e8p_, pack.e8p, 2048, hipMemcpyHostToDevice) != hipSuccess || hipSetDevice(primary_) != hipSuccess) return false;
++        enabled_ = true;
++        return true;
++    }
++    bool owns(int g) const { return enabled_ && owned_[(size_t)g]; }
++    bool available(int T) const { return enabled_ && T > 8 && T <= max_rows_; }
++
++    // The primary router event has completed, but the primary's mixer/shared
++    // kernels may still be running. D2H latent is explicitly ordered on st.
++    bool dispatch(int base, int T, const int* ids, const __nv_bfloat16* latent,
++                  const std::vector<std::vector<int>>& by_e, const std::vector<int>& experts,
++                  float clamp, hipStream_t st) {
++        if (!available(T) || experts.empty()) return false;
++        np_ = pending_rows_ = 0;
++        std::fill(row_used_.begin(), row_used_.begin() + T, 0);
++        for (int e : experts) for (int p : by_e[(size_t)e]) {
++            h_pairs_[np_++] = p;
++            if (!row_used_[(size_t)(p / 10)]) { row_used_[(size_t)(p / 10)] = 1; ++pending_rows_; }
++        }
++        std::memcpy(h_ids_, ids, (size_t)T * 10 * sizeof(int));
++        if (hipMemcpyAsync(h_latent_, latent, (size_t)T * 768 * 2, hipMemcpyDeviceToHost, st) != hipSuccess ||
++            hipStreamSynchronize(st) != hipSuccess || hipSetDevice(device_) != hipSuccess) return false;
++        if (hipMemcpyAsync(d_latent_, h_latent_, (size_t)T * 768 * 2, hipMemcpyHostToDevice, stream_) != hipSuccess ||
++            hipMemcpyAsync(d_ids_, h_ids_, (size_t)T * 10 * 4, hipMemcpyHostToDevice, stream_) != hipSuccess ||
++            hipMemcpyAsync(d_pairs_, h_pairs_, (size_t)np_ * 4, hipMemcpyHostToDevice, stream_) != hipSuccess) return failed();
++        launch_expert_prep(d_latent_, T, scratch_, stream_);
++        set_expert_rows(T);
++        launch_expert_pairs(d_table_ + base, d_ids_, d_pairs_, np_, 10, clamp, d_e8p_, scratch_, stream_);
++        hip_peer_gather<<<(np_ * 768 + 255) / 256, 256, 0, stream_>>>(scratch_.y, d_pairs_, np_, d_compact_);
++        if (hipGetLastError() != hipSuccess ||
++            hipMemcpyAsync(h_result_, d_compact_, (size_t)np_ * 768 * 4, hipMemcpyDeviceToHost, stream_) != hipSuccess) return failed();
++        pending_ = true;
++        if (hipSetDevice(primary_) != hipSuccess) return false;
++        return true;
++    }
++    bool finish(float* primary_y, hipStream_t st) {
++        if (!pending_) return false;
++        if (hipSetDevice(device_) != hipSuccess || hipStreamSynchronize(stream_) != hipSuccess) return failed();
++        if (hipSetDevice(primary_) != hipSuccess) return false;
++        // Scatter *unweighted* pair rows. The unchanged primary combine is the
++        // only reduction, preserving exactly the original top-k addition order.
++        launch_scatter_rows(mapped_result_, mapped_pairs_, np_, primary_y, st);
++        pending_ = false;
++        rows_ += pending_rows_;
++        pairs_ += np_;
++        report();
++        return true;
++    }
++};
++} // namespace ncx
++#endif
+--- /dev/null
++++ b/engine/src/nemochonk/ncx/ncx_hip_peer_plan.hpp
+@@ -0,0 +1,46 @@
++#pragma once
++#include <algorithm>
++#include <cerrno>
++#include <climits>
++#include <cstdint>
++#include <cstdlib>
++#include <numeric>
++#include <vector>
++
++namespace ncx {
++// Strict parsing: a partial/overflowed environment value must not select a GPU
++// or turn a small user cap into an unbounded allocation.
++inline bool hip_peer_uint(const char* s, uint64_t& n) {
++    if (!s || !*s) return false;
++    for (const char* p = s; *p; ++p) if (*p < '0' || *p > '9') return false;
++    errno = 0;
++    char* end = nullptr;
++    const auto v = std::strtoull(s, &end, 10);
++    if (errno || *end) return false;
++    n = v;
++    return true;
++}
++
++// The primary's initial hot set is excluded permanently, even when Dynamic
++// temporarily borrows those slots. Decode promotion never changes this shard.
++template<class Experts>
++std::vector<int> hip_peer_plan(const Experts& experts, const std::vector<int>& primary,
++                               uint64_t budget, uint64_t& bytes) {
++    std::vector<int> order;
++    order.reserve(experts.size());
++    for (size_t g = 0; g < experts.size(); ++g)
++        if (primary[g] < 0 && experts[g].bytes) order.push_back((int)g);
++    std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
++        return experts[(size_t)a].p_hit > experts[(size_t)b].p_hit;
++    });
++    bytes = 0;
++    size_t n = 0;
++    for (int g : order) {
++        if (experts[(size_t)g].bytes > budget - bytes) continue;
++        bytes += experts[(size_t)g].bytes;
++        order[n++] = g;
++    }
++    order.resize(n);
++    return order;
++}
++} // namespace ncx
+--- /dev/null
++++ b/engine/src/nemochonk/ncx/ncx_hip_peer_plan_test.cpp
+@@ -0,0 +1,32 @@
++#ifdef NDEBUG
++#undef NDEBUG
++#endif
++#include "ncx_hip_peer_plan.hpp"
++#include <cassert>
++#include <cstdint>
++#include <cstdio>
++#include <vector>
++
++int main() {
++    uint64_t n = 7;
++    for (const char* s : {"", "-1", "+1", " 1", "1x", "18446744073709551616"})
++        assert(!ncx::hip_peer_uint(s, n));
++    assert(!ncx::hip_peer_uint(nullptr, n));
++    assert(ncx::hip_peer_uint("0", n) && n == 0);
++    assert(ncx::hip_peer_uint("8192", n) && n == 8192);
++    assert(ncx::hip_peer_uint("18446744073709551615", n) && n == UINT64_MAX);
++    struct Expert { uint32_t bytes; float p_hit; };
++    const std::vector<Expert> e{{80, 1.f}, {70, .9f}, {20, .8f}, {10, .8f}, {0, 1.f}};
++    const std::vector<int> primary{2, -1, -1, -1, -1};
++    uint64_t bytes = 0;
++    assert((ncx::hip_peer_plan(e, primary, 100, bytes) == std::vector<int>{1, 2, 3}));
++    assert(bytes == 100);
++    assert((ncx::hip_peer_plan(e, primary, 30, bytes) == std::vector<int>{2, 3}));
++    assert(bytes == 30); // a large hot candidate must not hide smaller fitting slabs
++    assert(ncx::hip_peer_plan(e, primary, 9, bytes).empty() && bytes == 0);
++    assert((ncx::hip_peer_plan(e, primary, UINT64_MAX, bytes) == std::vector<int>{1, 2, 3}));
++    assert(bytes == 100); // GPU0-resident and zero-byte experts never enter the shard
++    const std::vector<int> all_primary(e.size(), 0);
++    assert(ncx::hip_peer_plan(e, all_primary, UINT64_MAX, bytes).empty() && bytes == 0);
++    std::puts("hip_peer_plan_test: PASS");
++}
+--- /dev/null
++++ b/engine/src/nemochonk/ncx/ncx_hip_peer_test.cu
+@@ -0,0 +1,128 @@
++// Focused real-pack, two-GPU equivalence/latency probe. No server or real requests.
++#include "ncx_hip_peer.hpp"
++#include <chrono>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <stdexcept>
++#include <vector>
++
++static void check(bool ok, const char* message) { if (!ok) throw std::runtime_error(message); }
++static void ck(hipError_t e) { check(e == hipSuccess, hipGetErrorString(e)); }
++template<class T> static T* alloc(size_t n) { T* p = nullptr; ck(hipMalloc((void**)&p, n * sizeof(T))); return p; }
++
++int main(int argc, char** argv) {
++    try {
++        check(argc == 2, "usage: ncx_hip_peer_test MODEL.strata");
++        int devices = 0;
++        ck(hipGetDeviceCount(&devices));
++        if (devices < 2) { std::puts("SKIP: two HIP GPUs required"); return 77; }
++        ck(hipSetDevice(0));
++        ncx::Pack pack;
++        std::string error;
++        check(pack.open(argv[1], error), error.c_str());
++        check(pack.n_experts == 512 && pack.experts.size() >= 512, "expected NCX expert layout");
++        std::vector<ncx::ExpDesc> meta(pack.experts.size());
++        for (size_t g = 0; g < meta.size(); ++g) {
++            const auto& x = pack.experts[g];
++            uint16_t flags = x.flags;
++            if (x.c1 == ncx::C_MXFP4) flags &= uint16_t(~1u);
++            if (x.c2 == ncx::C_MXFP4) flags &= uint16_t(~2u);
++            meta[g] = ncx::ExpDesc{nullptr, x.w2off, x.c1, x.c2, flags};
++        }
++        // Expert 0 remains primary-resident. Only expert 1 is eligible for peer
++        // residency, so cold placement and exclusion are exercised explicitly.
++        std::vector<int> primary(meta.size(), 0);
++        primary[1] = -1;
++        setenv("NCX_HIP_PEER_DEVICE", "99999", 1);
++        setenv("NCX_HIP_PEER_MIB", "128", 1);
++        check(!ncx::HipPeerExperts::create(pack, meta, primary, 64), "invalid device must fall back");
++        int current = -1;
++        ck(hipGetDevice(&current));
++        check(current == 0, "failed init changed primary device");
++        setenv("NCX_HIP_PEER_DEVICE", "1", 1);
++        setenv("NCX_HIP_PEER_MIB", "1", 1);
++        check(!ncx::HipPeerExperts::create(pack, meta, primary, 64), "scratch must obey total budget");
++        ck(hipGetDevice(&current));
++        check(current == 0, "OOM fallback changed primary device");
++        setenv("NCX_HIP_PEER_MIB", "128", 1);
++        auto peer = ncx::HipPeerExperts::create(pack, meta, primary, 64);
++        check(bool(peer), "peer init failed (matching GPU ISA and sufficient memory required)");
++        check(peer->owns(1) && !peer->owns(0), "shard duplicated primary expert");
++        check(!peer->available(1) && !peer->available(8) && !peer->available(65), "decode/cap gate failed");
++        constexpr int cap = 64, K = 10, L = 768;
++        auto table = meta;
++        for (int e = 0; e < 2; ++e) {
++            const auto& x = pack.experts[(size_t)e];
++            auto w = alloc<uint8_t>(x.bytes);
++            ck(hipMemcpy(w, pack.map + x.off, x.bytes, hipMemcpyHostToDevice));
++            table[(size_t)e].base = w;
++        }
++        auto dt = alloc<ncx::ExpDesc>(table.size());
++        ck(hipMemcpy(dt, table.data(), table.size() * sizeof(ncx::ExpDesc), hipMemcpyHostToDevice));
++        auto de8 = alloc<uint8_t>(2048);
++        ck(hipMemcpy(de8, pack.e8p, 2048, hipMemcpyHostToDevice));
++        auto ids = alloc<int>(cap * K), pairs = alloc<int>(cap * K);
++        auto z = alloc<__nv_bfloat16>(cap * L), out = alloc<__nv_bfloat16>(cap * L);
++        auto wts = alloc<float>(cap * K);
++        ncx::ExpertScratch sc;
++        sc.h = alloc<float>(cap * K * 4096);
++        sc.a = alloc<float>(cap * K * 4096);
++        sc.y = alloc<float>(cap * K * L);
++        sc.aq = alloc<int8_t>(cap * K * 8192);
++        sc.as = alloc<float>(cap * K * 32);
++        hipStream_t stream;
++        ck(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
++        for (int grouped : {0, 1}) for (int T : {9, 32, 64, 17, 64}) {
++            ncx::set_grouped_prefill(grouped != 0);
++            std::vector<int> hi((size_t)T * K), local, all;
++            std::vector<float> hw((size_t)T * K);
++            std::vector<uint16_t> hz((size_t)T * L);
++            std::vector<std::vector<int>> by_e(512);
++            for (int p = 0; p < T * K; ++p) {
++                hi[(size_t)p] = ((p / K) * 7 + p % K) % 2;
++                by_e[(size_t)hi[(size_t)p]].push_back(p);
++                hw[(size_t)p] = float(p % K + 1) / 55.f;
++            }
++            for (size_t i = 0; i < hz.size(); ++i) hz[i] = uint16_t(0x3b00 + (i * 13 + T) % 256);
++            for (int e : {0, 1}) for (int p : by_e[(size_t)e]) all.push_back(p);
++            local = by_e[0];
++            ck(hipMemcpyAsync(ids, hi.data(), hi.size() * 4, hipMemcpyHostToDevice, stream));
++            ck(hipMemcpyAsync(z, hz.data(), hz.size() * 2, hipMemcpyHostToDevice, stream));
++            ck(hipMemcpyAsync(wts, hw.data(), hw.size() * 4, hipMemcpyHostToDevice, stream));
++            ck(hipMemcpyAsync(pairs, all.data(), all.size() * 4, hipMemcpyHostToDevice, stream));
++            ncx::launch_expert_prep(z, T, sc, stream);
++            ncx::set_expert_rows(T);
++            const auto baseline_start = std::chrono::steady_clock::now();
++            ncx::launch_expert_pairs(dt, ids, pairs, (int)all.size(), K, 7.f, de8, sc, stream);
++            ncx::launch_expert_combine(sc.y, wts, T, K, out, stream);
++            std::vector<uint16_t> reference((size_t)T * L), actual(reference.size());
++            ck(hipMemcpyAsync(reference.data(), out, reference.size() * 2, hipMemcpyDeviceToHost, stream));
++            ck(hipStreamSynchronize(stream));
++            const auto baseline_end = std::chrono::steady_clock::now();
++            ck(hipMemsetAsync(sc.y, 0xff, (size_t)T * K * L * 4, stream));
++            const auto split_start = std::chrono::steady_clock::now();
++            check(peer->dispatch(0, T, hi.data(), z, by_e, std::vector<int>{1}, 7.f, stream), "peer dispatch failed");
++            ck(hipMemcpyAsync(pairs, local.data(), local.size() * 4, hipMemcpyHostToDevice, stream));
++            ncx::set_expert_rows(T);
++            ncx::launch_expert_prep(z, T, sc, stream);
++            ncx::launch_expert_pairs(dt, ids, pairs, (int)local.size(), K, 7.f, de8, sc, stream);
++            check(peer->finish(sc.y, stream), "peer completion failed");
++            ncx::launch_expert_combine(sc.y, wts, T, K, out, stream);
++            ck(hipMemcpyAsync(actual.data(), out, actual.size() * 2, hipMemcpyDeviceToHost, stream));
++            ck(hipStreamSynchronize(stream));
++            const auto split_end = std::chrono::steady_clock::now();
++            check(reference == actual, "peer top-k result differs from primary reference");
++            bool nonzero = false;
++            for (auto b : actual) { check((b & 0x7f80) != 0x7f80, "nonfinite result"); nonzero |= (b & 0x7fff) != 0; }
++            check(nonzero, "all-zero result cannot prove execution");
++            std::printf("PASS grouped=%d rows=%d baseline_us=%.0f peer_us=%.0f\n", grouped, T,
++                std::chrono::duration<double, std::micro>(baseline_end - baseline_start).count(),
++                std::chrono::duration<double, std::micro>(split_end - split_start).count());
++        }
++        ck(hipStreamDestroy(stream));
++        std::puts("hip_peer_test: PASS");
++        return 0;
++    } catch (const std::exception& e) { std::fprintf(stderr, "hip_peer_test: %s\n", e.what()); return 1; }
++}

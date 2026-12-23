@@ -172,6 +172,11 @@ def configure_nemochonk(cfg, opt):
         cfg["env"]["NCX_TAIL_CACHE"] = "0"
     if opt.batch_moe:
         cfg["env"]["NCX_BATCH_MOE"] = "1"
+    if opt.hip_peer:
+        if cfg["gpu"] != 0 or opt.parallel != 2 or not opt.dynamic_prefill:
+            raise SystemExit("strata: --hip-peer requires Dynamic on GPU 0 with two slots")
+        cfg["gpu"] = [0, 1]
+        cfg["env"].update(NCX_HIP_PEER_DEVICE="1", NCX_HIP_PEER_MIB="8192")
     cfg["drafting"] = "off"
     if opt.vision:
         cfg[nc.VISION_CONFIG_KEY] = opt.vision
@@ -346,6 +351,7 @@ def main():
     ap.add_argument("--no-weighted-prefill", action="store_true", help="Alternate two Dynamic prompt readers equally")
     ap.add_argument("--no-tail-cache", action="store_true", help="Use only periodic and turn checkpoints for Dynamic reads")
     ap.add_argument("--batch-moe", action="store_true", help="Share expert batches between two Dynamic text slots")
+    ap.add_argument("--hip-peer", action="store_true", help="NemoChonk: borrow up to 8 GiB on GPU 1 for prefill experts")
     ap.add_argument("--persistent-cache", action="store_true", help="Save encrypted text checkpoints for two Dynamic NemoChonk slots")
     # The same flags as llama-server, but the Strata server takes these
     # defaults in its sampling block, not on the native engine command line.

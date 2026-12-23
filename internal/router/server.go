@@ -813,13 +813,14 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	e = entryFor(c, "chat", d)
-	if req.Prepare {
+	speculative := req.Prepare || req.ToolPrefill
+	if speculative {
 		// Speculation may not warm a stopped stack, fall back to another
 		// provider or silently run as ordinary inference on an old image.
 		if d.Stack != req.Model || !d.Route.Local() || len(d.Fallback) != 0 ||
-			!s.canPrepare(r.Context(), d.Route.Model) {
+			(req.Prepare && req.ToolPrefill) || !s.canPrepare(r.Context(), d.Route.Model, req.ToolPrefill) {
 			w.Header().Set("X-Should-Retry", "false")
-			fail(refuse(http.StatusConflict, "no spare slot for summary preparation"))
+			fail(refuse(http.StatusConflict, "background preparation unavailable"))
 			return
 		}
 	} else if st, ok := s.stackOf(d); ok && len(st.Preload) == 0 {
@@ -844,13 +845,13 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { _ = resp.Body.Close() }()
 	e.Status = resp.StatusCode
-	if req.Prepare && e.Status != http.StatusOK {
+	if speculative && e.Status != http.StatusOK {
 		w.Header().Set("X-Should-Retry", "false")
 	}
-	if resp.StatusCode == http.StatusOK {
+	if !speculative && resp.StatusCode == http.StatusOK {
 		s.regen.note(rkey, rt.String(), start)
 	}
-	tap := &usageTap{keep: resp.StatusCode == http.StatusOK && s.samples(c, d)}
+	tap := &usageTap{keep: !speculative && resp.StatusCode == http.StatusOK && s.samples(c, d)}
 	err = relayTap(w, resp, routeHeader(rt, d), tap)
 	s.account(&e, rt, tap.result())
 	if err != nil {
@@ -1126,12 +1127,16 @@ func (s *Server) models(w http.ResponseWriter, r *http.Request) {
 		data = append(data, b)
 	}
 	var prepare string
-	if name := r.URL.Query().Get("sibyl_prepare"); name != "" {
-		if st, ok := cfg.stack(name); ok && s.canPrepare(r.Context(), st.Chat) {
+	key := "sibyl_prepare"
+	if r.URL.Query().Has("sibyl_tool_prefill") {
+		key = "sibyl_tool_prefill"
+	}
+	if name := r.URL.Query().Get(key); name != "" {
+		if st, ok := cfg.stack(name); ok && s.canPrepare(r.Context(), st.Chat, key == "sibyl_tool_prefill") {
 			prepare = name
 		}
 	}
-	data = append(data, stackModels(cfg, prepare)...)
+	data = append(data, stackModels(cfg, prepare, key)...)
 	names := make([]string, 0, len(cfg.Profiles.Profiles))
 	for n := range cfg.Profiles.Profiles {
 		names = append(names, n)

@@ -144,11 +144,12 @@ RUN set -eu; \
     test -x /out/opt/strata/nemochonk/strata-nemochonk; \
     test -f /out/opt/strata/terminal/serve/server.py
 
-COPY strata-ncx-vision.patch strata-ncx-server.patch strata-ncx-prefill.patch /dl/
+COPY strata-ncx-vision.patch strata-ncx-server.patch strata-ncx-prefill.patch strata-ncx-tool-prefill.patch /dl/
 RUN apt-get update && apt-get install -y --no-install-recommends patch \
     && patch --batch --fuzz=0 -p1 -d /out/opt/strata < /dl/strata-ncx-vision.patch \
     && patch --batch --fuzz=0 -p1 -d /out/opt/strata < /dl/strata-ncx-server.patch \
-    && patch --batch --fuzz=0 -p1 -d /out/opt/strata < /dl/strata-ncx-prefill.patch
+    && patch --batch --fuzz=0 -p1 -d /out/opt/strata < /dl/strata-ncx-prefill.patch \
+    && patch --batch --fuzz=0 -p1 -d /out/opt/strata < /dl/strata-ncx-tool-prefill.patch
 COPY ncx_tools.py ncx_tool_schema.py /out/opt/strata/terminal/serve/
 
 # Build the pack runtime (ncx, not the GGUF target) against the same source
@@ -161,11 +162,12 @@ RUN apt-get update \
 WORKDIR /src
 COPY --from=strata-dl /dl/src.tgz /tmp/src.tgz
 RUN tar -xzf /tmp/src.tgz --strip-components=1 --wildcards '*/engine'
-COPY strata-ncx-engine.patch strata-ncx-checkpoints.patch /tmp/
+COPY strata-ncx-engine.patch strata-ncx-checkpoints.patch strata-ncx-peer.patch /tmp/
 COPY ncx_store.hpp ncx_tool_json.hpp engine/src/nemochonk/ncx/
 # Host translation units include HIP's BF16 types and need Clang builtins too.
 RUN patch --batch --fuzz=0 -p1 < /tmp/strata-ncx-engine.patch \
     && patch --batch --fuzz=0 -p1 < /tmp/strata-ncx-checkpoints.patch \
+    && patch --batch --fuzz=0 -p1 < /tmp/strata-ncx-peer.patch \
     && HIP_PATH="$(hipconfig -R)" cmake -G Ninja -S engine/src/nemochonk/hip -B build \
        -DCMAKE_BUILD_TYPE=Release -DNC_HIP_ARCH='gfx1100;gfx1101;gfx1102' \
        -DCMAKE_CXX_COMPILER="$(hipconfig -l)/clang++" \

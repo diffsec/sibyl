@@ -453,7 +453,7 @@ func TestGenerateStackStrataPrefill(t *testing.T) {
 
 func TestDynamicPolicyOverrides(t *testing.T) {
 	m := models.Model{ID: "nano", Path: "nano/model.strata", Engine: models.EngineStrata, Family: models.StrataNemoChonk}
-	for _, flag := range []string{"--no-weighted-prefill", "--no-tail-cache", "--batch-moe", "--persistent-cache"} {
+	for _, flag := range []string{"--no-weighted-prefill", "--no-tail-cache", "--batch-moe", "--persistent-cache", "--hip-peer"} {
 		st := models.Settings{Layout: "gpu:0", Parallel: 1, StrataDynamicPrefill: true, Args: []string{flag, "--print-config"}}
 		stack := st
 		stack.Parallel = 2
