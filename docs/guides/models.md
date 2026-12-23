@@ -373,6 +373,10 @@ To compare these policies independently, add `--no-weighted-prefill` or `--no-ta
 
 Add `--batch-moe` to `args` to run two text replies or two similarly sized prompt reads in one expert batch. Each request keeps its own attention cache, recurrent state and sampler. The two readers share the existing chunk budget, not two full chunks. Images, interrupted chunks and a reply competing with a prompt use the normal scheduler. With weighted reads on, substantially different prompt lengths still favor the shorter read. Batching is off by default; remove the flag to switch it off.
 
+On a two-card HIP host, `--hip-peer` in `args` lets two-slot Dynamic NemoChonk on GPU 0 use up to 8 GiB on GPU 1 for prompt processing. Both cards must have the same GPU architecture. Attention, KV and decoding stay on GPU 0. GPU 1 computes a subset of the missing experts; the host still supplies the remainder. Stack fitting reserves the full allowance before placing voices. Check `hip_peer_experts` and increasing `hip_peer_pairs` in the engine metrics: if the peer cannot start, the primary continues alone. Remove the flag to disable it.
+
+An opted-in Hermes gateway can prepare the text prefix of a partially completed tool batch. The router only advertises this for a resident local stack. Strata won't replace another chat's cache for this work. Ordinary requests interrupt it, and the final request reuses only matching token checkpoints.
+
 Each slot reserves a full cache. Choose `int8` under **Strata KV cache** to reduce key and value storage; the attention index stays at BF16. Two INT8 slots still use more memory than one BF16 slot and can displace experts from the GPU. Measure again after an image update or a change to context, slot count, GPU, vision or cache format before using a stack.
 
 ## Qwen4-35B-A3B

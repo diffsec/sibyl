@@ -424,6 +424,19 @@ func (s *Server) stackChat(m models.Model, own models.Settings, minCtx int, hw h
 				cf.err = fmt.Errorf("%s needs %.1f GiB on GPU %d, and %.1f GiB is free before headroom", m.ID, gib(peak), g.Index, gib(free))
 			} else {
 				cf.perGPU = map[int]int64{g.Index: peak}
+				if st.StrataDynamicPrefill && st.Parallel == 2 && slices.Contains(st.Args, "--hip-peer") {
+					sel := hardware.ModelGPUs("span", false, hw, gpus)
+					if len(sel) == 2 && sel[0].Index == g.Index {
+						peer := sel[1]
+						const limit = 8 << 30
+						if int64(peer.VRAMTotal)-held[peer.Index]-stackHeadroom < limit {
+							cf.err = fmt.Errorf("%s needs 8 GiB free on GPU %d for --hip-peer", m.ID, peer.Index)
+						} else {
+							cf.perGPU[peer.Index] = limit
+							cf.measured = false
+						}
+					}
+				}
 			}
 			return st, cf
 		}

@@ -86,7 +86,7 @@ qwen3-32b-q4_k_m:
 | `lora` | list | at most 8 entries | `--lora`, `--lora-init-without-apply` | The LoRA adapters that load with the model. Each starts at scale 0, and a request for `<model>+<adapter>` turns one on. Not allowed on an embedding model, an Edge0 model or a Strata pack. |
 | `lora[].adapter` | string | the ID of an installed LoRA adapter for the model's architecture | `--lora` | The adapter. Each ID can appear once. |
 | `lora[].scale` | number | 0 to 4 | the request's `lora` field | The adapter's scale when a request turns it on. 0 or empty means 1. |
-| `args` | list of strings | letters, digits and `_ . , : = / + -` | as given | Extra llama-server flags. Two-slot Dynamic NemoChonk accepts only `--no-weighted-prefill`, `--no-tail-cache` and `--batch-moe`. See [NemoChonk](../guides/models.md#nemochonk-nano-95b). |
+| `args` | list of strings | letters, digits and `_ . , : = / + -` | as given | Extra llama-server flags. Two-slot Dynamic NemoChonk accepts `--no-weighted-prefill`, `--no-tail-cache`, `--batch-moe`, `--persistent-cache` and `--hip-peer`. See [NemoChonk](../guides/models.md#nemochonk-nano-95b). |
 
 Strata accepts `preset` and `sampling` with these narrower limits: `top_k` is 1 to 64, `top_p` and `repeat_penalty` must be above 0, and `presence_penalty` is 0 to 2. Leave a field out to use the engine default when there is no preset. Edge0 does not take sampling defaults.
 

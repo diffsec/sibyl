@@ -513,6 +513,9 @@ func strataCommand(m models.Model, s models.Settings, p placement, selected int)
 					args = append(args, flag)
 				}
 			}
+			if m.Family == models.StrataNemoChonk && selected == 2 && p.gpu == 0 && slices.Contains(s.Args, "--hip-peer") {
+				args = append(args, "--hip-peer")
+			}
 		}
 	}
 	args = append(args, s.Sampling.Flags()...)

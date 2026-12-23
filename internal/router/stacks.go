@@ -545,7 +545,7 @@ func (s *Server) forwardLocal(w http.ResponseWriter, r *http.Request, path strin
 
 // canPrepare asks only a resident stack member, and only on explicit opt-in.
 // This is a hint: Strata must still claim a spare slot at admission.
-func (s *Server) canPrepare(ctx context.Context, model string) bool {
+func (s *Server) canPrepare(ctx context.Context, model string, toolPrefill bool) bool {
 	if !s.localReady(model) {
 		return false
 	}
@@ -562,15 +562,17 @@ func (s *Server) canPrepare(ctx context.Context, model string) bool {
 	defer func() { _ = resp.Body.Close() }()
 	var metrics struct {
 		Engine struct {
-			Prepare int `json:"sibyl_prepare"`
+			Prepare     int `json:"sibyl_prepare"`
+			ToolPrefill int `json:"sibyl_tool_prefill"`
 		} `json:"engine"`
 	}
 	return resp.StatusCode == http.StatusOK &&
-		json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&metrics) == nil && metrics.Engine.Prepare == 1
+		json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&metrics) == nil &&
+		((toolPrefill && metrics.Engine.ToolPrefill == 1) || (!toolPrefill && metrics.Engine.Prepare == 1))
 }
 
 // stackModels lists each stack for GET /v1/models, with its voice names.
-func stackModels(cfg *Config, prepare string) []json.RawMessage {
+func stackModels(cfg *Config, prepare, key string) []json.RawMessage {
 	var out []json.RawMessage
 	for _, st := range cfg.Stacks {
 		voices := make([]string, len(st.Speech))
@@ -580,7 +582,7 @@ func stackModels(cfg *Config, prepare string) []json.RawMessage {
 		m := map[string]any{"id": st.Name, "object": "model", "owned_by": "sibyl-stack", "created": 0,
 			"voices": voices, "transcription": st.Transcription != ""}
 		if st.Name == prepare {
-			m["sibyl_prepare"] = map[string]int{"version": 1}
+			m[key] = map[string]int{"version": 1}
 		}
 		// A client such as Hermes reads the context from the list, and
 		// image input from the capabilities, as for a model.

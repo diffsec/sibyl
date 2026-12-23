@@ -102,6 +102,10 @@ while True:
         for slot in list(active):
             state = active[slot]
             if state['held']: continue
+            if not state['tokens']:
+                held[slot] = active.pop(slot)['prompt']
+                emit(f"BDONE {slot} 0 length 0 read=3 hits=1 lookups=2 held={len(held[slot])}")
+                continue
             token = state['tokens'].pop(0)
             state['out'].append(token)
             emit(f'BT {slot} {token}')
@@ -191,6 +195,45 @@ class NativeSlots(unittest.TestCase):
                     'prediction': {'type': 'content', 'content': 'predicted'}, 'temperature': 0})
                 self.assertEqual(code, 400)
                 self.assertIn('prediction', str(error))
+
+    def test_tool_prefill_commits_without_sampling_and_reuses_only_the_prefix(self):
+        with tempfile.TemporaryDirectory() as td:
+            h = harness(Path(td), scripts=['OK</s>'])
+            with h:
+                self.addCleanup(h.proc.stdout.close)
+                (Path(td) / 'release').touch()
+                url = h.base + '/v1/chat/completions'
+                msgs = [{'role': 'user', 'content': 'file mail'},
+                        {'role': 'assistant', 'content': '', 'tool_calls': [
+                            {'type': 'function', 'id': k, 'function': {'name': 'lookup', 'arguments': '{}'}}
+                            for k in ('a', 'b')]},
+                        {'role': 'tool', 'tool_call_id': 'a', 'content': 'mail ' * 120}]
+                warm = dict(messages=msgs, sibyl_tool_prefill=True, max_tokens=1)
+                self.assertEqual(post_error(url, dict(warm, stream=True))[0], 409)
+                result = post_json(url, warm)
+                self.assertEqual(result['usage']['completion_tokens'], 0)
+                self.assertEqual(result['choices'][0]['message']['content'], '')
+                self.assertEqual(next(e['head'][2] for e in events(h) if e['event'] == 'command'), '0')
+                msgs.append({'role': 'tool', 'tool_call_id': 'b', 'content': 'complete'})
+                self.assertEqual(post_json(url, dict(messages=msgs))['choices'][0]['message']['content'], 'OK')
+                self.assertGreater([e for e in events(h) if e['event'] == 'admitted'][-1]['reused'], 500)
+
+    def test_tool_prefill_cannot_evict_and_foreground_cancels_it(self):
+        with tempfile.TemporaryDirectory() as td:
+            engine = self.direct(harness(Path(td)))
+            self.addCleanup(engine.close)
+            engine.slot_held[:] = [[11] * 2800, [12] * 3000]
+            cancel = threading.Event()
+            self.assertTrue(engine.tool_prefill_available(cancel))
+            with engine.slot_cv:
+                with self.assertRaises(server.ModelBusy):
+                    engine._ncx_admit([13] * 3100, cancel)
+                self.assertEqual(engine._ncx_admit([11] * 3100, cancel), 0)
+                engine.slot_busy[0] = True
+                self.assertIsNone(engine._ncx_admit([12] * 3100, threading.Event()))
+                self.assertTrue(cancel.is_set())
+                engine.slot_busy[0] = False
+            engine.release_prepare(cancel)
 
     def test_speculation_refuses_duplicate_then_yields_to_foreground(self):
         with tempfile.TemporaryDirectory() as td:
@@ -497,6 +540,16 @@ class NativeSlots(unittest.TestCase):
         self.assertIn("--dynamic-prefill", args)
         self.assertNotIn("--tmax", args)
         self.assertNotIn("NCX_BATCH_MOE", cfg["env"])
+        peer = json.loads(subprocess.check_output([*cmd, "nemochonk", "--dynamic-prefill", "--hip-peer"]))
+        env = server.child_env(peer)
+        self.assertEqual(env["HIP_VISIBLE_DEVICES"], "0,1")
+        self.assertEqual(env["NCX_HIP_PEER_DEVICE"], "1")
+        self.assertEqual(env["NCX_HIP_PEER_MIB"], "8192")
+        self.assertNotIn("--peer-device", nemochonk_kind.engine_args(peer, announce=False))
+        for flags in ([], ["--dynamic-prefill", "--gpus", "1"], ["--dynamic-prefill", "--parallel", "1"]):
+            bad = subprocess.run([*cmd, "nemochonk", "--hip-peer", *flags], capture_output=True)
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn(b"--hip-peer", bad.stderr)
         for flag, key, value in (("--no-weighted-prefill", "NCX_WEIGHTED_PREFILL", "0"),
                                  ("--no-tail-cache", "NCX_TAIL_CACHE", "0"),
                                  ("--batch-moe", "NCX_BATCH_MOE", "1")):
