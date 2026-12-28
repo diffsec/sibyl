@@ -103,7 +103,7 @@ jobs:
           go vet ./...
           go test -race ./...
 
-      - uses: golangci/golangci-lint-action@v9.3.0
+      - uses: golangci/golangci-lint-action@v10.0.0
         with:
           version: v2.14.0
 
