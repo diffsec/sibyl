@@ -4,7 +4,7 @@
 
 
 # dnf checks the Fedora GPG signature on both RPMs before it extracts them.
-FROM quay.io/fedora/fedora:45@sha256:6c31b01881a9df4df772618565cce0d229b7093a120b4d16d6ad809d29a13553 AS efi
+FROM quay.io/fedora/fedora:45@sha256:057c0e26676a9ce3e3ecea57357758139647878d2b4f76152988bd4d06362feb AS efi
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 WORKDIR /rpms
 RUN dnf -y install --setopt=install_weak_deps=False cpio \
